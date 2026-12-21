@@ -140,6 +140,9 @@ fn classify_word(text: &str) -> SyntaxKind {
         // parameter named `delta`) and are only treated as keywords by the
         // parser in the matching positions.
         Some(SyntaxKind::Destroy | SyntaxKind::Pure | SyntaxKind::Delta) => SyntaxKind::Ident,
+        // `poly`/`thin` are contextual type keywords so they remain ordinary
+        // identifiers outside type position.
+        Some(SyntaxKind::Poly | SyntaxKind::Thin) => SyntaxKind::Ident,
         Some(kind) => kind,
         None => SyntaxKind::Ident,
     }

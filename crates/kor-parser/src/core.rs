@@ -31,6 +31,7 @@ impl Parser<'_> {
             | SyntaxKind::Class
             | SyntaxKind::Linear
             | SyntaxKind::Pinned
+            | SyntaxKind::Distinct
             | SyntaxKind::Interface
             | SyntaxKind::Enum => {
                 self.type_decl();
@@ -71,6 +72,7 @@ impl Parser<'_> {
                             | SyntaxKind::Unit
                             | SyntaxKind::Affine
                             | SyntaxKind::Meta
+                            | SyntaxKind::Distinct
                     )
                 }) {
                     self.attributed_item();

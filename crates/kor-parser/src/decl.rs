@@ -22,6 +22,7 @@ impl Parser<'_> {
             | SyntaxKind::Class
             | SyntaxKind::Linear
             | SyntaxKind::Pinned
+            | SyntaxKind::Distinct
             | SyntaxKind::Interface
             | SyntaxKind::Enum => {
                 let kind = self.type_decl_kind();
@@ -37,6 +38,7 @@ impl Parser<'_> {
                             | SyntaxKind::Class
                             | SyntaxKind::Linear
                             | SyntaxKind::Pinned
+                            | SyntaxKind::Distinct
                             | SyntaxKind::Interface
                             | SyntaxKind::Enum
                     )
@@ -236,7 +238,7 @@ impl Parser<'_> {
                 return SyntaxKind::ClassDecl;
             };
             match token.kind {
-                SyntaxKind::Struct => return SyntaxKind::StructDecl,
+                SyntaxKind::Struct | SyntaxKind::Distinct => return SyntaxKind::StructDecl,
                 SyntaxKind::Interface => return SyntaxKind::InterfaceDecl,
                 SyntaxKind::Enum => return SyntaxKind::EnumDecl,
                 SyntaxKind::Class | SyntaxKind::Linear | SyntaxKind::Pinned => {
@@ -369,6 +371,12 @@ impl Parser<'_> {
             self.builder.finish_node();
             self.consume_trivia();
         }
+        let mut distinct = false;
+        if self.peek() == SyntaxKind::Distinct {
+            distinct = true;
+            self.bump();
+            self.consume_trivia();
+        }
         while matches!(self.peek(), SyntaxKind::Linear | SyntaxKind::Pinned) {
             self.bump();
             self.consume_trivia();
@@ -387,6 +395,12 @@ impl Parser<'_> {
         if self.peek() == SyntaxKind::Interface {
             self.bump();
             self.expect(SyntaxKind::Ident);
+            self.parse_generic_param_list_opt();
+            self.consume_trivia();
+            if self.peek() == SyntaxKind::Colon {
+                self.bump();
+                self.parse_type_bound_list();
+            }
             self.parse_interface_block();
             return;
         }
@@ -398,19 +412,132 @@ impl Parser<'_> {
         self.expect(SyntaxKind::Ident);
         self.parse_generic_param_list_opt();
         self.parse_conformance_list_opt();
+        self.consume_trivia();
+        if distinct && self.peek() == SyntaxKind::LParen {
+            self.bump();
+            self.parse_type_ref();
+            self.expect(SyntaxKind::RParen);
+            return;
+        }
         self.parse_field_block();
     }
 
     fn parse_interface_block(&mut self) {
         self.expect(SyntaxKind::LBrace);
-        while !matches!(self.peek(), SyntaxKind::RBrace | SyntaxKind::Eof) {
+        loop {
+            self.consume_trivia();
+            if matches!(self.peek(), SyntaxKind::RBrace | SyntaxKind::Eof) {
+                break;
+            }
             let before = self.position;
-            self.parse_interface_method();
+            if self.peek() == SyntaxKind::Type {
+                self.parse_associated_decl();
+            } else {
+                self.parse_interface_method();
+            }
             if self.position == before {
                 self.bump();
             }
         }
         self.expect(SyntaxKind::RBrace);
+    }
+
+    fn parse_associated_decl(&mut self) {
+        self.builder.start_node(SyntaxKind::AssociatedDecl.into());
+        self.expect(SyntaxKind::Type);
+        self.expect(SyntaxKind::Ident);
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Colon {
+            self.bump();
+            self.consume_trivia();
+            self.builder.start_node(SyntaxKind::Kind.into());
+            self.expect(SyntaxKind::Ident);
+            self.builder.finish_node();
+            self.consume_trivia();
+            if self.peek() == SyntaxKind::Eq {
+                self.bump();
+                self.parse_assoc_value();
+            }
+        } else if self.peek() == SyntaxKind::Eq {
+            self.bump();
+            self.parse_assoc_value();
+        } else {
+            self.error_here(
+                DiagCode::UnexpectedToken,
+                "expected `:` or `=` in associated type declaration",
+            );
+        }
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Semicolon {
+            self.bump();
+        }
+        self.builder.finish_node();
+    }
+
+    fn parse_assoc_value(&mut self) {
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::LBrace {
+            self.parse_constraint_expr();
+            return;
+        }
+        if self.assoc_value_is_error_union() {
+            self.builder.start_node(SyntaxKind::ErrorUnion.into());
+            self.parse_qual_ident();
+            loop {
+                self.consume_trivia();
+                if self.peek() == SyntaxKind::Pipe {
+                    self.bump();
+                    self.parse_qual_ident();
+                } else {
+                    break;
+                }
+            }
+            self.builder.finish_node();
+        } else {
+            self.parse_type_ref();
+        }
+    }
+
+    fn assoc_value_is_error_union(&self) -> bool {
+        let mut position = self.position;
+        while self
+            .tokens
+            .get(position)
+            .is_some_and(|token| token.kind.is_trivia())
+        {
+            position += 1;
+        }
+        if self.tokens.get(position).map(|token| token.kind) != Some(SyntaxKind::Ident) {
+            return false;
+        }
+        loop {
+            position += 1;
+            while self
+                .tokens
+                .get(position)
+                .is_some_and(|token| token.kind.is_trivia())
+            {
+                position += 1;
+            }
+            match self.tokens.get(position).map(|token| token.kind) {
+                Some(SyntaxKind::Dot) => {
+                    position += 1;
+                    while self
+                        .tokens
+                        .get(position)
+                        .is_some_and(|token| token.kind.is_trivia())
+                    {
+                        position += 1;
+                    }
+                    if self.tokens.get(position).map(|token| token.kind) != Some(SyntaxKind::Ident)
+                    {
+                        return false;
+                    }
+                }
+                Some(SyntaxKind::Pipe) => return true,
+                _ => return false,
+            }
+        }
     }
 
     fn parse_interface_method(&mut self) {
@@ -580,6 +707,21 @@ impl Parser<'_> {
                 self.bump();
                 self.builder
                     .start_node_at(literal, SyntaxKind::Literal.into());
+                self.builder.finish_node();
+            }
+            SyntaxKind::LBrace => self.parse_constraint_expr(),
+            SyntaxKind::Ident if self.peek_significant(1) == Some(SyntaxKind::Eq) => {
+                self.builder.start_node(SyntaxKind::AssocEqArg.into());
+                self.bump();
+                self.expect(SyntaxKind::Eq);
+                self.parse_assoc_value();
+                self.builder.finish_node();
+            }
+            SyntaxKind::Ident if self.peek_significant(1) == Some(SyntaxKind::Colon) => {
+                self.builder.start_node(SyntaxKind::AssocBoundArg.into());
+                self.bump();
+                self.expect(SyntaxKind::Colon);
+                self.parse_type_bound_list();
                 self.builder.finish_node();
             }
             _ => self.parse_type_ref(),
@@ -1249,6 +1391,45 @@ impl Parser<'_> {
             }
             self.expect(SyntaxKind::RParen);
             self.builder.finish_node();
+        } else if self.peek() == SyntaxKind::Ident
+            && matches!(self.current().text, "poly" | "thin")
+            && self.peek_significant(1) == Some(SyntaxKind::Lt)
+        {
+            if self.current().text == "poly" {
+                self.builder.start_node(SyntaxKind::PolyTypeRef.into());
+                self.bump_as(SyntaxKind::Poly);
+                self.expect(SyntaxKind::Lt);
+                self.parse_type_bound_list();
+                self.consume_trivia();
+                if self.peek() == SyntaxKind::Forbids {
+                    self.bump();
+                    self.parse_constraint_expr();
+                    self.consume_trivia();
+                }
+                if self.peek() == SyntaxKind::Comma {
+                    self.bump();
+                    self.consume_trivia();
+                }
+                if self.peek() == SyntaxKind::Inline {
+                    self.bump();
+                    self.expect(SyntaxKind::Colon);
+                    self.expect(SyntaxKind::IntNumber);
+                    self.consume_trivia();
+                }
+                self.split_shift_close();
+                self.expect(SyntaxKind::Gt);
+                self.builder.finish_node();
+            } else {
+                self.builder.start_node(SyntaxKind::ThinTypeRef.into());
+                self.bump_as(SyntaxKind::Thin);
+                self.expect(SyntaxKind::Lt);
+                self.parse_type_ref();
+                self.split_shift_close();
+                self.expect(SyntaxKind::Gt);
+                self.builder.finish_node();
+            }
+            self.builder.finish_node();
+            return;
         } else {
             self.parse_qual_ident();
             self.parse_type_arg_list_opt();

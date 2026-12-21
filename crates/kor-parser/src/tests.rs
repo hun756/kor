@@ -1202,7 +1202,7 @@ fn unary_bang_operand_takes_index_call_and_literal() {
         .and_then(|operand| operand.call_expr())
         .unwrap();
     assert_eq!(call.callee().unwrap().to_string(), "foo");
-    assert_eq!(call.arg_list().unwrap().exprs().count(), 1);
+    assert_eq!(call.arg_list().unwrap().args().count(), 1);
 
     let literal = stmts[2]
         .let_stmt()
@@ -1665,4 +1665,135 @@ fn delta_is_contextual_so_parameters_may_use_it() {
     let root = parse(source, FileId(0), &mut diagnostics);
     assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
     assert_eq!(root.to_string(), source);
+}
+
+// ---- Sprint 78: named args, distinct struct, assoc shorthand, poly args ----
+
+#[test]
+fn parses_named_call_arguments_losslessly() {
+    let source = "func f(x: i32) {\n  g(b: 2, a: 1)\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let function = source_file
+        .items()
+        .find_map(|item| item.func_decl())
+        .unwrap();
+    let call = function
+        .body()
+        .unwrap()
+        .stmts()
+        .find_map(|statement| statement.expr_stmt())
+        .and_then(|statement| statement.expr())
+        .and_then(|expression| expression.call_expr())
+        .unwrap();
+    let args = call.arg_list().unwrap().args().collect::<Vec<_>>();
+    assert_eq!(args.len(), 2);
+    assert_eq!(args[0].name().as_ref().map(|token| token.text()), Some("b"));
+    assert_eq!(args[0].value().unwrap().to_string(), "2");
+    assert_eq!(args[1].name().as_ref().map(|token| token.text()), Some("a"));
+    assert_eq!(args[1].value().unwrap().to_string(), "1");
+}
+
+#[test]
+fn parses_distinct_struct_tuple_and_body_forms() {
+    let source =
+        "export distinct struct CiEmail(str)\nexport distinct struct RawWrap {\n  value: i32\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let decls = source_file
+        .items()
+        .filter_map(|item| item.struct_decl())
+        .collect::<Vec<_>>();
+    assert_eq!(decls.len(), 2);
+    assert!(decls[0].distinct().is_some());
+    assert!(decls[0].base().is_some());
+    assert_eq!(decls[0].field_decls().count(), 0);
+    assert!(decls[1].distinct().is_some());
+    assert!(decls[1].base().is_none());
+    assert_eq!(decls[1].field_decls().count(), 1);
+}
+
+#[test]
+fn rejects_reserved_raw_field_name_with_e0101() {
+    let source = "export distinct struct BadRawId {\n    raw: str\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert_eq!(root.to_string(), source);
+    let codes = diagnostics
+        .items()
+        .iter()
+        .map(|item| item.code)
+        .collect::<Vec<_>>();
+    assert!(codes.contains(&DiagCode::UnexpectedToken));
+}
+
+#[test]
+fn parses_assoc_shorthand_named_poly_args_and_error_union() {
+    let source = "export interface IReader {\n    type Err: error = IoErr | ParseErr\n    type Effects = {}\n    inout func read(inout dst: u8[]): usize ! Err uses Effects forbids { Blocking }\n}\ntype Reader = poly<IReader<Err = IoErr | ParseErr, Effects = { Fs.Read }, Forbids = { Blocking }>>\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let interface = source_file
+        .items()
+        .find_map(|item| item.interface_decl())
+        .unwrap();
+    let members = interface.interface_members().collect::<Vec<_>>();
+    let associated = members
+        .iter()
+        .filter_map(|member| member.associated_decl())
+        .collect::<Vec<_>>();
+    assert_eq!(associated.len(), 2);
+    assert!(
+        associated[0]
+            .value()
+            .and_then(|value| value.error_union())
+            .is_some()
+    );
+    assert!(
+        associated[1]
+            .value()
+            .and_then(|value| value.constraint_expr())
+            .is_some()
+    );
+    let alias = source_file
+        .items()
+        .find_map(|item| item.type_alias_decl())
+        .unwrap();
+    let poly = alias
+        .target()
+        .and_then(|target| target.poly_type_ref())
+        .unwrap();
+    let bound = poly
+        .type_bound_list()
+        .unwrap()
+        .type_bounds()
+        .next()
+        .unwrap();
+    let assoc_args = bound
+        .type_arg_list()
+        .unwrap()
+        .generic_args()
+        .filter_map(|arg| arg.assoc_eq_arg())
+        .collect::<Vec<_>>();
+    assert_eq!(assoc_args.len(), 3);
+    assert_eq!(
+        assoc_args[0].name().as_ref().map(|token| token.text()),
+        Some("Err")
+    );
+    assert_eq!(
+        assoc_args[1].name().as_ref().map(|token| token.text()),
+        Some("Effects")
+    );
+    assert_eq!(
+        assoc_args[2].name().as_ref().map(|token| token.text()),
+        Some("Forbids")
+    );
 }
