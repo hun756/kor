@@ -198,17 +198,29 @@ fn default_linker_name() -> &'static str {
 }
 
 fn legacy_shim_required(omega: &Omega) -> bool {
-    omega.externs.iter().any(|(_, function)| {
-        let name = function.name.as_str();
-        name.starts_with("kor_rt_")
-            || name.starts_with("__kor_pal_")
-            || name.starts_with("kor_capi_")
-            || name.starts_with("kor_kabi_")
-            || name.starts_with("kor_alloc")
-            || name.starts_with("kor_realloc")
-            || name.starts_with("kor_free")
-            || name == "kor_test_write_stdout"
-    })
+    runtime_helper_ops_present(omega)
+        || omega.externs.iter().any(|(_, function)| {
+            let name = function.name.as_str();
+            name.starts_with("kor_rt_")
+                || name.starts_with("__kor_pal_")
+                || name.starts_with("kor_capi_")
+                || name.starts_with("kor_kabi_")
+                || name.starts_with("kor_alloc")
+                || name.starts_with("kor_realloc")
+                || name.starts_with("kor_free")
+                || name == "kor_test_write_stdout"
+        })
+}
+
+/// WP10: `CpuPause` and `ThreadYield` lower to calls into shim-provided PAL
+/// helpers that are never declared as KIR externs. Without this the extern
+/// name scan would miss them, the zero-shim direct link would be selected,
+/// and the executable would carry undefined `__kor_pal_*` references.
+fn runtime_helper_ops_present(omega: &Omega) -> bool {
+    omega
+        .nodes
+        .iter()
+        .any(|(_, node)| matches!(node.op, KirOp::CpuPause { .. } | KirOp::ThreadYield { .. }))
 }
 
 fn find_lambda(omega: &Omega, name: &str) -> Option<KirLambdaId> {

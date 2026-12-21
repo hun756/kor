@@ -586,14 +586,14 @@ impl FunctionLowerer<'_, '_, '_> {
     }
 }
 
-fn is_signed(ty: &KirType) -> bool {
+pub(super) fn is_signed(ty: &KirType) -> bool {
     matches!(
         ty,
         KirType::I8 | KirType::I16 | KirType::I32 | KirType::I64 | KirType::Isize
     )
 }
 
-fn is_unsigned(ty: &KirType) -> bool {
+pub(super) fn is_unsigned(ty: &KirType) -> bool {
     matches!(
         ty,
         KirType::U8 | KirType::U16 | KirType::U32 | KirType::U64 | KirType::Usize

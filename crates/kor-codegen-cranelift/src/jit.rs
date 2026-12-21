@@ -170,6 +170,10 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         jit_pal_thread_yield as *const () as *const u8,
     );
     builder.symbol(
+        "__kor_pal_cpu_pause",
+        jit_pal_cpu_pause as *const () as *const u8,
+    );
+    builder.symbol(
         "__kor_pal_hw_threads",
         pal_hw_threads as *const () as *const u8,
     );
@@ -2993,6 +2997,9 @@ extern "C" fn jit_pal_thread_join(handle: u64) -> i32 {
 extern "C" fn jit_pal_thread_yield() {
     std::thread::yield_now();
 }
+extern "C" fn jit_pal_cpu_pause() {
+    std::hint::spin_loop();
+}
 unsafe extern "C" fn jit_win_aligned_malloc(size: usize, align: usize) -> *mut u8 {
     jit_aligned_alloc(size, align)
 }
@@ -3651,6 +3658,10 @@ fn pal_thread_yield() {
     std::thread::yield_now();
 }
 
+fn pal_cpu_pause() {
+    std::hint::spin_loop();
+}
+
 fn pal_hw_threads() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from)
 }
@@ -3993,6 +4004,11 @@ pub extern "C" fn __kor_pal_thread_join(handle: u64) -> i32 {
 #[no_mangle]
 pub extern "C" fn __kor_pal_thread_yield() {
     pal_thread_yield();
+}
+
+#[no_mangle]
+pub extern "C" fn __kor_pal_cpu_pause() {
+    pal_cpu_pause();
 }
 
 #[no_mangle]

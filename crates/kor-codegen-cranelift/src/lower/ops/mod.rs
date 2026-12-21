@@ -86,6 +86,10 @@ impl FunctionLowerer<'_, '_, '_> {
             | KirOp::AtomicRmw { .. }
             | KirOp::AtomicCas { .. }
             | KirOp::AtomicFence { .. }
+            | KirOp::AtomicCasWeak { .. }
+            | KirOp::CpuPause { .. }
+            | KirOp::ThreadYield { .. }
+            | KirOp::AtomicCompilerFence { .. }
             | KirOp::ElemPtr { .. }
             | KirOp::BoundsCheck { .. }
             | KirOp::SliceBoundsCheck { .. }

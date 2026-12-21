@@ -503,6 +503,9 @@ pub(super) fn atomic_store(
     }
 }
 
+/// `op` domain: 0 Add, 1 Sub, 2 And, 3 Or, 4 Xor, 5 Xchg (Sprint 79) plus
+/// WP10's 6 Nand, 7 Min, 8 Max. Min/Max take their signedness from the
+/// pointee type, so they need no extra operand and no separate opcode.
 pub(super) fn atomic_rmw(
     ctx: &mut NodeCheckCtx<'_>,
     state: KirValId,
@@ -526,7 +529,7 @@ pub(super) fn atomic_rmw(
         (Some(kind), Some(pointee)) => atomic_value_result_ok(omega, ctx.results, kind, pointee, 2),
         _ => false,
     };
-    if op > 5 || ordering > 4 || !value_ok || !results_ok {
+    if op > 8 || ordering > 4 || !value_ok || !results_ok {
         ctx.fail("AtomicRmw op/ordering, pointer, value, or result type mismatch");
     }
 }
@@ -538,6 +541,41 @@ pub(super) fn atomic_cas(
     expected: KirValId,
     desired: KirValId,
     ordering: u8,
+) {
+    atomic_cas_checks(ctx, state, ptr, expected, desired, ordering, "AtomicCas");
+}
+
+/// WP10 tag 99. A weak compare-exchange may fail spuriously, which is a
+/// lowering obligation on the caller (retry loop) rather than a type
+/// difference, so the operand, result and ordering contract is exactly
+/// `AtomicCas`.
+pub(super) fn atomic_cas_weak(
+    ctx: &mut NodeCheckCtx<'_>,
+    state: KirValId,
+    ptr: KirValId,
+    expected: KirValId,
+    desired: KirValId,
+    ordering: u8,
+) {
+    atomic_cas_checks(
+        ctx,
+        state,
+        ptr,
+        expected,
+        desired,
+        ordering,
+        "AtomicCasWeak",
+    );
+}
+
+fn atomic_cas_checks(
+    ctx: &mut NodeCheckCtx<'_>,
+    state: KirValId,
+    ptr: KirValId,
+    expected: KirValId,
+    desired: KirValId,
+    ordering: u8,
+    label: &str,
 ) {
     let omega = ctx.omega;
     let state_kind = omega
@@ -559,7 +597,9 @@ pub(super) fn atomic_cas(
         _ => false,
     };
     if ordering > 4 || !operands_ok || !results_ok {
-        ctx.fail("AtomicCas ordering, pointer, value, or result type mismatch");
+        ctx.fail(format!(
+            "{label} ordering, pointer, value, or result type mismatch"
+        ));
     }
 }
 
@@ -580,5 +620,44 @@ pub(super) fn atomic_fence(ctx: &mut NodeCheckCtx<'_>, state: KirValId, ordering
     };
     if ordering > 4 || !results_ok {
         ctx.fail("AtomicFence ordering or result type mismatch");
+    }
+}
+
+/// WP10 shared shape for the state-only ops (tags 100..102): they take no
+/// value operands and produce exactly the next state of whichever chain
+/// (`Mem` or `Atomic`) they were fed, so the state chain that already
+/// orders memory traffic stays unbroken through them.
+fn state_passthrough_ok(ctx: &NodeCheckCtx<'_>, state: KirValId) -> bool {
+    let omega = ctx.omega;
+    match omega
+        .value_type(state)
+        .and_then(|ty| atomic_state_kind(omega, ty))
+    {
+        Some(kind) => {
+            ctx.results.len() == 1
+                && omega
+                    .value_type(ctx.results[0])
+                    .and_then(|ty| omega.types.get(ty))
+                    == Some(&KirType::State(kind))
+        }
+        None => false,
+    }
+}
+
+pub(super) fn cpu_pause(ctx: &mut NodeCheckCtx<'_>, state: KirValId) {
+    if !state_passthrough_ok(ctx, state) {
+        ctx.fail("CpuPause state operand or result type mismatch");
+    }
+}
+
+pub(super) fn thread_yield(ctx: &mut NodeCheckCtx<'_>, state: KirValId) {
+    if !state_passthrough_ok(ctx, state) {
+        ctx.fail("ThreadYield state operand or result type mismatch");
+    }
+}
+
+pub(super) fn atomic_compiler_fence(ctx: &mut NodeCheckCtx<'_>, state: KirValId) {
+    if !state_passthrough_ok(ctx, state) {
+        ctx.fail("AtomicCompilerFence state operand or result type mismatch");
     }
 }

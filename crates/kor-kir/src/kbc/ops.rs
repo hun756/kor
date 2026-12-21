@@ -111,6 +111,10 @@ pub(super) fn write_op(output: &mut Vec<u8>, op: &KirOp) {
         KirOp::SimdShuffle { .. } => 96,
         KirOp::SimdBitmask { .. } => 97,
         KirOp::SimdReduce { .. } => 98,
+        KirOp::AtomicCasWeak { .. } => 99,
+        KirOp::CpuPause { .. } => 100,
+        KirOp::ThreadYield { .. } => 101,
+        KirOp::AtomicCompilerFence { .. } => 102,
     };
     write_u8(output, tag);
     match op {
@@ -287,6 +291,24 @@ pub(super) fn write_op(output: &mut Vec<u8>, op: &KirOp) {
         KirOp::AtomicFence { state, ordering } => {
             write_u32(output, state.raw_u32());
             write_u8(output, *ordering);
+        }
+        KirOp::AtomicCasWeak {
+            state,
+            ptr,
+            expected,
+            desired,
+            ordering,
+        } => {
+            write_u32(output, state.raw_u32());
+            write_u32(output, ptr.raw_u32());
+            write_u32(output, expected.raw_u32());
+            write_u32(output, desired.raw_u32());
+            write_u8(output, *ordering);
+        }
+        KirOp::CpuPause { state }
+        | KirOp::ThreadYield { state }
+        | KirOp::AtomicCompilerFence { state } => {
+            write_u32(output, state.raw_u32());
         }
         KirOp::SimdSplat { simd_ty, val } => {
             write_u32(output, simd_ty.raw_u32());
@@ -740,6 +762,22 @@ pub(super) fn read_op(reader: &mut Reader<'_>) -> Result<KirOp, KbcError> {
             vec: read_idx(reader)?,
             op: reader.u8()?,
         },
+        99 => KirOp::AtomicCasWeak {
+            state: read_idx(reader)?,
+            ptr: read_idx(reader)?,
+            expected: read_idx(reader)?,
+            desired: read_idx(reader)?,
+            ordering: reader.u8()?,
+        },
+        100 => KirOp::CpuPause {
+            state: read_idx(reader)?,
+        },
+        101 => KirOp::ThreadYield {
+            state: read_idx(reader)?,
+        },
+        102 => KirOp::AtomicCompilerFence {
+            state: read_idx(reader)?,
+        },
         _ => return Err(KbcError::MalformedHeader("invalid opcode tag".into())),
     })
 }
@@ -845,6 +883,10 @@ pub(super) fn write_op_v3(output: &mut Vec<u8>, op: &KirOp) {
         KirOp::SimdShuffle { .. } => 96,
         KirOp::SimdBitmask { .. } => 97,
         KirOp::SimdReduce { .. } => 98,
+        KirOp::AtomicCasWeak { .. } => 99,
+        KirOp::CpuPause { .. } => 100,
+        KirOp::ThreadYield { .. } => 101,
+        KirOp::AtomicCompilerFence { .. } => 102,
     };
     write_u8(output, tag);
     match op {
@@ -937,6 +979,24 @@ pub(super) fn write_op_v3(output: &mut Vec<u8>, op: &KirOp) {
         KirOp::AtomicFence { state, ordering } => {
             write_uleb32(output, state.raw_u32());
             write_u8(output, *ordering);
+        }
+        KirOp::AtomicCasWeak {
+            state,
+            ptr,
+            expected,
+            desired,
+            ordering,
+        } => {
+            write_uleb32(output, state.raw_u32());
+            write_uleb32(output, ptr.raw_u32());
+            write_uleb32(output, expected.raw_u32());
+            write_uleb32(output, desired.raw_u32());
+            write_u8(output, *ordering);
+        }
+        KirOp::CpuPause { state }
+        | KirOp::ThreadYield { state }
+        | KirOp::AtomicCompilerFence { state } => {
+            write_uleb32(output, state.raw_u32());
         }
         KirOp::SimdSplat { simd_ty, val } => {
             write_uleb32(output, simd_ty.raw_u32());
@@ -1463,6 +1523,22 @@ pub(super) fn read_op_v3(reader: &mut Reader<'_>) -> Result<KirOp, KbcError> {
         98 => KirOp::SimdReduce {
             vec: read_idx_v3(reader)?,
             op: reader.u8()?,
+        },
+        99 => KirOp::AtomicCasWeak {
+            state: read_idx_v3(reader)?,
+            ptr: read_idx_v3(reader)?,
+            expected: read_idx_v3(reader)?,
+            desired: read_idx_v3(reader)?,
+            ordering: reader.u8()?,
+        },
+        100 => KirOp::CpuPause {
+            state: read_idx_v3(reader)?,
+        },
+        101 => KirOp::ThreadYield {
+            state: read_idx_v3(reader)?,
+        },
+        102 => KirOp::AtomicCompilerFence {
+            state: read_idx_v3(reader)?,
         },
         _ => return Err(KbcError::MalformedHeader("invalid opcode tag".into())),
     })

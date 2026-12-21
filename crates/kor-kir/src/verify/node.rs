@@ -115,6 +115,16 @@ pub(super) fn check_node(
             ordering,
         } => ops_mem::atomic_cas(&mut ctx, state, ptr, expected, desired, ordering),
         KirOp::AtomicFence { state, ordering } => ops_mem::atomic_fence(&mut ctx, state, ordering),
+        KirOp::AtomicCasWeak {
+            state,
+            ptr,
+            expected,
+            desired,
+            ordering,
+        } => ops_mem::atomic_cas_weak(&mut ctx, state, ptr, expected, desired, ordering),
+        KirOp::CpuPause { state } => ops_mem::cpu_pause(&mut ctx, state),
+        KirOp::ThreadYield { state } => ops_mem::thread_yield(&mut ctx, state),
+        KirOp::AtomicCompilerFence { state } => ops_mem::atomic_compiler_fence(&mut ctx, state),
         KirOp::SimdSplat { simd_ty, val } => ops_simd::simd_splat(&mut ctx, simd_ty, val),
         KirOp::SimdLoad {
             state,

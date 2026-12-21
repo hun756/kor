@@ -9,7 +9,7 @@ use kor_kir::{KirOp, KirType, KirTypeId, KirValId};
 use crate::CodegenError;
 use crate::lower::{FunctionLowerer, LoweredVal, NodeOutcome};
 
-use super::{single_lowered, single_scalar};
+use super::{arith::is_signed, single_lowered, single_scalar};
 
 impl FunctionLowerer<'_, '_, '_> {
     pub(super) fn lower_mem(
@@ -69,6 +69,18 @@ impl FunctionLowerer<'_, '_, '_> {
             } => self.lower_atomic_cas(*state, *ptr, *expected, *desired, *ordering, results),
             KirOp::AtomicFence { state, ordering } => {
                 self.lower_atomic_fence(*state, *ordering, results)
+            }
+            KirOp::AtomicCasWeak {
+                state,
+                ptr,
+                expected,
+                desired,
+                ordering,
+            } => self.lower_atomic_cas_weak(*state, *ptr, *expected, *desired, *ordering, results),
+            KirOp::CpuPause { state } => self.lower_cpu_pause(*state, results),
+            KirOp::ThreadYield { state } => self.lower_thread_yield(*state, results),
+            KirOp::AtomicCompilerFence { state } => {
+                self.lower_atomic_compiler_fence(*state, results)
             }
             KirOp::PtrCast { ptr, .. } => {
                 let _ = self.single_result(results)?;
@@ -493,12 +505,25 @@ impl FunctionLowerer<'_, '_, '_> {
         let pointer = self.eval_operand(ptr)?;
         let operand = self.eval_operand(value)?;
         let ty = self.atomic_clif_ty(ptr, results[0])?;
+        let signed_min_max = self.atomic_pointee_signed(results[0]);
         let clif_op = match op {
             0 => cranelift_codegen::ir::AtomicRmwOp::Add,
             1 => cranelift_codegen::ir::AtomicRmwOp::Sub,
             2 => cranelift_codegen::ir::AtomicRmwOp::And,
             3 => cranelift_codegen::ir::AtomicRmwOp::Or,
             4 => cranelift_codegen::ir::AtomicRmwOp::Xor,
+            5 => cranelift_codegen::ir::AtomicRmwOp::Xchg,
+            6 => cranelift_codegen::ir::AtomicRmwOp::Nand,
+            // WP10: Min/Max are the only RMW ops whose result depends on the
+            // pointee's signedness, mirroring how scalar `cmp` picks its
+            // condition code. Non-integer pointees (bool, ptr) take the
+            // unsigned branch, which is total for them.
+            7 if signed_min_max => cranelift_codegen::ir::AtomicRmwOp::Smin,
+            7 => cranelift_codegen::ir::AtomicRmwOp::Umin,
+            8 if signed_min_max => cranelift_codegen::ir::AtomicRmwOp::Smax,
+            8 => cranelift_codegen::ir::AtomicRmwOp::Umax,
+            // The verifier caps `op` at 8; anything else keeps the exchange
+            // behaviour this fallback had before WP10.
             _ => cranelift_codegen::ir::AtomicRmwOp::Xchg,
         };
         let old = self
@@ -538,6 +563,98 @@ impl FunctionLowerer<'_, '_, '_> {
             .atomic_cas(MemFlags::trusted(), pointer, exp, des);
         Ok(NodeOutcome {
             values: vec![LoweredVal::Scalar(old), LoweredVal::Void],
+            terminated: false,
+        })
+    }
+
+    /// WP10: signedness of an atomic pointee, read from the KIR type of the
+    /// op's value result. The verifier already forces that result type and
+    /// the pointer's pointee type to agree.
+    fn atomic_pointee_signed(&self, result: KirValId) -> bool {
+        self.omega
+            .value_type(result)
+            .and_then(|ty| self.omega.types.get(ty))
+            .is_some_and(is_signed)
+    }
+
+    /// WP10 tag 99. A strong compare-exchange is a valid implementation of
+    /// the weak one: weak only *permits* spurious failure, and the callers
+    /// that rely on it already retry, so reusing the strong emission is
+    /// stronger-than-required rather than unsound.
+    fn lower_atomic_cas_weak(
+        &mut self,
+        state: KirValId,
+        ptr: KirValId,
+        expected: KirValId,
+        desired: KirValId,
+        ordering: u8,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        if results.len() != 2 {
+            return Err(CodegenError::UnsupportedOp(
+                "AtomicCasWeak must produce a value and a state".into(),
+            ));
+        }
+        self.lower_atomic_cas(state, ptr, expected, desired, ordering, results)
+    }
+
+    /// WP10 tag 100. Cranelift 0.119 has no pause/spin-hint instruction in
+    /// its IR, so the hint goes through the `__kor_pal_cpu_pause` runtime
+    /// helper, which is `std::hint::spin_loop()` (`pause` on x86_64, `yield`
+    /// on aarch64). The call is also a scheduling barrier — strictly stronger
+    /// than a bare hint, never unsound, and never a trap path.
+    fn lower_cpu_pause(
+        &mut self,
+        state: KirValId,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let _ = self.value(state)?;
+        let Some(func_ref) = self.pause_func_ref() else {
+            return Err(CodegenError::UnsupportedOp(
+                "CpuPause has no cpu pause runtime import".into(),
+            ));
+        };
+        self.builder.ins().call(func_ref, &[]);
+        Ok(NodeOutcome {
+            values: vec![LoweredVal::Void; results.len()],
+            terminated: false,
+        })
+    }
+
+    /// WP10 tag 101: calls the existing `__kor_pal_thread_yield` runtime
+    /// helper (`std::thread::yield_now`). Only the state chain is threaded;
+    /// the helper takes and returns nothing across the ABI.
+    fn lower_thread_yield(
+        &mut self,
+        state: KirValId,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let _ = self.value(state)?;
+        let Some(func_ref) = self.yield_func_ref() else {
+            return Err(CodegenError::UnsupportedOp(
+                "ThreadYield has no thread yield runtime import".into(),
+            ));
+        };
+        self.builder.ins().call(func_ref, &[]);
+        Ok(NodeOutcome {
+            values: vec![LoweredVal::Void; results.len()],
+            terminated: false,
+        })
+    }
+
+    /// WP10 tag 102: a compiler reordering barrier, so no hardware fence is
+    /// emitted. Ordering comes from the node's place in the state chain and
+    /// from the side effects of the surrounding CLIF memory operations, which
+    /// the backend may not reorder past one another — the same instruction
+    /// budget a C++ `atomic_signal_fence` compiles to.
+    fn lower_atomic_compiler_fence(
+        &mut self,
+        state: KirValId,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let _ = self.value(state)?;
+        Ok(NodeOutcome {
+            values: vec![LoweredVal::Void; results.len()],
             terminated: false,
         })
     }
