@@ -21,6 +21,7 @@ import kir.ctx_eval {
     SK_SCALAR,
     badE,
     bindAliasSlot,
+    bindFind,
     bindPush,
     bindRestore,
     bindScope,
@@ -98,6 +99,8 @@ import kir.tymap {
     fieldTyKir,
     valueTyKir
 }
+import kir.tymap_extra { semaTyOfKir }
+import kir.mono { NONE_MONO }
 import kir.ctrl {
     ensureRetFlag,
     escapeScanNode,
@@ -336,6 +339,44 @@ export func bindParams(inout m: KirModule, inout c: LCtx, inout interner: Intern
         }
         k += 1
     }
+    armMoveReceiverDrop(inout m, inout c, inout interner, idx)
+}
+
+// A `move` receiver is owned by the callee, so its automatic destroy is armed
+// here exactly like a moved parameter. `consume(move this)` disarms the entry
+// through the ordinary move lowering; a `move func` that neither consumes nor
+// transfers `this` keeps normal drop semantics.
+func armMoveReceiverDrop(inout m: KirModule, inout c: LCtx, inout interner: Interner, idx: usize) {
+    const it = c.module.items[idx]
+    if it.recvMode != ParamMode.Move || it.ownerItemIdx == NO_ITEM {
+        return
+    }
+    const thisSym = interner.intern("this")
+    const slot = bindFind(c, thisSym)
+    if slot == NO_SLOT {
+        return
+    }
+    let thisPtrTy = thisOf(c, idx.toU32())
+    if thisPtrTy == NO_TY && c.types.mono.curMonoIdx != NONE_MONO {
+        const mm = c.types.mono.methods.asSlice()[c.types.mono.curMonoIdx.toUsize()]
+        const base = if mm.kirSretTy != NO_TY {
+            1
+        } else {
+            0
+        }
+        const sig = c.types.pool.fnSigOf(mm.kirSigTy)
+        if base < sig.paramCount {
+            thisPtrTy = c.types.pool.fnParamAt(mm.kirSigTy, base.toUsize())
+        }
+    }
+    if thisPtrTy == NO_TY {
+        return
+    }
+    const recvTy = semaTyOfKir(inout m, inout c, pointeeOf(inout m, thisPtrTy))
+    if (recvTy == TY_NONE || recvTy == TY_UNKNOWN) || !isOwnedTyId(inout m, inout c, inout interner, recvTy) {
+        return
+    }
+    ownedPush(inout m, inout c, slot, recvTy)
 }
 // A scan of the function's CST subtree. Any return/throw/try forces the
 // retFlag slot to exist (initialized false) before the first statement, so
