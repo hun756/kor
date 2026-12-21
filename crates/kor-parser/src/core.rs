@@ -40,6 +40,7 @@ impl Parser<'_> {
             SyntaxKind::Raw if self.peek_significant(1) == Some(SyntaxKind::Extern) => {
                 self.extern_decl();
             }
+            SyntaxKind::Static if self.at_static_mut_decl(0) => self.static_decl(),
             SyntaxKind::Func
             | SyntaxKind::In
             | SyntaxKind::Inout
@@ -58,6 +59,8 @@ impl Parser<'_> {
                     && self.peek_significant(2) == Some(SyntaxKind::Extern)
                 {
                     self.extern_decl();
+                } else if self.at_static_mut_decl(1) {
+                    self.static_decl();
                 } else if self.peek_significant(1) == Some(SyntaxKind::Type) {
                     self.type_alias_decl();
                 } else if self.peek_significant(1).is_some_and(|kind| {

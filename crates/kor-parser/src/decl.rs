@@ -62,6 +62,20 @@ impl Parser<'_> {
                 self.builder.finish_node();
             }
             SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
+                if self.at_static_mut_decl(1) =>
+            {
+                self.parse_static_contents();
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::StaticDecl.into());
+                self.builder.finish_node();
+            }
+            SyntaxKind::Static if self.at_static_mut_decl(0) => {
+                self.parse_static_contents();
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::StaticDecl.into());
+                self.builder.finish_node();
+            }
+            SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
                 if self.peek_significant(1) == Some(SyntaxKind::Type) =>
             {
                 self.parse_type_alias_contents();
@@ -256,6 +270,86 @@ impl Parser<'_> {
         self.builder.start_node(SyntaxKind::MetaConstDecl.into());
         self.parse_meta_const_contents();
         self.builder.finish_node();
+    }
+
+    pub(super) fn static_decl(&mut self) {
+        self.builder.start_node(SyntaxKind::StaticDecl.into());
+        self.parse_attributes();
+        self.parse_static_contents();
+        self.builder.finish_node();
+    }
+
+    /// `static mut NAME: Type = expr` (module-level writable storage). The
+    /// `mut` keyword is contextual in KOR-0 (`mut` lexes as an identifier).
+    fn parse_static_contents(&mut self) {
+        self.consume_trivia();
+        if matches!(
+            self.peek(),
+            SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
+        ) {
+            self.builder.start_node(SyntaxKind::Visibility.into());
+            self.bump();
+            self.builder.finish_node();
+            self.consume_trivia();
+        }
+        self.expect(SyntaxKind::Static);
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Ident && self.current().text == "mut" {
+            self.bump();
+        } else {
+            self.error_here(
+                DiagCode::UnexpectedToken,
+                "expected `mut` in static mut declaration",
+            );
+            self.builder.token(SyntaxKind::Missing.into(), "");
+        }
+        self.expect(SyntaxKind::Ident);
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Colon {
+            self.bump();
+            self.parse_type_ref();
+            self.consume_trivia();
+        }
+        if self.peek() == SyntaxKind::Eq {
+            self.bump();
+            self.expression(0, true);
+        }
+        self.finish_statement();
+    }
+
+    /// Returns the `skip`th significant token from the cursor.
+    fn significant_token(&self, skip: usize) -> Option<&kor_lexer::Token<'_>> {
+        let mut position = self.position;
+        let mut remaining = skip;
+        while let Some(token) = self.tokens.get(position) {
+            if !token.kind.is_trivia() {
+                if remaining == 0 {
+                    return Some(token);
+                }
+                remaining -= 1;
+            }
+            position += 1;
+        }
+        None
+    }
+
+    /// True when the significant token run at `skip` starts a `static mut`
+    /// declaration (`static mut NAME`), as opposed to a `static func` one.
+    pub(super) fn at_static_mut_decl(&self, skip: usize) -> bool {
+        let Some(static_token) = self.significant_token(skip) else {
+            return false;
+        };
+        if static_token.kind != SyntaxKind::Static {
+            return false;
+        }
+        let Some(mut_token) = self.significant_token(skip + 1) else {
+            return false;
+        };
+        if mut_token.kind != SyntaxKind::Ident || mut_token.text != "mut" {
+            return false;
+        }
+        self.significant_token(skip + 2)
+            .is_some_and(|name| name.kind == SyntaxKind::Ident)
     }
 
     fn parse_meta_const_contents(&mut self) {
