@@ -124,7 +124,7 @@ import syntax.parser_core { skipTrivia, tokIs, tokText }
 import syntax.ast { argNameSymOf }
 import syntax.tree { firstChildOf, nextSiblingOf, findChildKind }
 import sema.body_hook { ExprWalkHook }
-import sema.body_base { projFieldBit, applyBinary, findPropItem }
+import sema.body_base { projFieldBit, applyBinary, findPropItem, errTyContainsCancelErr }
 import sema.effect_audit {
     firstSigTok,
     emitMethodCallParensDiag,
@@ -1055,12 +1055,16 @@ func walkExprNode(
             return blankE()
         }
         const opIdx = opTokBetween(c, lhsId, rhsId)
+        c.lastCallErrTy = TY_NONE
         const lhs = hook.walk(inout prog, inout interner, inout c, lhsId, inout hook)
+        const lhsErrTy = c.lastCallErrTy
         // Binding form `catch (err) => ...`: the parenthesised identifier
-        // between the `catch` token and the fallback becomes a local typed
-        // with this function's declared error type for the fallback walk.
+        // becomes a local typed with the caught error set; `catch (_)`
+        // is a wildcard binding and may not swallow CancelErr.
         let bindSym: u32 = 0
         let bindTok: usize = 0
+        let isWildBind = false
+        let wildTok: usize = 0
         {
             let bi = node.firstTok
             let bstop = node.firstTok + node.tokCount
@@ -1078,8 +1082,13 @@ func walkExprNode(
                                 let ai = qi + 1
                                 skipTrivia(c.toks, inout ai)
                                 if ai < bstop && ai < c.toks.len && tokIs(c.src, c.toks, ai, "=>") {
-                                    bindSym = c.toks[ni].sym
-                                    bindTok = ni
+                                    if tokIs(c.src, c.toks, ni, "_") {
+                                        isWildBind = true
+                                        wildTok = ni
+                                    } else {
+                                        bindSym = c.toks[ni].sym
+                                        bindTok = ni
+                                    }
                                 }
                             }
                         }
@@ -1089,9 +1098,14 @@ func walkExprNode(
                 bi += 1
             }
         }
+        if isWildBind && errTyContainsCancelErr(prog, interner, lhsErrTy) {
+            emitTok(inout c, .CancelErrWildcardForbidden, 0, wildTok)
+        }
         let savedTop = c.localTop
         if bindSym != 0 {
-            let bty: TyId = if c.fnErrTy == TY_NONE {
+            let bty: TyId = if lhsErrTy != TY_NONE && lhsErrTy != TY_UNKNOWN {
+                lhsErrTy
+            } else if c.fnErrTy == TY_NONE {
                 TY_UNKNOWN
             } else {
                 c.fnErrTy
@@ -1367,6 +1381,10 @@ export func checkModuleBodies(
         deferMode: DEF_NORMAL,
         fnDeclaredEff: 0,
         fnErrTy: TY_NONE,
+        lastCallErrTy: TY_NONE,
+        lockDepth: 0,
+        lockForbidsMask: 0,
+        lockForbidsProp: 0,
         rawDepth: 0,
         projectionActive: false,
         projectionFields: List<u32>.withCapacity(4),
