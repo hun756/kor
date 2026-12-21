@@ -39,6 +39,7 @@ import sema.effects.mask {
     FXM_PROP_OBSERVABILITY,
     FXM_FXF_PURE,
     FXM_FXF_HAS_USES,
+    FXM_FXF_FORBIDS_PROJ,
     FXM_FXF_TRUSTED,
     FXM_FXF_PARAM_USES,
     FXM_NO_ITEM,
@@ -211,6 +212,21 @@ func captureItem(inout prog: SemaProgram, src: Str, toks: Token[], nodes: Syntax
         const cn = nodes[child.toUsize()]
         if cn.kind == NodeKind.UsesClause && cn.firstTok < toks.len {
             const isUses: bool = tokIs(src, toks, cn.firstTok, "uses")
+            let forbProj: bool = false
+            if !isUses {
+                const afterKwF = triviaEndAt(toks, cn.firstTok + 1)
+                const stopF = cn.firstTok + cn.tokCount
+                if afterKwF < stopF && !tokIs(src, toks, afterKwF, "{") {
+                    let tiF = afterKwF
+                    while tiF < stopF {
+                        if tokIs(src, toks, tiF, ".") {
+                            forbProj = true
+                            break
+                        }
+                        tiF += 1
+                    }
+                }
+            }
             if isUses {
                 const afterKw = triviaEndAt(toks, cn.firstTok + 1)
                 const braced: bool = afterKw < toks.len && tokIs(src, toks, afterKw, "{")
@@ -256,6 +272,9 @@ func captureItem(inout prog: SemaProgram, src: Str, toks: Token[], nodes: Syntax
             } else if !set.bad {
                 mutForbids |= set.eff.bits
                 mutForbidsProp |= set.props.bits
+                if forbProj {
+                    mutFlags |= FXM_FXF_FORBIDS_PROJ
+                }
             }
         }
         child = cn.nextSibling
@@ -366,7 +385,9 @@ func applyCallCallee(
     caller: SemaItem,
     callerIdx: u32,
     calleeIdx: u32,
-    callStrip: EffectMask
+    callStrip: EffectMask,
+    usesOverride: u64,
+    hasOverride: bool
 ) uses { Alloc.Heap } {
     if calleeIdx == NONE_ITEM || calleeIdx == FXM_NO_ITEM || calleeIdx.toUsize() >= prog.items.len() {
         return
@@ -383,7 +404,9 @@ func applyCallCallee(
             callerIdx,
             calleeIdx,
             callStrip.bits)
-        if (calleeIt.fxFlags & FXM_FXF_HAS_USES) != 0 && (caller.fxFlags & FXM_FXF_PARAM_USES) == 0 {
+        if hasOverride {
+            mutDirect = mutDirect.union(EffectMask.of(usesOverride).without(callStrip))
+        } else if (calleeIt.fxFlags & FXM_FXF_HAS_USES) != 0 && (caller.fxFlags & FXM_FXF_PARAM_USES) == 0 {
             mutDirect = mutDirect.union(EffectMask.of(calleeIt.fxUses).without(callStrip))
         }
     }
@@ -449,7 +472,13 @@ func walkBody(inout prog: SemaProgram, src: Str, toks: Token[], nodes: SyntaxNod
                         haveResolved = true
                     }
                     if haveResolved {
-                        applyCallCallee(inout prog, inout mutDirect, toks, tokIdx, it, itemIdx, resolvedTarget, callStrip.union(resolvedStrip))
+                        let usesOv: u64 = 0
+                        let hasOv = false
+                        if const hitU = prog.fxCallUses.get(fxCallKey(it.modIdx, nid)) {
+                            usesOv = hitU & 0x7FFFFFFFFFFFFFFF
+                            hasOv = true
+                        }
+                        applyCallCallee(inout prog, inout mutDirect, toks, tokIdx, it, itemIdx, resolvedTarget, callStrip.union(resolvedStrip), usesOv, hasOv)
                     } else if target.isMember {
                         let midx = if const headM = prog.fxMethodHead.get(target.nameSym) {
                             headM
@@ -457,12 +486,12 @@ func walkBody(inout prog: SemaProgram, src: Str, toks: Token[], nodes: SyntaxNod
                             NONE_ITEM
                         }
                         while midx != NONE_ITEM {
-                            applyCallCallee(inout prog, inout mutDirect, toks, tokIdx, it, itemIdx, midx, callStrip)
+                            applyCallCallee(inout prog, inout mutDirect, toks, tokIdx, it, itemIdx, midx, callStrip, 0, false)
                             midx = methodNextOf(prog, midx)
                         }
                     } else {
                         const calleeIdx: u32 = resolveCalleeItem(prog, target.nameSym, it.modIdx)
-                        applyCallCallee(inout prog, inout mutDirect, toks, tokIdx, it, itemIdx, calleeIdx, callStrip)
+                        applyCallCallee(inout prog, inout mutDirect, toks, tokIdx, it, itemIdx, calleeIdx, callStrip, 0, false)
                     }
                 }
             }
