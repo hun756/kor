@@ -117,16 +117,29 @@ impl HirLowerer<'_> {
         let Some(ty) = ty else {
             return type_ref_summary(None);
         };
+        let tuple = ty.tuple_type().map(|tuple| {
+            tuple
+                .type_refs()
+                .map(|inner| self.type_ref(Some(&inner)))
+                .collect::<Vec<_>>()
+        });
+        let name = ty
+            .qual_ident()
+            .map(|path| path.syntax().text().to_string())
+            .unwrap_or_else(|| {
+                if tuple.is_some() {
+                    String::new()
+                } else {
+                    "i32".into()
+                }
+            });
         let type_args = ty
             .type_arg_list()
             .map(|list| self.generic_args(&list))
             .unwrap_or_default();
         let array_len = self.array_len(ty);
         TypeRefSummary {
-            name: ty
-                .qual_ident()
-                .map(|path| path.syntax().text().to_string())
-                .unwrap_or_else(|| "i32".into()),
+            name,
             type_args,
             pointer: ty
                 .type_suffixs()
@@ -147,6 +160,7 @@ impl HirLowerer<'_> {
                 .any(|suffix| suffix.slice_suffix().is_some())
                 .then_some(false),
             array_len,
+            tuple,
         }
     }
 
@@ -178,13 +192,21 @@ pub(super) fn type_ref_summary(ty: Option<&ast::TypeRef>) -> TypeRefSummary {
             optional: false,
             slice: None,
             array_len: None,
+            tuple: None,
         };
     };
+    let has_tuple = ty.tuple_type().is_some();
     TypeRefSummary {
         name: ty
             .qual_ident()
             .map(|path| path.syntax().text().to_string())
-            .unwrap_or_else(|| "i32".into()),
+            .unwrap_or_else(|| {
+                if has_tuple {
+                    String::new()
+                } else {
+                    "i32".into()
+                }
+            }),
         type_args: ty
             .type_arg_list()
             .map(|list| {
@@ -220,6 +242,12 @@ pub(super) fn type_ref_summary(ty: Option<&ast::TypeRef>) -> TypeRefSummary {
             .any(|suffix| suffix.slice_suffix().is_some())
             .then_some(false),
         array_len: summary_array_len(ty),
+        tuple: ty.tuple_type().map(|tuple| {
+            tuple
+                .type_refs()
+                .map(|inner| type_ref_summary(Some(&inner)))
+                .collect()
+        }),
     }
 }
 

@@ -56,6 +56,8 @@ pub struct TypeRefSummary {
     pub slice: Option<bool>,
     /// `Some(len)` for a fixed-size array `T[N]`.
     pub array_len: Option<ArrayLenSummary>,
+    /// `Some(elements)` for an anonymous product type `(T1, T2)`.
+    pub tuple: Option<Vec<TypeRefSummary>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,10 +103,17 @@ pub enum ReceiverMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VariantFieldSummary {
+    pub name: Option<SymId>,
+    pub ty: TypeRefSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldDeclSummary {
     pub visibility: Visibility,
     pub name: SymId,
     pub ty: TypeRefSummary,
+    pub forward: Option<Vec<TypeRefSummary>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,7 +127,7 @@ pub struct GenericParamSummary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnumVariantSummary {
     pub name: SymId,
-    pub fields: Vec<TypeRefSummary>,
+    pub fields: Vec<VariantFieldSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,6 +163,7 @@ pub struct EnumDeclSummary {
     pub name: SymId,
     pub visibility: Visibility,
     pub backing_ty: Option<TypeRefSummary>,
+    pub common_fields: Vec<FieldDeclSummary>,
     pub variants: Vec<EnumVariantSummary>,
     pub span: TextSpan,
 }

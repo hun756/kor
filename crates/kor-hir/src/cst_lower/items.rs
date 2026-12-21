@@ -12,7 +12,8 @@ use crate::hir::{
 use crate::item::{
     EnumDeclSummary, EnumVariantSummary, ExternFuncItem, FieldDeclSummary, FuncSigItem,
     InterfaceDeclSummary, MetaConstSummary, ParamSig, ProfileSet, ReceiverMode, TypeAliasItem,
-    TypeDeclKind, TypeDeclSummary, UnitDeclSummary, UnitExprSummary, Visibility,
+    TypeDeclKind, TypeDeclSummary, UnitDeclSummary, UnitExprSummary, VariantFieldSummary,
+    Visibility,
 };
 
 use super::types::{type_ref_summary, unit_factors};
@@ -306,6 +307,12 @@ impl HirLowerer<'_> {
         let name = self.name_of(decl.name());
         let visibility = visibility_of(decl.visibility());
         let backing_ty = decl.backing().as_ref().map(|ty| self.type_ref(Some(ty)));
+        let mut common_fields = Vec::new();
+        for common in decl.enum_commons() {
+            for field in common.field_decls() {
+                common_fields.push(self.lower_field_decl(&field));
+            }
+        }
         let mut summaries = Vec::new();
         let mut hirs = Vec::new();
         for variant in decl.enum_variants() {
@@ -313,15 +320,23 @@ impl HirLowerer<'_> {
                 continue;
             };
             let variant_name = self.interner.intern(token.text());
-            let fields = variant
-                .variant_payload()
-                .map(|payload| {
-                    payload
-                        .type_refs()
-                        .map(|ty| self.type_ref(Some(&ty)))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
+            let mut fields = Vec::new();
+            if let Some(payload) = variant.variant_payload() {
+                for ty in payload.type_refs() {
+                    fields.push(VariantFieldSummary {
+                        name: None,
+                        ty: self.type_ref(Some(&ty)),
+                    });
+                }
+            } else if let Some(named) = variant.enum_variant_fields() {
+                for field in named.field_decls() {
+                    let (summary, _) = self.lower_field_decl(&field);
+                    fields.push(VariantFieldSummary {
+                        name: Some(summary.name),
+                        ty: summary.ty,
+                    });
+                }
+            }
             summaries.push(EnumVariantSummary {
                 name: variant_name,
                 fields: fields.clone(),
@@ -336,6 +351,7 @@ impl HirLowerer<'_> {
             name,
             visibility,
             backing_ty: backing_ty.clone(),
+            common_fields: common_fields.iter().map(|(_, hir)| hir.clone()).collect(),
             variants: hirs,
             span,
         });
@@ -343,6 +359,10 @@ impl HirLowerer<'_> {
             name,
             visibility,
             backing_ty,
+            common_fields: common_fields
+                .into_iter()
+                .map(|(summary, _)| summary)
+                .collect(),
             variants: summaries,
             span,
         }
@@ -377,16 +397,24 @@ impl HirLowerer<'_> {
         let visibility = visibility_of(field.visibility());
         let name = self.name_of(field.name());
         let ty = self.type_ref(field.ty().as_ref());
+        let forward = field.forward_clause().map(|clause| {
+            clause
+                .type_refs()
+                .map(|target| self.type_ref(Some(&target)))
+                .collect::<Vec<_>>()
+        });
         (
             FieldDeclSummary {
                 visibility,
                 name,
                 ty: ty.clone(),
+                forward: forward.clone(),
             },
             HirFieldDecl {
                 name,
                 ty,
                 visibility,
+                forward,
             },
         )
     }

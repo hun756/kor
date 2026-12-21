@@ -224,11 +224,23 @@ fn write_type_sig(output: &mut String, item: &TypeDeclSummary, interner: &Intern
     for field in &item.fields {
         let _ = write!(
             output,
-            " {:?} {}:{},",
+            " {:?} {}:{}",
             field.visibility,
             interner.resolve(field.name, str::to_string),
             type_summary_text(&field.ty)
         );
+        if let Some(forward) = &field.forward {
+            let _ = write!(
+                output,
+                " forward {}",
+                forward
+                    .iter()
+                    .map(type_summary_text)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+        }
+        output.push(',');
     }
     for method in &item.methods {
         write_func_sig(output, method, interner);
@@ -289,6 +301,18 @@ fn write_enum_sig(output: &mut String, item: &EnumDeclSummary, interner: &Intern
         let _ = write!(output, ":{}", type_summary_text(backing));
     }
     output.push_str(" {");
+    if !item.common_fields.is_empty() {
+        output.push_str(" common {");
+        for field in &item.common_fields {
+            let _ = write!(
+                output,
+                " {}:{},",
+                interner.resolve(field.name, str::to_string),
+                type_summary_text(&field.ty)
+            );
+        }
+        output.push_str(" }");
+    }
     for variant in &item.variants {
         let _ = write!(
             output,
@@ -296,16 +320,27 @@ fn write_enum_sig(output: &mut String, item: &EnumDeclSummary, interner: &Intern
             interner.resolve(variant.name, str::to_string)
         );
         if !variant.fields.is_empty() {
+            let named = variant.fields.iter().any(|field| field.name.is_some());
+            output.push(if named { '{' } else { '(' });
             let _ = write!(
                 output,
-                "({})",
+                "{}",
                 variant
                     .fields
                     .iter()
-                    .map(type_summary_text)
+                    .map(|field| {
+                        let ty = type_summary_text(&field.ty);
+                        match field.name {
+                            Some(name) => {
+                                format!("{}:{ty}", interner.resolve(name, str::to_string))
+                            }
+                            None => ty,
+                        }
+                    })
                     .collect::<Vec<_>>()
                     .join(",")
             );
+            output.push(if named { '}' } else { ')' });
         }
         output.push(',');
     }
@@ -404,6 +439,18 @@ fn receiver_text(mode: &Option<ReceiverMode>, interner: &Interner) -> String {
 }
 
 fn type_summary_text(ty: &TypeRefSummary) -> String {
+    if let Some(elements) = &ty.tuple {
+        let inner = elements
+            .iter()
+            .map(type_summary_text)
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut text = format!("({inner})");
+        if ty.optional {
+            text.push('?');
+        }
+        return text;
+    }
     let mut text = ty.name.clone();
     if !ty.type_args.is_empty() {
         text.push('<');
