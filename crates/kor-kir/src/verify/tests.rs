@@ -491,3 +491,260 @@ fn rejects_simd_binary_op_above_ten() {
         error.code == DiagCode::KirPortTypeMismatch && error.message.contains("SimdBinary")
     }));
 }
+
+// Sprint 79: core.atomic parity. The KOR-1 semantic checker rejects
+// unsupported `Atomic<T>` widths (E0619) and illegal orderings (E0620); the
+// Rust verifier is the last line of defence and accepts exactly the same
+// scalar atomic widths and ordering matrix.
+
+#[derive(Clone, Copy)]
+enum AtomicProbe {
+    Load,
+    Store,
+    Rmw,
+    Cas,
+    Fence,
+}
+
+fn atomic_probe_module(pointee: crate::types::KirType, probe: AtomicProbe, ordering: u8) -> Omega {
+    atomic_probe_module_with(|builder| builder.ty(pointee), probe, ordering)
+}
+
+fn atomic_probe_module_with(
+    pointee: impl FnOnce(&mut KirBuilder) -> crate::types::KirTypeId,
+    probe: AtomicProbe,
+    ordering: u8,
+) -> Omega {
+    let mut builder = KirBuilder::new("atomic-probe");
+    let pointee_ty = pointee(&mut builder);
+    let state_ty = builder.ty_state_mem();
+    let ptr_ty = builder.ty(crate::types::KirType::Ptr {
+        pointee: pointee_ty,
+        mutable: true,
+    });
+    let st0 = builder.alloc_value(state_ty);
+    let ptr = builder.alloc_value(ptr_ty);
+    let (region, sig) = match probe {
+        AtomicProbe::Load => {
+            let region = builder.begin_region(vec![st0, ptr]).unwrap();
+            let out = builder
+                .emit_op(
+                    KirOp::AtomicLoad {
+                        state: st0,
+                        ptr,
+                        ordering,
+                    },
+                    vec![pointee_ty, state_ty],
+                )
+                .unwrap();
+            builder.finish_region(region, vec![out[0], out[1]]).unwrap();
+            let sig = builder.ty_fn_sig(vec![state_ty, ptr_ty], vec![pointee_ty, state_ty]);
+            (region, sig)
+        }
+        AtomicProbe::Store => {
+            let value = builder.alloc_value(pointee_ty);
+            let region = builder.begin_region(vec![st0, ptr, value]).unwrap();
+            let out = builder
+                .emit_op(
+                    KirOp::AtomicStore {
+                        state: st0,
+                        ptr,
+                        value,
+                        ordering,
+                    },
+                    vec![state_ty],
+                )
+                .unwrap();
+            builder.finish_region(region, vec![out[0]]).unwrap();
+            let sig = builder.ty_fn_sig(vec![state_ty, ptr_ty, pointee_ty], vec![state_ty]);
+            (region, sig)
+        }
+        AtomicProbe::Rmw => {
+            let value = builder.alloc_value(pointee_ty);
+            let region = builder.begin_region(vec![st0, ptr, value]).unwrap();
+            let out = builder
+                .emit_op(
+                    KirOp::AtomicRmw {
+                        state: st0,
+                        ptr,
+                        value,
+                        op: 0,
+                        ordering,
+                    },
+                    vec![pointee_ty, state_ty],
+                )
+                .unwrap();
+            builder.finish_region(region, vec![out[0], out[1]]).unwrap();
+            let sig = builder.ty_fn_sig(
+                vec![state_ty, ptr_ty, pointee_ty],
+                vec![pointee_ty, state_ty],
+            );
+            (region, sig)
+        }
+        AtomicProbe::Cas => {
+            let expected = builder.alloc_value(pointee_ty);
+            let desired = builder.alloc_value(pointee_ty);
+            let region = builder
+                .begin_region(vec![st0, ptr, expected, desired])
+                .unwrap();
+            let out = builder
+                .emit_op(
+                    KirOp::AtomicCas {
+                        state: st0,
+                        ptr,
+                        expected,
+                        desired,
+                        ordering,
+                    },
+                    vec![pointee_ty, state_ty],
+                )
+                .unwrap();
+            builder.finish_region(region, vec![out[0], out[1]]).unwrap();
+            let sig = builder.ty_fn_sig(
+                vec![state_ty, ptr_ty, pointee_ty, pointee_ty],
+                vec![pointee_ty, state_ty],
+            );
+            (region, sig)
+        }
+        AtomicProbe::Fence => {
+            let region = builder.begin_region(vec![st0]).unwrap();
+            let out = builder
+                .emit_op(
+                    KirOp::AtomicFence {
+                        state: st0,
+                        ordering,
+                    },
+                    vec![state_ty],
+                )
+                .unwrap();
+            builder.finish_region(region, vec![out[0]]).unwrap();
+            let sig = builder.ty_fn_sig(vec![state_ty], vec![state_ty]);
+            (region, sig)
+        }
+    };
+    let main = builder.begin_lambda("main", sig, CallingConv::Kor);
+    builder.finish_lambda(main, region);
+    builder.finish()
+}
+
+#[test]
+fn atomic_verifier_accepts_supported_widths_and_legal_orderings() {
+    use crate::types::KirType;
+    let supported = [
+        KirType::Bool,
+        KirType::I8,
+        KirType::I16,
+        KirType::I32,
+        KirType::I64,
+        KirType::U8,
+        KirType::U16,
+        KirType::U32,
+        KirType::U64,
+        KirType::Isize,
+        KirType::Usize,
+    ];
+    for pointee in supported {
+        for ordering in [0u8, 1, 4] {
+            assert!(
+                verify_module(
+                    &atomic_probe_module(pointee.clone(), AtomicProbe::Load, ordering),
+                    u64::MAX
+                )
+                .is_ok(),
+                "load of {pointee:?} with ordering {ordering} should verify"
+            );
+        }
+        for ordering in [0u8, 2, 4] {
+            assert!(
+                verify_module(
+                    &atomic_probe_module(pointee.clone(), AtomicProbe::Store, ordering),
+                    u64::MAX
+                )
+                .is_ok(),
+                "store of {pointee:?} with ordering {ordering} should verify"
+            );
+        }
+        for ordering in 0u8..=4 {
+            assert!(
+                verify_module(
+                    &atomic_probe_module(pointee.clone(), AtomicProbe::Rmw, ordering),
+                    u64::MAX
+                )
+                .is_ok(),
+                "rmw of {pointee:?} with ordering {ordering} should verify"
+            );
+            assert!(
+                verify_module(
+                    &atomic_probe_module(pointee.clone(), AtomicProbe::Cas, ordering),
+                    u64::MAX
+                )
+                .is_ok(),
+                "cas of {pointee:?} with ordering {ordering} should verify"
+            );
+            assert!(
+                verify_module(
+                    &atomic_probe_module(pointee.clone(), AtomicProbe::Fence, ordering),
+                    u64::MAX
+                )
+                .is_ok(),
+                "fence for {pointee:?} with ordering {ordering} should verify"
+            );
+        }
+    }
+    let omega = atomic_probe_module_with(
+        |builder| {
+            let u8_ty = builder.ty_u8();
+            builder.ty(KirType::Ptr {
+                pointee: u8_ty,
+                mutable: false,
+            })
+        },
+        AtomicProbe::Load,
+        0,
+    );
+    assert!(verify_module(&omega, u64::MAX).is_ok());
+}
+
+#[test]
+fn atomic_verifier_rejects_illegal_orderings_and_unsupported_widths() {
+    use crate::types::KirType;
+    for ordering in [2u8, 3] {
+        let errors = verify_module(
+            &atomic_probe_module(KirType::I32, AtomicProbe::Load, ordering),
+            u64::MAX,
+        )
+        .unwrap_err();
+        assert!(errors.iter().any(|error| {
+            error.code == DiagCode::KirPortTypeMismatch && error.message.contains("AtomicLoad")
+        }));
+    }
+    for ordering in [1u8, 3] {
+        let errors = verify_module(
+            &atomic_probe_module(KirType::I32, AtomicProbe::Store, ordering),
+            u64::MAX,
+        )
+        .unwrap_err();
+        assert!(errors.iter().any(|error| {
+            error.code == DiagCode::KirPortTypeMismatch && error.message.contains("AtomicStore")
+        }));
+    }
+    for probe in [AtomicProbe::Rmw, AtomicProbe::Cas, AtomicProbe::Fence] {
+        let errors =
+            verify_module(&atomic_probe_module(KirType::I32, probe, 5), u64::MAX).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.code == DiagCode::KirPortTypeMismatch)
+        );
+    }
+    for unsupported in [KirType::F32, KirType::F64] {
+        let errors = verify_module(
+            &atomic_probe_module(unsupported, AtomicProbe::Load, 0),
+            u64::MAX,
+        )
+        .unwrap_err();
+        assert!(errors.iter().any(|error| {
+            error.code == DiagCode::KirPortTypeMismatch && error.message.contains("AtomicLoad")
+        }));
+    }
+}
