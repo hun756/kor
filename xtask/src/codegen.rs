@@ -289,7 +289,7 @@ summary = "BiDi controls are forbidden."
     fn diagnostic_registry_is_exact() {
         let source = include_str!("../../spec/diagnostics/error-registry.toml");
         let registry: RegistryFile = toml::from_str(source).unwrap();
-        assert_eq!(registry.diag.len(), 87);
+        assert_eq!(registry.diag.len(), 91);
         assert!(
             registry
                 .diag
@@ -327,6 +327,20 @@ summary = "BiDi controls are forbidden."
                     .iter()
                     .any(|entry| entry.code == code && entry.name == name),
                 "missing sprint 79 diagnostic {code} {name}"
+            );
+        }
+        for (code, name) in [
+            ("E0265", "RefinementRangeViolation"),
+            ("E0281", "SealedInterfaceViolation"),
+            ("E0622", "InvalidIntrinsic"),
+            ("E0623", "UnsatisfiedWhereConstraint"),
+        ] {
+            assert!(
+                registry
+                    .diag
+                    .iter()
+                    .any(|entry| entry.code == code && entry.name == name),
+                "missing v0.2.4 target-stdlib diagnostic {code} {name}"
             );
         }
     }
@@ -511,6 +525,17 @@ const KOR_TOKENS: &[(&str, &str)] = &[
     ("poly", "Poly"),
     ("thin", "Thin"),
 ];
+
+// Grammar-declared words that must stay ordinary identifiers at lex time.
+// They still get a SyntaxKind variant so the parser can re-tag a matched
+// `Ident` with `bump_as`, but they are withheld from `from_token_text`, so
+// `kor1` code such as `mask.union(other)` or a call to `assert(..)` keeps
+// parsing exactly as before.
+const CONTEXTUAL_TOKENS: &[&str] = &["union", "where", "requires", "ensures", "assert"];
+
+fn is_contextual_token(text: &str) -> bool {
+    CONTEXTUAL_TOKENS.contains(&text)
+}
 
 fn token_variant(text: &str) -> String {
     if let Some((_, variant)) = KOR_TOKENS.iter().find(|(token, _)| *token == text) {
@@ -1380,6 +1405,9 @@ fn generate_ast(grammar: &Grammar) -> Result<String, String> {
     .unwrap();
     writeln!(output, "        match text {{").unwrap();
     for token in &tokens {
+        if is_contextual_token(&token.text) {
+            continue;
+        }
         writeln!(
             output,
             "            {:?} => Some(Self::{}),",

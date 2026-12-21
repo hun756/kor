@@ -9,8 +9,8 @@ use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{DataDescription, FuncId, Linkage, Module};
 use kor_kir::{
-    KirDeltaId, KirExternId, KirLambda, KirLambdaId, KirNodeId, KirRegionId, KirType, KirTypeId,
-    KirValId, Omega,
+    KirDeltaId, KirExternId, KirLambda, KirLambdaId, KirNodeId, KirOp, KirRegionId, KirType,
+    KirTypeId, KirValId, Omega,
 };
 
 use crate::CodegenError;
@@ -322,6 +322,13 @@ pub(crate) struct LowerCatalog {
     /// backend traps can report `kor panic[T<code>]: ... in <fn>`.
     trap_extern: Option<FuncId>,
     trap_sig: cranelift_codegen::ir::Signature,
+    /// WP10 (tags 100/101): imports for the runtime spin hint and thread
+    /// yield. Declared only when the program actually contains the op, and
+    /// shared with a front-end-declared PAL extern of the same name when one
+    /// exists. Both are void/void, hence the single signature.
+    pause_extern: Option<FuncId>,
+    yield_extern: Option<FuncId>,
+    runtime_void_sig: cranelift_codegen::ir::Signature,
     trap_names: Vec<Option<(cranelift_module::DataId, u32)>>,
     extern_lambda: Vec<Option<KirLambdaId>>,
     trap_lambda: Option<KirLambdaId>,
@@ -359,6 +366,8 @@ fn lower_one(
             clif_types: &catalog.clif_types,
             cur_lambda: lambda_id.into_usize(),
             trap_ref: None,
+            pause_ref: None,
+            yield_ref: None,
             sret_ptr: None,
         };
         lowerer.lower_lambda(lambda)?;
@@ -437,6 +446,11 @@ pub(crate) fn lower_module<M: Module>(
     let mut extern_ids = Vec::with_capacity(omega.externs.len());
     let mut extern_signatures = Vec::with_capacity(omega.externs.len());
     let mut extern_lambda: Vec<Option<KirLambdaId>> = Vec::with_capacity(omega.externs.len());
+    // WP10: the real (non-dummy) declarations, keyed by symbol. A runtime
+    // helper import reuses one of these instead of declaring the same symbol
+    // twice, which cranelift-module rejects as a name conflict.
+    let mut extern_decls: HashMap<String, (FuncId, cranelift_codegen::ir::Signature)> =
+        HashMap::new();
     // Sprint 40 Faz 0.1: in CGU mode only externs the CGU actually
     // calls are declared; the rest share one dummy import slot.
     let mut dummy_extern: Option<FuncId> = None;
@@ -506,7 +520,8 @@ pub(crate) fn lower_module<M: Module>(
             .declare_function(symbol_name, Linkage::Import, &signature)
             .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
         extern_ids.push(id);
-        extern_signatures.push(signature);
+        extern_signatures.push(signature.clone());
+        extern_decls.insert(symbol_name.to_string(), (id, signature));
     }
     let mut data_ids = Vec::with_capacity(omega.deltas.len());
     // Sprint 40 Faz 0.1: foreign deltas the CGU never references share
@@ -631,6 +646,42 @@ pub(crate) fn lower_module<M: Module>(
             .declare_function("kor_rt_trap_at", Linkage::Import, &trap_sig)
             .ok()
     };
+    // WP10 tags 100/101: `CpuPause`/`ThreadYield` reach the runtime through
+    // fixed symbols the front end never declares as KIR externs, so whether
+    // the import is needed is decided by scanning the program's nodes.
+    let mut needs_pause = false;
+    let mut needs_yield = false;
+    for (_, node) in omega.nodes.iter() {
+        match node.op {
+            KirOp::CpuPause { .. } => needs_pause = true,
+            KirOp::ThreadYield { .. } => needs_yield = true,
+            _ => {}
+        }
+        if needs_pause && needs_yield {
+            break;
+        }
+    }
+    let runtime_void_sig = cranelift_codegen::ir::Signature::new(call_conv);
+    let pause_extern = if needs_pause {
+        Some(runtime_helper_import(
+            module,
+            "__kor_pal_cpu_pause",
+            &runtime_void_sig,
+            &extern_decls,
+        )?)
+    } else {
+        None
+    };
+    let yield_extern = if needs_yield {
+        Some(runtime_helper_import(
+            module,
+            "__kor_pal_thread_yield",
+            &runtime_void_sig,
+            &extern_decls,
+        )?)
+    } else {
+        None
+    };
     let mut trap_names: Vec<Option<(cranelift_module::DataId, u32)>> =
         vec![None; omega.lambdas.len()];
     {
@@ -668,6 +719,9 @@ pub(crate) fn lower_module<M: Module>(
         has_fma: detect_fma(),
         trap_extern,
         trap_sig,
+        pause_extern,
+        yield_extern,
+        runtime_void_sig,
         trap_names,
         extern_lambda,
         trap_lambda,
@@ -986,6 +1040,8 @@ struct FunctionLowerer<'omega, 'func, 'builder> {
     clif_types: &'omega HashMap<KirTypeId, Type>,
     cur_lambda: usize,
     trap_ref: Option<FuncRef>,
+    pause_ref: Option<FuncRef>,
+    yield_ref: Option<FuncRef>,
     sret_ptr: Option<Value>,
 }
 
@@ -1005,6 +1061,31 @@ fn import_func_ref(
         signature: sig_ref,
         colocated: false,
     })
+}
+
+/// WP10: declare (or reuse) a void/void runtime helper import. Front ends
+/// already declare some PAL symbols as KIR externs — kor1's `sys.pal`
+/// declares `__kor_pal_thread_yield` — so a matching declaration is reused;
+/// re-declaring the same symbol would fail as a name conflict. A same-named
+/// declaration with a different shape is reported rather than silently
+/// mis-called.
+fn runtime_helper_import<M: Module>(
+    module: &mut M,
+    name: &str,
+    signature: &cranelift_codegen::ir::Signature,
+    declared: &HashMap<String, (FuncId, cranelift_codegen::ir::Signature)>,
+) -> Result<FuncId, CodegenError> {
+    if let Some((func_id, declared_sig)) = declared.get(name) {
+        if declared_sig == signature {
+            return Ok(*func_id);
+        }
+        return Err(CodegenError::CraneliftError(format!(
+            "runtime helper '{name}' is already declared with an incompatible signature"
+        )));
+    }
+    module
+        .declare_function(name, Linkage::Import, signature)
+        .map_err(|error| CodegenError::CraneliftError(error.to_string()))
 }
 
 #[derive(Copy, Clone)]
@@ -1133,6 +1214,38 @@ impl FunctionLowerer<'_, '_, '_> {
         let func_id = self.catalog.trap_extern?;
         let imported = import_func_ref(self.builder.func, func_id, self.catalog.trap_sig.clone());
         self.trap_ref = Some(imported);
+        Some(imported)
+    }
+
+    /// WP10 (tag 100): lazily import `__kor_pal_cpu_pause` into this
+    /// function. Returns `None` when the program contained no such node.
+    fn pause_func_ref(&mut self) -> Option<FuncRef> {
+        if let Some(existing) = self.pause_ref {
+            return Some(existing);
+        }
+        let func_id = self.catalog.pause_extern?;
+        let imported = import_func_ref(
+            self.builder.func,
+            func_id,
+            self.catalog.runtime_void_sig.clone(),
+        );
+        self.pause_ref = Some(imported);
+        Some(imported)
+    }
+
+    /// WP10 (tag 101): lazily import `__kor_pal_thread_yield` into this
+    /// function. Returns `None` when the program contained no such node.
+    fn yield_func_ref(&mut self) -> Option<FuncRef> {
+        if let Some(existing) = self.yield_ref {
+            return Some(existing);
+        }
+        let func_id = self.catalog.yield_extern?;
+        let imported = import_func_ref(
+            self.builder.func,
+            func_id,
+            self.catalog.runtime_void_sig.clone(),
+        );
+        self.yield_ref = Some(imported);
         Some(imported)
     }
 

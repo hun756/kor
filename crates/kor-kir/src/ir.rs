@@ -223,7 +223,9 @@ pub enum KirOp {
         ordering: u8,
     },
     /// Atomic read-modify-write; results `[old value, next state]`.
-    /// `op`: 0 Add, 1 Sub, 2 And, 3 Or, 4 Xor, 5 Xchg.
+    /// `op`: 0 Add, 1 Sub, 2 And, 3 Or, 4 Xor, 5 Xchg, 6 Nand, 7 Min,
+    /// 8 Max. Min/Max are signed or unsigned according to the pointee
+    /// type; every other op is bit-width only.
     AtomicRmw {
         state: KirValId,
         ptr: KirValId,
@@ -243,6 +245,34 @@ pub enum KirOp {
     AtomicFence {
         state: KirValId,
         ordering: u8,
+    },
+    /// Weak atomic compare-exchange (WP10, tag 99). Identical operand,
+    /// result and ordering contract to `AtomicCas`; the weak form is
+    /// allowed to fail spuriously, so callers must retry in a loop.
+    /// Results `[old value, next state]`.
+    AtomicCasWeak {
+        state: KirValId,
+        ptr: KirValId,
+        expected: KirValId,
+        desired: KirValId,
+        ordering: u8,
+    },
+    /// Spin-loop hint (WP10, tag 100). No value operands; results
+    /// `[next state]`. Purely advisory throughput/power aid — it is never
+    /// a memory-ordering operation and does not relax the state chain.
+    CpuPause {
+        state: KirValId,
+    },
+    /// Yield the calling thread's remaining slice (WP10, tag 101). No
+    /// value operands; results `[next state]`.
+    ThreadYield {
+        state: KirValId,
+    },
+    /// Compiler reordering barrier only (WP10, tag 102). Results
+    /// `[next state]`. The state chain already forbids the backend from
+    /// moving memory operations across it, so no hardware fence is emitted.
+    AtomicCompilerFence {
+        state: KirValId,
     },
     /// 128-bit SIMD ops (Sprint 34, tags 86..98, `DIALECT_SIMD`).
     /// `simd_ty` results/operands are `KirType::Simd` values (16 bytes,
@@ -463,6 +493,16 @@ impl KirOp {
                 ..
             } => vec![*state, *ptr, *expected, *desired],
             Self::AtomicFence { state, .. } => vec![*state],
+            Self::AtomicCasWeak {
+                state,
+                ptr,
+                expected,
+                desired,
+                ..
+            } => vec![*state, *ptr, *expected, *desired],
+            Self::CpuPause { state }
+            | Self::ThreadYield { state }
+            | Self::AtomicCompilerFence { state } => vec![*state],
             Self::SimdSplat { val, .. } => vec![*val],
             Self::SimdLoad { state, ptr, .. } => vec![*state, *ptr],
             Self::SimdStore {

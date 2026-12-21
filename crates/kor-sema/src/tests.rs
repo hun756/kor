@@ -890,3 +890,130 @@ fn accepts_core_atomic_module_and_single_parameter_mutex() {
             .collect::<Vec<_>>()
     );
 }
+
+/// Folds a single module-level `meta const` and returns its compile-time value.
+fn folded(declaration: &str) -> ConstVal {
+    let (typed, diagnostics) = check(declaration);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    let values = typed
+        .meta_consts
+        .values()
+        .map(|entry| entry.value.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(values.len(), 1, "expected exactly one folded meta const");
+    values.into_iter().next().unwrap()
+}
+
+#[test]
+fn meta_consts_fold_integer_comparisons_to_bools() {
+    assert_eq!(folded("meta const A: bool = 1 < 2\n"), ConstVal::Bool(true));
+    assert_eq!(
+        folded("meta const A: bool = 2 <= 2\n"),
+        ConstVal::Bool(true)
+    );
+    assert_eq!(
+        folded("meta const A: bool = 3 > 4\n"),
+        ConstVal::Bool(false)
+    );
+    assert_eq!(
+        folded("meta const A: bool = 5 >= 5\n"),
+        ConstVal::Bool(true)
+    );
+    assert_eq!(
+        folded("meta const A: bool = 6 == 6\n"),
+        ConstVal::Bool(true)
+    );
+    assert_eq!(
+        folded("meta const A: bool = 6 != 6\n"),
+        ConstVal::Bool(false)
+    );
+    assert_eq!(
+        folded("meta const A: bool = (1 + 2) * 3 >= 9\n"),
+        ConstVal::Bool(true)
+    );
+}
+
+#[test]
+fn meta_consts_fold_logical_operators() {
+    assert_eq!(
+        folded("meta const A: bool = 1 < 2 && 3 > 2\n"),
+        ConstVal::Bool(true)
+    );
+    assert_eq!(
+        folded("meta const A: bool = 1 > 2 || 3 > 2\n"),
+        ConstVal::Bool(true)
+    );
+    assert_eq!(
+        folded("meta const A: bool = !(1 > 2)\n"),
+        ConstVal::Bool(true)
+    );
+    assert_eq!(
+        folded("meta const A: bool = true && false\n"),
+        ConstVal::Bool(false)
+    );
+    assert_eq!(
+        folded("meta const A: bool = !false\n"),
+        ConstVal::Bool(true)
+    );
+}
+
+#[test]
+fn meta_consts_fold_bitwise_and_shift_operators() {
+    assert_eq!(folded("meta const A: i64 = 12 & 10\n"), ConstVal::Int(8));
+    assert_eq!(folded("meta const A: i64 = 12 | 10\n"), ConstVal::Int(14));
+    assert_eq!(folded("meta const A: i64 = 12 ^ 10\n"), ConstVal::Int(6));
+    assert_eq!(folded("meta const A: i64 = 1 << 7\n"), ConstVal::Int(128));
+    assert_eq!(folded("meta const A: i64 = 256 >> 3\n"), ConstVal::Int(32));
+}
+
+#[test]
+fn meta_consts_fold_shifts_of_referenced_meta_consts() {
+    let (typed, diagnostics) = check("meta const BASE: i64 = 2\nmeta const A: i64 = BASE << 3\n");
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    let values = typed
+        .meta_consts
+        .values()
+        .map(|entry| entry.value.clone())
+        .collect::<Vec<_>>();
+    assert!(values.contains(&ConstVal::Int(2)), "{values:?}");
+    assert!(values.contains(&ConstVal::Int(16)), "{values:?}");
+}
+
+#[test]
+fn meta_consts_reject_ordering_on_bools() {
+    let (_, diagnostics) = check("meta const A: bool = true < false\n");
+    assert!(
+        diagnostics
+            .items()
+            .iter()
+            .any(|diagnostic| diagnostic.code == DiagCode::NonConstantMetaExpr),
+        "{:?}",
+        diagnostics.items()
+    );
+}
+
+#[test]
+fn meta_consts_reject_mixed_bool_and_integer_operands() {
+    let (_, diagnostics) = check("meta const A: bool = 1 && true\n");
+    assert!(
+        diagnostics
+            .items()
+            .iter()
+            .any(|diagnostic| diagnostic.code == DiagCode::NonConstantMetaExpr),
+        "{:?}",
+        diagnostics.items()
+    );
+}
+
+#[test]
+fn meta_consts_reject_out_of_range_shift_amounts() {
+    let (_, diagnostics) = check("meta const A: i64 = 1 << 64\n");
+    assert!(
+        diagnostics
+            .items()
+            .iter()
+            .any(|diagnostic| diagnostic.code == DiagCode::UncheckedShiftAmount),
+        "{:?}",
+        diagnostics.items()
+    );
+}

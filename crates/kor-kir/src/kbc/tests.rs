@@ -1295,6 +1295,240 @@ fn atomic_ops_kbc_roundtrip_and_verify() {
     assert!(crate::verify::verify_module(&bad_rmw, u64::MAX).is_err());
 }
 
+/// WP10: tags 99..102 are appended above the pre-existing space, and the
+/// wire tag is what the self-hosted emitter has to agree on, so it is pinned
+/// byte-for-byte rather than inferred from a round-trip.
+fn wire_tag_v2(op: &KirOp) -> u8 {
+    let mut out = Vec::new();
+    super::ops::write_op(&mut out, op);
+    out[0]
+}
+
+fn wire_tag_v3(op: &KirOp) -> u8 {
+    let mut out = Vec::new();
+    super::ops::write_op_v3(&mut out, op);
+    out[0]
+}
+
+#[test]
+fn wp10_atomic_tags_are_appended_and_never_renumber_existing_ones() {
+    let mut builder = KirBuilder::new("wp10-tags");
+    let state_ty = builder.ty_state_mem();
+    let st = builder.alloc_value(state_ty);
+
+    // Tags 81..85 must stay bit-identical.
+    assert_eq!(
+        wire_tag_v2(&KirOp::AtomicLoad {
+            state: st,
+            ptr: st,
+            ordering: 0
+        }),
+        81
+    );
+    assert_eq!(
+        wire_tag_v2(&KirOp::AtomicStore {
+            state: st,
+            ptr: st,
+            value: st,
+            ordering: 0
+        }),
+        82
+    );
+    assert_eq!(
+        wire_tag_v2(&KirOp::AtomicRmw {
+            state: st,
+            ptr: st,
+            value: st,
+            op: 6,
+            ordering: 0
+        }),
+        83
+    );
+    assert_eq!(
+        wire_tag_v2(&KirOp::AtomicCas {
+            state: st,
+            ptr: st,
+            expected: st,
+            desired: st,
+            ordering: 0
+        }),
+        84
+    );
+    assert_eq!(
+        wire_tag_v2(&KirOp::AtomicFence {
+            state: st,
+            ordering: 4
+        }),
+        85
+    );
+    assert_eq!(wire_tag_v2(&KirOp::SimdReduce { vec: st, op: 0 }), 98);
+
+    // The WP10 additions.
+    assert_eq!(
+        wire_tag_v2(&KirOp::AtomicCasWeak {
+            state: st,
+            ptr: st,
+            expected: st,
+            desired: st,
+            ordering: 4
+        }),
+        99
+    );
+    assert_eq!(wire_tag_v2(&KirOp::CpuPause { state: st }), 100);
+    assert_eq!(wire_tag_v2(&KirOp::ThreadYield { state: st }), 101);
+    assert_eq!(wire_tag_v2(&KirOp::AtomicCompilerFence { state: st }), 102);
+
+    // KBC2 and KBC3 must agree on every tag.
+    for op in [
+        KirOp::AtomicCasWeak {
+            state: st,
+            ptr: st,
+            expected: st,
+            desired: st,
+            ordering: 4,
+        },
+        KirOp::CpuPause { state: st },
+        KirOp::ThreadYield { state: st },
+        KirOp::AtomicCompilerFence { state: st },
+    ] {
+        assert_eq!(wire_tag_v2(&op), wire_tag_v3(&op));
+    }
+}
+
+#[test]
+fn wp10_atomic_ops_kbc_roundtrip_and_verify() {
+    fn build(rmw_op: u8, tail: &str) -> Omega {
+        let mut builder = KirBuilder::new("wp10-atomic-ops");
+        let i32_ty = builder.ty_i32();
+        let state_ty = builder.ty_state_mem();
+        let ptr_ty = builder.ty(crate::types::KirType::Ptr {
+            pointee: i32_ty,
+            mutable: true,
+        });
+        let st0 = builder.alloc_value(state_ty);
+        let p = builder.alloc_value(ptr_ty);
+        let a = builder.alloc_value(i32_ty);
+        let b = builder.alloc_value(i32_ty);
+        let region = builder.begin_region(vec![st0, p, a, b]).unwrap();
+        let r1 = builder
+            .emit_op(
+                KirOp::AtomicRmw {
+                    state: st0,
+                    ptr: p,
+                    value: a,
+                    op: rmw_op,
+                    ordering: 4,
+                },
+                vec![i32_ty, state_ty],
+            )
+            .unwrap();
+        let r2 = builder
+            .emit_op(
+                KirOp::AtomicCasWeak {
+                    state: r1[1],
+                    ptr: p,
+                    expected: a,
+                    desired: b,
+                    ordering: 4,
+                },
+                vec![i32_ty, state_ty],
+            )
+            .unwrap();
+        let st3 = match tail {
+            "pause" => builder
+                .emit_op(KirOp::CpuPause { state: r2[1] }, vec![state_ty])
+                .unwrap()[0],
+            "yield" => builder
+                .emit_op(KirOp::ThreadYield { state: r2[1] }, vec![state_ty])
+                .unwrap()[0],
+            "cfence" => builder
+                .emit_op(KirOp::AtomicCompilerFence { state: r2[1] }, vec![state_ty])
+                .unwrap()[0],
+            "bad-order" => builder
+                .emit_op(
+                    KirOp::AtomicCasWeak {
+                        state: r2[1],
+                        ptr: p,
+                        expected: a,
+                        desired: b,
+                        ordering: 5,
+                    },
+                    vec![i32_ty, state_ty],
+                )
+                .unwrap()[1],
+            _ => r2[1],
+        };
+        builder
+            .finish_region(region, vec![r1[0], r2[0], st3])
+            .unwrap();
+        let sig = builder.ty_fn_sig(
+            vec![state_ty, ptr_ty, i32_ty, i32_ty],
+            vec![i32_ty, i32_ty, state_ty],
+        );
+        let draft = builder.begin_lambda("wp10", sig, CallingConv::Kor);
+        builder.finish_lambda(draft, region);
+        let mut omega = builder.finish();
+        omega.abi_version = KBC3_ABI_VERSION;
+        omega
+    }
+
+    for rmw_op in [6u8, 7, 8] {
+        for tail in ["", "pause", "yield", "cfence"] {
+            let omega = build(rmw_op, tail);
+            assert!(
+                crate::verify::verify_module(&omega, u64::MAX).is_ok(),
+                "verifier rejected rmw op {rmw_op} tail {tail}"
+            );
+
+            let bytes3 = emit_kbc3(&omega, u64::MAX).unwrap();
+            assert_eq!(&bytes3[..4], b"KBC3");
+            let decoded3 = decode_kbc(&bytes3).unwrap();
+            assert_eq!(decoded3.omega, omega);
+            assert!(crate::verify::verify_module(&decoded3.omega, u64::MAX).is_ok());
+
+            let mut omega2 = omega.clone();
+            omega2.abi_version = KBC_ABI_VERSION;
+            let bytes2 = emit_kbc(&omega2, u64::MAX).unwrap();
+            assert_eq!(&bytes2[..4], b"KBC2");
+            let decoded2 = decode_kbc(&bytes2).unwrap();
+            assert_eq!(decoded2.omega, omega2);
+
+            assert_eq!(
+                crate::text::emit_text(&decoded3.omega),
+                crate::text::emit_text(&omega)
+            );
+            // The mnemonics are part of the contract the self-hosted
+            // formatter has to agree with, so pin the spelling too.
+            let text = crate::text::emit_text(&omega);
+            assert!(
+                text.contains(&format!("atomic.rmw{rmw_op}")),
+                "text output missing atomic.rmw{rmw_op}: {text}"
+            );
+            assert!(
+                text.contains("atomic.cas_weak"),
+                "text output missing atomic.cas_weak: {text}"
+            );
+            let tail_mnemonic = match tail {
+                "pause" => "cpu.pause",
+                "yield" => "thread.yield",
+                "cfence" => "atomic.compiler_fence",
+                _ => "",
+            };
+            if !tail_mnemonic.is_empty() {
+                assert!(
+                    text.contains(tail_mnemonic),
+                    "text output missing {tail_mnemonic}: {text}"
+                );
+            }
+        }
+    }
+
+    // The extended domain stops at 8; 9 is still rejected.
+    assert!(crate::verify::verify_module(&build(9, ""), u64::MAX).is_err());
+    // A weak CAS keeps the strong form's ordering ceiling.
+    assert!(crate::verify::verify_module(&build(6, "bad-order"), u64::MAX).is_err());
+}
+
 #[test]
 fn simd_ops_kbc_roundtrip_and_verify() {
     fn build(mutate: &str) -> Omega {

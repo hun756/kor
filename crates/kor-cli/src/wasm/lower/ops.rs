@@ -570,6 +570,22 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// WP10: the integer comparison driving an atomic min/max. Total over
+    /// (want_min, is-i64, signed); the verifier restricts atomic pointees to
+    /// bool/integers/pointers, so no non-integer case can reach here.
+    pub(super) fn minmax_cmp(want_min: bool, info: ScalarInfo) -> u8 {
+        match (want_min, info.wt == ValType::I64, info.signed) {
+            (true, false, true) => 0x48,   // i32.lt_s
+            (true, false, false) => 0x49,  // i32.lt_u
+            (true, true, true) => 0x53,    // i64.lt_s
+            (true, true, false) => 0x54,   // i64.lt_u
+            (false, false, true) => 0x4a,  // i32.gt_s
+            (false, false, false) => 0x4b, // i32.gt_u
+            (false, true, true) => 0x55,   // i64.gt_s
+            (false, true, false) => 0x56,  // i64.gt_u
+        }
+    }
+
     fn lower_bin_int(
         &mut self,
         kind: &str,
@@ -978,6 +994,22 @@ impl<'a> Ctx<'a> {
                 self.lower_atomic_cas(*ptr, *expected, *desired, results)?;
                 Ok(false)
             }
+            KirOp::AtomicCasWeak {
+                ptr,
+                expected,
+                desired,
+                ..
+            } => {
+                self.lower_atomic_cas(*ptr, *expected, *desired, results)?;
+                Ok(false)
+            }
+            // WP10 tags 100..102: wasm32 here is single-threaded, so a spin
+            // hint, a thread yield and a compiler reordering barrier all have
+            // nothing to do. They stay silent rather than trapping, and the
+            // state chain keeps the surrounding nodes ordered.
+            KirOp::CpuPause { .. } => Ok(false),
+            KirOp::ThreadYield { .. } => Ok(false),
+            KirOp::AtomicCompilerFence { .. } => Ok(false),
             KirOp::AtomicFence { .. } => Ok(false),
             KirOp::ElemPtr {
                 base_ptr,
@@ -1214,6 +1246,29 @@ impl<'a> Ctx<'a> {
         self.code.push(0xa7);
         if op == 5 {
             self.push_scalar(value)?;
+        } else if op == 6 {
+            // WP10 NAND: `~(old & value)`; the narrowing store drops the
+            // high bits the complement filled in, which is the correct
+            // truncated result.
+            local_get(&mut self.code, old);
+            self.push_scalar(value)?;
+            self.code.push(Self::bin_opcode("and", info));
+            if info.wt == ValType::I64 {
+                i64_const(&mut self.code, -1);
+            } else {
+                i32_const(&mut self.code, -1);
+            }
+            self.code.push(Self::bin_opcode("xor", info));
+        } else if op == 7 || op == 8 {
+            // WP10 MIN/MAX: `select(old, value, old < value)` (or `>` for
+            // max). The comparison follows the pointee's signedness, so an
+            // i64 atomic of a signed type gets `i64.lt_s`.
+            local_get(&mut self.code, old);
+            self.push_scalar(value)?;
+            local_get(&mut self.code, old);
+            self.push_scalar(value)?;
+            self.code.push(Self::minmax_cmp(op == 7, info));
+            self.code.push(0x1b); // select
         } else {
             local_get(&mut self.code, old);
             self.push_scalar(value)?;

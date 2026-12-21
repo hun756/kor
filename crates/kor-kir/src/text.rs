@@ -618,6 +618,26 @@ fn write_op(output: &mut String, node: &KirNode) {
                 ordering
             )
         }
+        KirOp::AtomicCasWeak {
+            state,
+            ptr,
+            expected,
+            desired,
+            ordering,
+        } => write!(
+            output,
+            "atomic.cas_weak @v{}, @v{}, @v{}, @v{} ord={}",
+            state.raw_u32(),
+            ptr.raw_u32(),
+            expected.raw_u32(),
+            desired.raw_u32(),
+            ordering
+        ),
+        KirOp::CpuPause { state } => write!(output, "cpu.pause @v{}", state.raw_u32()),
+        KirOp::ThreadYield { state } => write!(output, "thread.yield @v{}", state.raw_u32()),
+        KirOp::AtomicCompilerFence { state } => {
+            write!(output, "atomic.compiler_fence @v{}", state.raw_u32())
+        }
         KirOp::SimdSplat { simd_ty, val } => write!(
             output,
             "simd.splat @t{}, @v{}",

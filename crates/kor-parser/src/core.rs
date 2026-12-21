@@ -37,6 +37,8 @@ impl Parser<'_> {
                 self.type_decl();
             }
             SyntaxKind::Type => self.type_alias_decl(),
+            SyntaxKind::Sealed if self.at_sealed_interface(0) => self.type_decl(),
+            SyntaxKind::Ident if self.at_union_decl(0) => self.union_decl(),
             SyntaxKind::Raw if self.peek_significant(1) == Some(SyntaxKind::Extern) => {
                 self.extern_decl();
             }
@@ -63,21 +65,24 @@ impl Parser<'_> {
                     self.static_decl();
                 } else if self.peek_significant(1) == Some(SyntaxKind::Type) {
                     self.type_alias_decl();
-                } else if self.peek_significant(1).is_some_and(|kind| {
-                    matches!(
-                        kind,
-                        SyntaxKind::Struct
-                            | SyntaxKind::Class
-                            | SyntaxKind::Linear
-                            | SyntaxKind::Pinned
-                            | SyntaxKind::Interface
-                            | SyntaxKind::Enum
-                            | SyntaxKind::Unit
-                            | SyntaxKind::Affine
-                            | SyntaxKind::Meta
-                            | SyntaxKind::Distinct
-                    )
-                }) {
+                } else if self.at_union_decl(1)
+                    || self.at_sealed_interface(1)
+                    || self.peek_significant(1).is_some_and(|kind| {
+                        matches!(
+                            kind,
+                            SyntaxKind::Struct
+                                | SyntaxKind::Class
+                                | SyntaxKind::Linear
+                                | SyntaxKind::Pinned
+                                | SyntaxKind::Interface
+                                | SyntaxKind::Enum
+                                | SyntaxKind::Unit
+                                | SyntaxKind::Affine
+                                | SyntaxKind::Meta
+                                | SyntaxKind::Distinct
+                        )
+                    })
+                {
                     self.attributed_item();
                 } else {
                     self.function_decl();
@@ -85,6 +90,8 @@ impl Parser<'_> {
             }
             SyntaxKind::Let => self.let_or_const(SyntaxKind::LetStmt),
             SyntaxKind::Const => self.let_or_const(SyntaxKind::ConstStmt),
+            SyntaxKind::Meta if self.at_meta_assert(0) => self.meta_assert_decl(),
+            SyntaxKind::Meta if self.at_meta_type_alias(0) => self.type_alias_decl(),
             SyntaxKind::Meta => self.meta_const_decl(),
             _ => self.expression_statement(),
         }

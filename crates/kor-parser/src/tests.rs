@@ -1874,3 +1874,527 @@ fn accepts_lock_effect_name_in_uses_and_forbids() {
     assert!(functions[0].effect_clause().is_some());
     assert!(functions[1].effect_clause().is_some());
 }
+
+#[test]
+fn meta_generic_param_makes_const_optional_losslessly() {
+    let source = "func a<meta N: u32>() {}\nfunc b<meta const M: u32>() {}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let functions = source_file
+        .items()
+        .filter_map(|item| item.func_decl())
+        .collect::<Vec<_>>();
+    let parameters = functions[0]
+        .generic_param_list()
+        .unwrap()
+        .generic_params()
+        .filter_map(|param| param.const_generic_param())
+        .collect::<Vec<_>>();
+    assert_eq!(parameters.len(), 1);
+    assert!(parameters[0].const_().is_none());
+    assert_eq!(parameters[0].name().unwrap().text(), "N");
+    let retained = functions[1]
+        .generic_param_list()
+        .unwrap()
+        .generic_params()
+        .filter_map(|param| param.const_generic_param())
+        .collect::<Vec<_>>();
+    assert!(retained[0].const_().is_some());
+}
+
+#[test]
+fn meta_type_alias_reads_meta_marker_and_generic_params() {
+    let source =
+        "meta type CompactLen<Cap> = u32\nexport meta type Flags<N: u32> = u32\ntype Plain = u32\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let aliases = source_file
+        .items()
+        .filter_map(|item| item.type_alias_decl())
+        .collect::<Vec<_>>();
+    assert_eq!(aliases.len(), 3);
+    assert!(aliases[0].meta().is_some());
+    assert!(aliases[0].generic_param_list().is_some());
+    assert!(aliases[1].meta().is_some());
+    assert!(aliases[1].visibility().is_some());
+    assert!(aliases[2].meta().is_none());
+    assert!(aliases[2].generic_param_list().is_none());
+}
+
+#[test]
+fn sealed_interface_marks_the_declaration_and_plain_interfaces_stay_unsealed() {
+    let source = "export sealed interface IAtomicScalar {\n    func load(): u32\n}\ninterface Open {\n    func ping(): u32\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let interfaces = source_file
+        .items()
+        .filter_map(|item| item.interface_decl())
+        .collect::<Vec<_>>();
+    assert_eq!(interfaces.len(), 2);
+    assert!(interfaces[0].sealed().is_some());
+    assert!(interfaces[0].visibility().is_some());
+    assert!(interfaces[1].sealed().is_none());
+}
+
+#[test]
+fn func_where_clause_and_contract_clauses_parse_losslessly() {
+    let source = "func pick(n: u32): u32 where n > 0 requires n != 0 ensures true {\n    n\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let function = source_file.items().next().unwrap().func_decl().unwrap();
+    let clause = function.where_clause().unwrap();
+    assert_eq!(clause.where_().unwrap().kind(), SyntaxKind::Where);
+    assert_eq!(clause.to_string().trim_end(), "where n > 0");
+    let contracts = function
+        .contract_clauses()
+        .map(|contract| {
+            if contract.requires().is_some() {
+                "requires"
+            } else {
+                "ensures"
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(contracts, vec!["requires", "ensures"]);
+    assert!(function.body().is_some());
+}
+
+#[test]
+fn bodyless_intrinsic_function_parses_with_and_without_semicolon() {
+    let source = "@intrinsic(\"kx_memcpy\") func copy(dst: u32, len: u32)\n@intrinsic(\"kx_pause\") func pause();\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let functions = source_file
+        .items()
+        .filter_map(|item| item.func_decl())
+        .collect::<Vec<_>>();
+    assert_eq!(functions.len(), 2);
+    for function in &functions {
+        assert!(function.body().is_none());
+        assert!(function.arrow_body().is_none());
+    }
+    assert_eq!(
+        functions[1]
+            .syntax()
+            .children_with_tokens()
+            .filter_map(|element| element.into_token())
+            .filter(|token| token.kind() == SyntaxKind::Semicolon)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn bodyless_function_without_intrinsic_still_reports_missing_brace() {
+    let source = "func needs_body()\nfunc other() {}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert_eq!(root.to_string(), source);
+    assert!(
+        diagnostics
+            .items()
+            .iter()
+            .any(|diagnostic| diagnostic.code == DiagCode::UnexpectedToken),
+        "{:?}",
+        diagnostics.items()
+    );
+}
+
+#[test]
+fn interface_method_accepts_generics_contracts_and_default_bodies() {
+    let source = "interface I {\n    func twice<T>(v: T): T => v\n    func checked(v: u32): u32 where v > 0 requires v != 0 {\n        v\n    }\n    func bare()\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let methods = source_file
+        .items()
+        .next()
+        .unwrap()
+        .interface_decl()
+        .unwrap()
+        .interface_members()
+        .filter_map(|member| member.interface_method())
+        .collect::<Vec<_>>();
+    assert_eq!(methods.len(), 3);
+    assert!(methods[0].generic_param_list().is_some());
+    assert!(methods[0].arrow_body().is_some());
+    assert!(methods[1].where_clause().is_some());
+    assert_eq!(methods[1].contract_clauses().count(), 1);
+    assert!(methods[1].body().is_some());
+    assert!(methods[2].body().is_none());
+}
+
+#[test]
+fn if_meta_marker_parses_without_disturbing_runtime_if() {
+    let source = "meta const W: u32 = if meta A == B { 128 } else { 64 }\nexport func f(x: u32): u32 {\n    if x == 1 { return 1 }\n    return 2\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let items = source_file.items().collect::<Vec<_>>();
+    let meta_if = items[0]
+        .meta_const_decl()
+        .unwrap()
+        .value()
+        .unwrap()
+        .if_expr()
+        .unwrap();
+    assert!(meta_if.meta().is_some());
+    let runtime_if = items[1]
+        .func_decl()
+        .unwrap()
+        .body()
+        .unwrap()
+        .stmts()
+        .filter_map(|stmt| stmt.expr_stmt())
+        .filter_map(|stmt| stmt.expr())
+        .filter_map(|expr| expr.if_expr())
+        .collect::<Vec<_>>();
+    assert_eq!(runtime_if.len(), 1);
+    assert!(runtime_if[0].meta().is_none());
+}
+
+#[test]
+fn meta_assert_parses_as_item_and_as_statement() {
+    let source = "meta assert(Target.endian == .little)\nexport meta assert(SIZE > 0);\nexport func f() {\n    meta assert(1 == 1)\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let items = source_file.items().collect::<Vec<_>>();
+    let first = items[0].meta_assert_decl().unwrap();
+    assert_eq!(first.assert().unwrap().text(), "assert");
+    assert!(first.cond().is_some());
+    assert!(first.semicolon().is_none());
+    let second = items[1].meta_assert_decl().unwrap();
+    assert!(second.semicolon().is_some());
+    assert!(second.visibility().is_some());
+    let statements = items[2]
+        .func_decl()
+        .unwrap()
+        .body()
+        .unwrap()
+        .stmts()
+        .collect::<Vec<_>>();
+    assert!(statements[0].meta_assert_decl().is_some());
+}
+
+#[test]
+fn range_refinement_parses_closed_and_half_open_bounds() {
+    let source = "type AsciiByte = u8 in 0..=127\ntype Low = u8 in 1..\ntype High = u8 in ..=127\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let refinements = source_file
+        .items()
+        .filter_map(|item| item.type_alias_decl())
+        .map(|alias| alias.target().unwrap().range_refinement().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(refinements.len(), 3);
+    assert!(refinements[0].lo().is_some());
+    assert!(refinements[0].hi().is_some());
+    assert_eq!(refinements[0].op().unwrap().kind(), SyntaxKind::DotDotEq);
+    assert!(refinements[1].lo().is_some());
+    assert!(refinements[1].hi().is_none());
+    assert_eq!(refinements[1].op().unwrap().kind(), SyntaxKind::DotDot);
+    // `u8 in ..=127` carries no lower bound: the node's children are `in`,
+    // `..=`, then a single bound expression. `lo()`/`hi()` are generated as
+    // positional-by-type lookups (first / second `Expr` child), so a low-open
+    // refinement surfaces its bound through `lo()`; the `op()` token position
+    // is what distinguishes the two cases.
+    assert!(refinements[2].op().is_some());
+    assert_eq!(refinements[2].syntax().children().count(), 1);
+    assert!(refinements[2].hi().is_none());
+}
+
+#[test]
+fn union_decl_parses_fields_generics_and_conformance() {
+    let source = "export union SsoRepr {\n    small: u8[3]\n    heap: u32\n}\nunion Tagged: IRepr {\n    a: u32\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let unions = source_file
+        .items()
+        .filter_map(|item| item.union_decl())
+        .collect::<Vec<_>>();
+    assert_eq!(unions.len(), 2);
+    assert_eq!(unions[0].name().unwrap().text(), "SsoRepr");
+    assert_eq!(unions[0].union().unwrap().text(), "union");
+    assert_eq!(unions[0].field_decls().count(), 2);
+    assert!(unions[0].visibility().is_some());
+    assert!(unions[1].conformance_list().is_some());
+}
+
+#[test]
+fn contextual_keywords_stay_usable_as_identifiers() {
+    let source = "struct Manifest {\n    union: u32\n    requires: u32\n    where: u32\n    assert: u32\n    ensures: u32\n}\nexport func f(mask: u32, other: u32): u32 {\n    const requires = mask\n    union(other)\n    assert(where == 1)\n    return requires.union(other)\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let fields = source_file
+        .items()
+        .next()
+        .unwrap()
+        .struct_decl()
+        .unwrap()
+        .field_decls()
+        .map(|field| field.name().unwrap().text().to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        fields,
+        vec!["union", "requires", "where", "assert", "ensures"]
+    );
+}
+
+#[test]
+fn union_call_is_not_mistaken_for_a_union_item() {
+    let source =
+        "union(other)\nexport func g(mask: u32, other: u32) {\n    mask = mask.union(other)\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let items = source_file.items().collect::<Vec<_>>();
+    assert!(items[0].union_decl().is_none());
+    assert!(items[0].expr_stmt().is_some());
+}
+
+#[test]
+fn recovers_from_union_without_brace_losslessly() {
+    let source = "union Broken\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let union = source_file.items().next().unwrap().union_decl().unwrap();
+    assert_eq!(union.name().unwrap().text(), "Broken");
+    assert!(
+        diagnostics
+            .items()
+            .iter()
+            .any(|diagnostic| diagnostic.code == DiagCode::UnexpectedToken),
+        "{:?}",
+        diagnostics.items()
+    );
+}
+
+#[test]
+fn recovers_from_meta_assert_with_truncated_condition_losslessly() {
+    let source = "meta assert(SIZE >\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    assert!(
+        source_file
+            .items()
+            .next()
+            .unwrap()
+            .meta_assert_decl()
+            .is_some()
+    );
+    assert!(
+        diagnostics
+            .items()
+            .iter()
+            .any(|diagnostic| diagnostic.code == DiagCode::UnexpectedToken),
+        "{:?}",
+        diagnostics.items()
+    );
+}
+
+#[test]
+fn bare_in_after_a_type_is_not_read_as_a_refinement() {
+    let source = "type T1 = u8 in 0\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let alias = source_file
+        .items()
+        .next()
+        .unwrap()
+        .type_alias_decl()
+        .unwrap();
+    assert!(alias.target().unwrap().range_refinement().is_none());
+    assert!(
+        diagnostics
+            .items()
+            .iter()
+            .any(|diagnostic| diagnostic.code == DiagCode::UnexpectedToken),
+        "{:?}",
+        diagnostics.items()
+    );
+}
+
+#[test]
+fn open_ended_range_refinement_may_omit_the_upper_bound() {
+    let source = "type T2 = u8 in 0..=\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let refinement = source_file
+        .items()
+        .next()
+        .unwrap()
+        .type_alias_decl()
+        .unwrap()
+        .target()
+        .unwrap()
+        .range_refinement()
+        .unwrap();
+    assert!(refinement.lo().is_some());
+    assert!(refinement.hi().is_none());
+}
+
+#[test]
+fn where_and_contract_clauses_survive_comments_and_newlines() {
+    let source = "func f(n: u32): u32\n    // header comment\n    where n > 0\n    requires n != 0\n{\n    n\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let function = source_file.items().next().unwrap().func_decl().unwrap();
+    assert!(function.where_clause().is_some());
+    assert_eq!(function.contract_clauses().count(), 1);
+    assert!(function.body().is_some());
+}
+
+#[test]
+fn intrinsic_detection_ignores_unrelated_attributes() {
+    let source = "@test(\"case\") func probe() {}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+}
+
+#[test]
+fn intrinsic_attribute_on_nested_paren_args_still_licenses_bodyless() {
+    let source = "@intrinsic(\"kx_cas\", (1 + 2)) func cas(a: u32)\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+}
+
+#[test]
+fn v024_productions_never_lose_text_when_truncated() {
+    let fragments = [
+        "union\n",
+        "union Broken\n",
+        "union Broken {\n",
+        "union Broken { a\n",
+        "union Broken { a: \n",
+        "meta assert(\n",
+        "meta assert(SIZE\n",
+        "meta assert(SIZE >\n",
+        "meta assert(SIZE > 0\n",
+        "export meta assert()\n",
+        "type T = u8 in\n",
+        "type T = u8 in ..\n",
+        "type T = u8 in ..=\n",
+        "type T = u8 in 0..\n",
+        "type T = u8 in 0..=\n",
+        "type T = u8 in (1+2)..=9\n",
+        "func f() where\n",
+        "func f() where n >\n",
+        "func f() requires\n",
+        "func f() ensures\n",
+        "func f(): u8 in 0..=3 where\n",
+        "@intrinsic( func f()\n",
+        "@intrinsic(\"a\" func f()\n",
+        "@intrinsic(\"a\") func f()\n",
+        "@intrinsic(\"a\")\n",
+        "meta type\n",
+        "meta type X\n",
+        "meta type X<\n",
+        "meta type X<T\n",
+        "sealed interface\n",
+        "export sealed\n",
+        "export sealed interface\n",
+        "func f() {\n    meta assert(1 ==\n",
+        "func f() {\n    if meta\n",
+        "func f<meta\n",
+        "func f<meta const\n",
+    ];
+    for source in fragments {
+        let mut diagnostics = DiagnosticBag::default();
+        let root = parse(source, FileId(0), &mut diagnostics);
+        assert_eq!(
+            root.to_string(),
+            source,
+            "lossless CST violated for {source:?}"
+        );
+    }
+}
+
+#[test]
+fn contextual_keyword_words_survive_as_names_everywhere() {
+    let fragments = [
+        "export func f(union: u32, where: u32, requires: u32, ensures: u32, assert: u32): u32 {\n    union = where\n    return assert.union(requires).union(ensures)\n}\n",
+        "struct Box {\n    union: u32\n    requires: u32\n}\n",
+        "enum E {\n    ensures(u32)\n    where\n}\n",
+        "export func g() {\n    let assert = 1\n    assert(assert == 1)\n    for i in 0..assert { }\n}\n",
+    ];
+    for source in fragments {
+        let mut diagnostics = DiagnosticBag::default();
+        let root = parse(source, FileId(0), &mut diagnostics);
+        assert!(
+            !diagnostics.has_errors(),
+            "{source:?} -> {:?}",
+            diagnostics.items()
+        );
+        assert_eq!(
+            root.to_string(),
+            source,
+            "lossless CST violated for {source:?}"
+        );
+    }
+}
+
+#[test]
+fn v024_productions_round_trip_together_in_one_file() {
+    let source = "module repr.core\n\nexport sealed interface IRepr {\n    func bits<N: u32>(): u32\n}\n\nexport union SsoRepr {\n    small: u8[3]\n    heap: u32\n}\n\nexport meta type CompactLen<Cap: u32> = u8 in 0..=127\n\nmeta assert(sizeOf<SsoRepr>() == 4)\n\nexport func init<cap: u32>(byte: u8 in 0..=127): u8 where byte != 0 requires byte > 0 ensures true {\n    if meta cap > 1 { return byte }\n    return 0\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    assert!(source_file.module_decl().is_some());
+    let items = source_file.items().collect::<Vec<_>>();
+    assert_eq!(items.len(), 5);
+    assert!(items[0].interface_decl().unwrap().sealed().is_some());
+    assert!(items[1].union_decl().is_some());
+    assert!(items[2].type_alias_decl().unwrap().meta().is_some());
+    assert!(items[3].meta_assert_decl().is_some());
+}

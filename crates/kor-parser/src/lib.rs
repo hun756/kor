@@ -95,6 +95,35 @@ impl Parser<'_> {
         self.tokens.get(position).map(|token| token.kind)
     }
 
+    /// Text of the `skip`th significant token when it is a plain identifier.
+    /// Contextual keywords (`union`, `where`, `requires`, `ensures`, `assert`)
+    /// are withheld from the lexer keyword table, so they only ever reach the
+    /// parser as `Ident` and must be discriminated by text.
+    fn significant_ident(&self, skip: usize) -> Option<&str> {
+        let mut position = self.position;
+        let mut remaining = skip;
+        while let Some(token) = self.tokens.get(position) {
+            if !token.kind.is_trivia() {
+                if remaining == 0 {
+                    return if token.kind == SyntaxKind::Ident {
+                        Some(token.text)
+                    } else {
+                        None
+                    };
+                }
+                remaining -= 1;
+            }
+            position += 1;
+        }
+        None
+    }
+
+    /// True when the `skip`th significant token is the contextual keyword
+    /// `word`, i.e. an `Ident` whose text is exactly `word`.
+    fn at_contextual(&self, skip: usize, word: &str) -> bool {
+        self.significant_ident(skip) == Some(word)
+    }
+
     fn error_here(&mut self, code: DiagCode, message: impl Into<String>) {
         let token = self.current();
         self.diagnostics
