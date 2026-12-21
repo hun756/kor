@@ -6,8 +6,8 @@ use kor_syntax::{AstNode, ast};
 
 use crate::hir::{
     HirBlock, HirEnumDecl, HirEnumVariant, HirExternFuncDecl, HirFieldDecl, HirFunc, HirFuncId,
-    HirInterfaceDecl, HirInterfaceMethod, HirMetaConstDecl, HirStmt, HirStmtKind, HirTypeAliasDecl,
-    HirTypeDecl,
+    HirInterfaceDecl, HirInterfaceMethod, HirMetaConstDecl, HirStaticDecl, HirStmt, HirStmtKind,
+    HirTypeAliasDecl, HirTypeDecl,
 };
 use crate::item::{
     EnumDeclSummary, EnumVariantSummary, ExternFuncItem, FieldDeclSummary, FuncSigItem,
@@ -388,6 +388,48 @@ impl HirLowerer<'_> {
                 .map(|(summary, _)| summary)
                 .collect(),
             variants: summaries,
+            span,
+        }
+    }
+
+    pub(super) fn lower_static_decl(&mut self, decl: &ast::StaticDecl) -> HirStaticDecl {
+        let span = span_of(decl.syntax());
+        let name = self.name_of(decl.name());
+        let visibility = visibility_of(decl.visibility());
+        let ty_node = decl.ty();
+        let ty = ty_node.as_ref().map(|ty| self.type_ref(Some(ty)));
+        let ty_span = ty_node.as_ref().map(|ty| span_of(ty.syntax()));
+        let value_node = decl.value();
+        let init_span = value_node.as_ref().map(|value| span_of(value.syntax()));
+        let init = value_node.map(|value| self.lower_expr(&value));
+        let mut thread_local_count = 0u32;
+        let mut thread_local_args = false;
+        let mut thread_local_span = None;
+        for attr in decl.attrs() {
+            if !attr
+                .name()
+                .is_some_and(|token| token.text() == "thread_local")
+            {
+                continue;
+            }
+            thread_local_count = thread_local_count.saturating_add(1);
+            if thread_local_span.is_none() {
+                thread_local_span = Some(span_of(attr.syntax()));
+            }
+            if attr.attr_args().is_some() {
+                thread_local_args = true;
+            }
+        }
+        HirStaticDecl {
+            name,
+            visibility,
+            ty,
+            ty_span,
+            init,
+            init_span,
+            thread_local_count,
+            thread_local_args,
+            thread_local_span,
             span,
         }
     }

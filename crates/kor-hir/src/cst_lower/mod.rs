@@ -35,6 +35,7 @@ pub fn lower_cst_to_hir(
         module: HirModule::default(),
     };
 
+    lowerer.collect_invalid_thread_local_attrs(root);
     let module_profiles = root
         .module_decl()
         .map(|module| profile_of(module.attrs(), ProfileSet::native()))
@@ -91,6 +92,9 @@ pub fn lower_cst_to_hir(
             enums.push(summary);
         } else if let Some(meta) = item.meta_const_decl() {
             meta_consts.push(lowerer.lower_meta_const_decl(&meta));
+        } else if let Some(static_decl) = item.static_decl() {
+            let lowered = lowerer.lower_static_decl(&static_decl);
+            lowerer.module.statics.alloc(lowered);
         } else if let Some(unit_decl) = item.unit_decl() {
             units.push(lower_unit_decl(&unit_decl, interner));
         } else if let Some(affine) = item.affine_unit_decl() {
@@ -264,6 +268,33 @@ impl HirLowerer<'_> {
             span,
             kind: HirExprKind::Missing,
         })
+    }
+
+    /// Records every `@thread_local` attribute whose parent declaration is not
+    /// a `static mut` item. Sema turns each span into `E0621`.
+    pub(super) fn collect_invalid_thread_local_attrs(&mut self, root: &ast::SourceFile) {
+        let mut spans = Vec::new();
+        for node in root.syntax().descendants() {
+            if node.kind() != SyntaxKind::Attr {
+                continue;
+            }
+            let Some(attr) = ast::Attr::cast(node.clone()) else {
+                continue;
+            };
+            if !attr
+                .name()
+                .is_some_and(|token| token.text() == "thread_local")
+            {
+                continue;
+            }
+            if node
+                .parent()
+                .is_none_or(|parent| parent.kind() != SyntaxKind::StaticDecl)
+            {
+                spans.push(span_of(&node));
+            }
+        }
+        self.module.thread_local_invalid_targets.extend(spans);
     }
 
     /// Lowers an optional sub-expression, allocating a `Missing` node when the
