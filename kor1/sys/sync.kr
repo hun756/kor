@@ -15,83 +15,26 @@ import sys.pal {
 }
 import sys.pal.contract { PalHandle }
 
-// Sprint 33 (RFC-0007): native synchronisation surface. Atomic<T>
-// methods and Thread.spawn are intercepted by kir lowering
-// (lowerCallNode) and emitted as KOP_ATOMIC_* / kor_rt_thread_spawn
-// directly; the bodies below are plain-code fallbacks that typecheck
-// but are never the executed path for intercepted shapes. Mutex
-// handles are acquired/released by the `lock (...)` lowering, never
-// by user code.
+// Sprint 33 (RFC-0007): native synchronisation surface. Scalar atomics
+// live in `core.atomic`; Thread.spawn and Mutex.withLock/withLockPair /
+// OsMutex.withLock are intercepted by kir lowering and emitted directly.
+// The bodies below are plain-code stubs that typecheck but are never the
+// executed path for intercepted shapes (trap instead of silently
+// compiling to non-synchronised code). Mutex handles are acquired and
+// released by the lowering, never by user code; no guard type is exposed.
+// Users who need atomics should import `core.atomic`.
+//
+// Sprint 79 (RFC-0007 Rev. 4): locking is effect-based (`Lock`). Rank is
+// retired: `Mutex<T>` takes a single type parameter. `withLock` owns at
+// most one mutex for a callback that cannot suspend, block, call foreign
+// code, or take another lock; `withLockPair` takes two mutexes in
+// canonical handle-address order and traps when both handles are equal.
 
-export enum Ordering: u8 {
-    Relaxed,
-    Acquire,
-    Release,
-    AcqRel,
-    SeqCst
-}
-
-export func atomicFence(ord: Ordering) {
-    // Intercepted at call sites (KOP_ATOMIC_FENCE); body intentionally
-    // empty — reachability here means a non-intercepted shape.
-}
-
-export class Atomic<T> {
-    private value: T
-
-    export static func new(v: T): Atomic<T> {
-        return Atomic<T> { value: v }
-    }
-
-    export func load(ord: Ordering): T => this.value
-
-    export inout func store(v: T, ord: Ordering) {
-        this.value = v
-    }
-
-    export inout func fetchAdd(v: T, ord: Ordering): T {
-        let old = this.value
-        return old
-    }
-
-    export inout func fetchSub(v: T, ord: Ordering): T {
-        let old = this.value
-        return old
-    }
-
-    export inout func fetchAnd(v: T, ord: Ordering): T {
-        let old = this.value
-        return old
-    }
-
-    export inout func fetchOr(v: T, ord: Ordering): T {
-        let old = this.value
-        return old
-    }
-
-    export inout func fetchXor(v: T, ord: Ordering): T {
-        let old = this.value
-        return old
-    }
-
-    export inout func swap(v: T, ord: Ordering): T {
-        let old = this.value
-        this.value = v
-        return old
-    }
-
-    export inout func compareExchange(expected: T, desired: T, ord: Ordering): T => this.value
-}
-
-// The second type parameter carries the lock rank as a const generic
-// argument at use sites (`Mutex<T, rank: 10>`); it is never materialized
-// in fields. Omitting it (`Mutex<T>`) means the default rank 1000 —
-// sema's lock walk reads the rank from the application arguments.
-export class Mutex<T, Rank> {
+export class Mutex<T> {
     private handle: u64
     private value: T
 
-    export static func new(v: T): Mutex<T, Rank> uses { Alloc.Heap } {
+    export static func new(v: T): Mutex<T> uses { Alloc.Heap } {
         let createFailed = false
         const h = mutexCreate() catch (e) => {
             createFailed = true
@@ -100,7 +43,62 @@ export class Mutex<T, Rank> {
         if createFailed {
             trap()
         }
-        return Mutex<T, Rank> { handle: h.rawId, value: v }
+        return Mutex<T> { handle: h.rawId, value: v }
+    }
+
+    export static func withLock<T, Err: error = never>(
+        inout m: Mutex<T>,
+        op: fn(inout T): void ! Err forbids { Suspend, Blocking, Foreign, Lock }
+    ): void ! Err | CancelErr uses { Suspend, Lock } {
+        // KIR-intrinsic stub: Mutex.withLock is lowered inline with the
+        // PAL mutex lock/unlock pair. Reaching this body means the call
+        // shape was not intercepted.
+        trap()
+    }
+
+    export static func withLockPair<T, Err: error = never>(
+        inout a: Mutex<T>,
+        inout b: Mutex<T>,
+        op: fn(inout T, inout T): void ! Err forbids { Suspend, Blocking, Foreign, Lock }
+    ): void ! Err | CancelErr uses { Suspend, Lock } {
+        // KIR-intrinsic stub: acquired in canonical handle-address order,
+        // trapping on equal handles. Unreachable when intercepted.
+        trap()
+    }
+
+    destroy {
+        mutexDestroy(PalHandle { rawId: this.handle })
+    }
+}
+
+// Sprint 79 (RFC-0007 Rev. 4): blocking OS-mutex flavour. The callback
+// contract forbids Suspend/Blocking/Foreign/Lock body effects; the call
+// itself is `Blocking + Lock` rather than fiber `Suspend + Lock`, and it
+// is not cancellable (no CancelErr in the return error set).
+export class OsMutex<T> {
+    private handle: u64
+    private value: T
+
+    export static func new(v: T): OsMutex<T> uses { Alloc.Heap } {
+        let createFailed = false
+        const h = mutexCreate() catch (e) => {
+            createFailed = true
+            PalHandle.invalid()
+        }
+        if createFailed {
+            trap()
+        }
+        return OsMutex<T> { handle: h.rawId, value: v }
+    }
+
+    export static func withLock<T, Err: error = never>(
+        inout m: OsMutex<T>,
+        op: fn(inout T): void ! Err forbids { Suspend, Blocking, Foreign, Lock }
+    ): void ! Err uses { Blocking, Lock } {
+        // KIR-intrinsic stub: lowered inline with the PAL mutex pair;
+        // OS wait is treated as Blocking at source level. Unreachable
+        // when intercepted.
+        trap()
     }
 
     destroy {
