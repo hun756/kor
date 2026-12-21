@@ -4,14 +4,10 @@ import std.map { SymMap }
 import hir.types {
     FN_DESTROY,
     FN_INIT,
-    FN_OVERRIDE,
     FN_PROP_GET,
     FN_PROP_YIELD,
-    FN_VIRTUAL,
     HirItemKind,
-    MOD_ISOLATED,
-    MOD_OPEN,
-    MOD_SEALED
+    MOD_ISOLATED
 }
 import sema.effects { PROP_UNBOUNDED, EFF_ALLOC, newMaskToOld }
 import sema.bctx {
@@ -231,42 +227,12 @@ func walkExprNode(
             }
         }
         const member = fieldNameSymOf(c, exprId, baseId)
-        if base.bare && base.sym != 0 && base.sym != c.thisSym && base.typeName == NO_ITEM && c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len && tokIs(c.src, c.toks, c.nodes[baseId.toUsize()].firstTok, "super") {
-            let supOwner = c.items[c.itemIdx.toUsize()].ownerItemIdx
-            let supItem: u32 = NO_ITEM
-            if supOwner != NO_ITEM && supOwner.toUsize() < c.items.len {
-                supItem = c.items[supOwner.toUsize()].superItemIdx
-            }
-            if supItem == NO_ITEM {
-                emitTok(inout c, .UnresolvedImport, member, node.firstTok)
-                return blankE()
-            }
-            if member == interner.intern("init") {
-                c.initSuperDone = true
-                if c.initOwnerItem.toUsize() < c.items.len {
-                    let inhOwner = c.items[c.initOwnerItem.toUsize()]
-                    let inhCount = inhOwner.ownFieldStart.toUsize() - inhOwner.fieldStart
-                    for hi in 0..inhCount {
-                        if hi < c.initFieldState.len() {
-                            let _ = c.initFieldState.set(hi, 1)
-                        }
-                    }
-                }
-            }
-            let sbase = blankE()
-            sbase.sym = c.thisSym
-            sbase.bare = true
-            sbase.placeRoot = true
-            return pathE(sbase, TY_UNKNOWN, member, supItem)
+        if base.bare && base.sym != 0 && base.sym != c.thisSym && base.typeName == NO_ITEM && strEq(tokText(c.src, c.toks[c.nodes[baseId.toUsize()].firstTok]), "super") {
+            emitTok(inout c, .UnresolvedImport, member, node.firstTok)
+            return blankE()
         }
         if c.inInit && base.bare && base.sym == c.thisSym && member != 0 {
             const fIdx = thisFieldIndexOf(c, c.initOwnerItem, member)
-            if fIdx != NO_ITEM && !c.initSuperDone && c.initOwnerItem.toUsize() < c.items.len {
-                let iOwner = c.items[c.initOwnerItem.toUsize()]
-                if iOwner.superItemIdx != NO_ITEM && iOwner.ownFieldStart.toUsize() > iOwner.fieldStart && fIdx.toUsize() + iOwner.fieldStart < iOwner.ownFieldStart.toUsize() {
-                    emitTok(inout c, .UseBeforeInitComplete, member, node.firstTok)
-                }
-            }
             if fIdx != NO_ITEM {
                 if fIdx.toUsize() < c.initFieldState.len() && c.initFieldState.asSlice()[fIdx.toUsize()] == 0 && c.initAssignField != fIdx {
                     emitTok(inout c, .UseBeforeInitComplete, member, node.firstTok)
@@ -450,50 +416,6 @@ func walkExprNode(
             node.firstTok
         }
         let calleeItem = resolveCallee(c, callee)
-        // Sprint 31 S1.1: inside `init`, a virtual/override call on `this`
-        // is always E0324 (the dynamic type is not yet constructed), even
-        // once every field is assigned; and passing `this` to a thin/poly/
-        // pointer parameter of an open/sealed class escapes the half-built
-        // object indirectly. Non-virtual and super calls stay legal.
-        if c.inInit && calleeItem != NO_ITEM && c.nodes[calleeId.toUsize()].kind == NodeKind.FieldExpr {
-            let recvId9 = firstChildOf(c.nodes, calleeId)
-            if recvId9 != NO_NODE && (c.nodes[recvId9.toUsize()].kind == NodeKind.ThisExpr || (c.nodes[recvId9.toUsize()].kind == NodeKind.IdentExpr && c.toks[c.nodes[recvId9.toUsize()].firstTok].sym == c.thisSym)) {
-                let cflags = c.items[calleeItem.toUsize()].fnFlags
-                if (cflags & (FN_VIRTUAL | FN_OVERRIDE)) != 0 && allInitFieldsReady(c) {
-                    emitTok(inout c, .UseBeforeInitComplete, callee.member, node.firstTok)
-                }
-            }
-            if argListId != NO_NODE && c.initOwnerItem != NO_ITEM && c.initOwnerItem.toUsize() < c.items.len {
-                let ownerMods9 = c.items[c.initOwnerItem.toUsize()].classMods
-                if (ownerMods9 & (MOD_OPEN | MOD_SEALED)) != 0 {
-                    let callIt9 = c.items[calleeItem.toUsize()]
-                    // Sprint 56 perf: sibling walk instead of childList.
-                    let argChild9: u32 = firstChildOf(c.nodes, argListId)
-                    let ai9: usize = 0
-                    while argChild9 != NO_NODE {
-                        if ai9 >= callIt9.paramCount {
-                            break
-                        }
-                        const argCur9 = argChild9
-                        argChild9 = nextSiblingOf(c.nodes, argChild9)
-                        let ai9c = ai9
-                        ai9 += 1
-                        if argNameSymOf(c.src, c.toks, c.nodes, argCur9) != 0 {
-                            continue
-                        }
-                        let aNode9 = c.nodes[argCur9.toUsize()]
-                        let argIsThis9 = aNode9.kind == NodeKind.ThisExpr || (aNode9.kind == NodeKind.IdentExpr && c.toks[aNode9.firstTok].sym == c.thisSym)
-                        if argIsThis9 {
-                            let pTy9 = c.params[callIt9.paramStart + ai9c].tyId
-                            let pKind9 = poolGet(c, pTy9).kind
-                            if pKind9 == .Poly || pKind9 == .Ptr {
-                                emitTok(inout c, .UseBeforeInitComplete, c.thisSym, aNode9.firstTok)
-                            }
-                        }
-                    }
-                }
-            }
-        }
         if calleeItem != NO_ITEM && c.items[calleeItem.toUsize()].recvMode == .Inout && !c.items[calleeItem.toUsize()].isStatic && c.nodes[calleeId.toUsize()].kind == NodeKind.FieldExpr {
             let recvId = firstChildOf(c.nodes, calleeId)
             if recvId != NO_NODE && isPackedUnalignedField(c, recvId) {
@@ -1110,33 +1032,10 @@ func walkExprNode(
             ti += 1
         }
         let argListId = findChildKind(c.nodes, exprId, NodeKind.ArgList)
-        let owner: u32 = NO_ITEM
-        if c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len {
-            owner = c.items[c.itemIdx.toUsize()].ownerItemIdx
-        }
-        let mixin: u32 = NO_ITEM
-        if owner != NO_ITEM && qsym != 0 {
-            mixin = findNamed(c, qsym, true)
-        }
-        let synth: u32 = NO_ITEM
-        if mixin != NO_ITEM && member != 0 {
-            for i in 0..c.mixinImplOwner.len {
-                if c.mixinImplOwner[i] == owner && i < c.mixinImplMixin.len && c.mixinImplMixin[i] == mixin && i < c.mixinImplMethodSym.len && c.mixinImplMethodSym[i] == member && i < c.mixinImplItem.len {
-                    synth = c.mixinImplItem[i]
-                }
-            }
-        }
-        if synth == NO_ITEM {
-            emitTok(inout c, .UnresolvedImport, qsym, node.firstTok)
-            return blankE()
-        }
-        let base = blankE()
-        base.sym = c.thisSym
-        base.bare = true
-        base.placeRoot = true
-        let callMember = c.items[synth.toUsize()].nameSym
-        let calleeInfo = pathE(base, TY_UNKNOWN, callMember, owner)
-        return walkCallNode(inout prog, inout interner, inout c, calleeInfo, argListId, node.firstTok, exprId, hook)
+        const _ = member
+        const _ = argListId
+        emitTok(inout c, .UnresolvedImport, qsym, node.firstTok)
+        return blankE()
     }
     if kind == NodeKind.PostfixDerefExpr {
         const baseId = firstChildOf(c.nodes, exprId)
@@ -1304,12 +1203,6 @@ func checkFunctionBody(
         if c.inInit && !r.diverges && !allInitFieldsReady(c) {
             emitTok(inout c, .UseBeforeInitComplete, 0, funcNode.firstTok)
         }
-        if c.inInit && !r.diverges && !c.initSuperDone && c.initOwnerItem.toUsize() < c.items.len {
-            let supEnd = c.items[c.initOwnerItem.toUsize()].superItemIdx
-            if supEnd != NO_ITEM && findMethodOf(c, supEnd, c.initSym) != NO_ITEM {
-                emitTok(inout c, .UseBeforeInitComplete, 0, funcNode.firstTok)
-            }
-        }
         return true
     }
     const arrowId = findChildKind(c.nodes, nodeIdx.toU32(), NodeKind.ArrowBody)
@@ -1422,10 +1315,6 @@ export func checkModuleBodies(
         poolAppArgs: prog.pool.appArgs.asSlice(),
         poolAppArgStarts: prog.pool.appArgStarts.asSlice(),
         poolAppArgCounts: prog.pool.appArgCounts.asSlice(),
-        mixinImplOwner: prog.mixinImplOwner.asSlice(),
-        mixinImplMixin: prog.mixinImplMixin.asSlice(),
-        mixinImplMethodSym: prog.mixinImplMethodSym.asSlice(),
-        mixinImplItem: prog.mixinImplItem.asSlice(),
         vgOwner: prog.vgOwner.asSlice(),
         vgNameSym: prog.vgNameSym.asSlice(),
         vgEntrySym: prog.vgEntrySym.asSlice(),
@@ -1492,7 +1381,6 @@ export func checkModuleBodies(
         writeFmtSym: interner.intern("writeFmt"),
         initFieldState: List<u8>.new(),
         initAssignField: NO_ITEM,
-        initSuperDone: false,
         capBarrier: -1,
         capCloId: 0xFFFFFFFF,
         capIsMove: false,
@@ -1536,7 +1424,6 @@ export func checkModuleBodies(
         ctx.inInit = false
         ctx.moveRecvComplete = false
         ctx.initFieldState.clear()
-        ctx.initSuperDone = false
         ctx.projectionActive = false
         ctx.fnDeclaredEff = items[k].declaredEff | newMaskToOld(items[k].fxUses)
         ctx.fnErrTy = items[k].errTy
