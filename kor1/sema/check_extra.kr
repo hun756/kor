@@ -1,7 +1,7 @@
 module sema.check_extra
 
 import hir.types { FN_SELF_SIG }
-import sema.diag { SemaDiag }
+import sema.diag { DiagKind, SemaDiag }
 import sema.model {
     ArenaSpan,
     ERR_UNION_SYM,
@@ -118,6 +118,40 @@ func resolveFnFxAtom(
         return AssocMask { eff: mask, propBits: 0, found: true }
     }
     return AssocMask { eff: 0, propBits: 0, found: false }
+}
+
+export func pushDeferredDiag(
+    inout prog: SemaProgram,
+    kind: DiagKind,
+    modSym: u32,
+    subjectSym: u32,
+    tokStart: usize
+) {
+    for i in 0..prog.deferred.len() {
+        const d = prog.deferred.asSlice()[i]
+        if d.kind == kind && d.modSym == modSym && d.subjectSym == subjectSym && d.tokStart == tokStart {
+            return
+        }
+    }
+    prog.deferred.push(SemaDiag {
+            msgSym: 0,
+            kind: kind,
+            modSym: modSym,
+            subjectSym: subjectSym,
+            tokStart: tokStart,
+            tokLen: 0
+        })
+}
+
+func isSyncOwnerItem(prog: SemaProgram, interner: Interner, itemIdx: u32, ownerName: Str, modName: Str): bool {
+    if itemIdx == NONE_ITEM || itemIdx.toUsize() >= prog.items.len() {
+        return false
+    }
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    if it.modIdx.toUsize() >= prog.modules.len() {
+        return false
+    }
+    return strEq(interner.resolve(it.nameSym), ownerName) && strEq(interner.resolve(prog.modules.asSlice()[it.modIdx.toUsize()].modSym), modName)
 }
 
 func checkPolyIfaceObjectSafe(inout prog: SemaProgram, innerTy: TyId) uses { Alloc.Heap } {
@@ -586,6 +620,15 @@ func resolveTypeRefSpecCtx(
             base = TY_UNKNOWN
         } else {
             const targetIt = prog.items.asSlice()[itemIdx.toUsize()]
+            const retiredRank = spec.argCount > 1 && isSyncOwnerItem(prog, interner, itemIdx, "Mutex", "sys.sync")
+            if retiredRank {
+                const modSymR = if modIdx.toUsize() < prog.modules.len() {
+                    prog.modules.asSlice()[modIdx.toUsize()].modSym
+                } else {
+                    0
+                }
+                pushDeferredDiag(inout prog, .TypeMismatch, modSymR, targetIt.nameSym, targetIt.tokStart)
+            }
             let posArgs = List<TyId>.withCapacity(spec.argCount)
             defer (move posArgs).free()
             let assocVals = List<TyId>.withCapacity(3)
@@ -595,6 +638,9 @@ func resolveTypeRefSpecCtx(
             assocVals.push(TY_NONE)
             let hasNamedAssoc = false
             for ai in 0..spec.argCount {
+                if retiredRank && ai > 0 {
+                    continue
+                }
                 const childIdx = prog.typeArgSpecs.asSlice()[spec.argStart + ai].toUsize()
                 const childSpec = prog.typeSpecs.asSlice()[childIdx]
                 const val = resolveTypeRefSpecCtx(
