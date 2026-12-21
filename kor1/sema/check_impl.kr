@@ -2,7 +2,9 @@ module sema.check_impl
 
 import hir.types {
     FN_INIT,
-    HirItemKind
+    HirItemKind,
+    META_ITEM_UNION,
+    MOD_SEALED
 }
 import sema.bctx { emptyTyArgs }
 import sema.check_types {
@@ -41,6 +43,7 @@ import sema.model {
 import sema.ty {
     TY_NONE,
     TY_UNKNOWN,
+    TY_VOID,
     TyId,
     tyCompatible,
     wrappedTy
@@ -258,6 +261,84 @@ export func expandInheritanceAndVTables(
     inout interner: Interner,
     inout diags: List<SemaDiag>
 ) uses { Alloc.Heap } {
+    const destroySym = interner.intern("__destroy")
+    // Wave 3B (WP7): an untagged union may only hold Trivial (copyable,
+    // drop-free) fields; there is no runtime tag to drive a drop or a move.
+    for idx in 0..prog.items.len() {
+        const it = prog.items.asSlice()[idx]
+        if (it.metaFlags & META_ITEM_UNION) == 0 {
+            continue
+        }
+        const fend = if it.fieldStart + it.fieldCount > prog.fields.len() {
+            prog.fields.len()
+        } else {
+            it.fieldStart + it.fieldCount
+        }
+        for f in it.fieldStart..fend {
+            const fld = prog.fields.asSlice()[f]
+            if fld.tyId == TY_NONE || fld.tyId == TY_UNKNOWN || fld.tyId == TY_VOID {
+                continue
+            }
+            if !capTrivialSubst(prog, interner, fld.tyId, emptyTyArgs(), 0, destroySym) {
+                diags.push(SemaDiag { msgSym: 0,
+                        kind: .TypeMismatch,
+                        modSym: modSymOfItem(prog, it),
+                        subjectSym: fld.nameSym,
+                        tokStart: it.tokStart
+                        tokLen: 0,
+                    })
+            }
+        }
+    }
+    // Wave 3B (WP3): a sealed interface is a closed implementor set. A
+    // conformance is legal only from the interface's package, or from an
+    // `extend` written in that package (the extend's package, not the target
+    // type's, is the one that matters).
+    const owners = prog.conformOwner.asSlice()
+    const ifaces = prog.conformIface.asSlice()
+    for pi in 0..owners.len {
+        if pi >= ifaces.len {
+            break
+        }
+        const owner = owners[pi]
+        if owner.toUsize() >= prog.items.len() {
+            continue
+        }
+        const oit = prog.items.asSlice()[owner.toUsize()]
+        const ifaceItem = findTypeItem(prog, oit.modIdx, ifaces[pi])
+        if ifaceItem == NONE_ITEM || ifaceItem.toUsize() >= prog.items.len() {
+            continue
+        }
+        const iit = prog.items.asSlice()[ifaceItem.toUsize()]
+        if iit.kind != HirItemKind.Interface || (iit.classMods & MOD_SEALED) == 0 {
+            continue
+        }
+        const iPkg = pkgOfName(interner.resolve(prog.modules.asSlice()[iit.modIdx.toUsize()].modSym))
+        const oPkg = pkgOfName(interner.resolve(prog.modules.asSlice()[oit.modIdx.toUsize()].modSym))
+        let allowed = strEq(iPkg, oPkg)
+        if !allowed {
+            for ei in 0..prog.items.len() {
+                const eit = prog.items.asSlice()[ei]
+                if eit.kind != HirItemKind.Extend || eit.nameSym != oit.nameSym {
+                    continue
+                }
+                const ePkg = pkgOfName(interner.resolve(prog.modules.asSlice()[eit.modIdx.toUsize()].modSym))
+                if strEq(ePkg, iPkg) {
+                    allowed = true
+                    break
+                }
+            }
+        }
+        if !allowed {
+            diags.push(SemaDiag { msgSym: 0,
+                    kind: .SealedInterfaceViolation,
+                    modSym: modSymOfItem(prog, oit),
+                    subjectSym: iit.nameSym,
+                    tokStart: oit.tokStart
+                    tokLen: 0,
+                })
+        }
+    }
 }
 
 // Sprint 47: resolve `<Err: error = SomeEnum>` / `= never` defaults and

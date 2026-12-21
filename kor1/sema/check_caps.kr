@@ -5,6 +5,7 @@ import hir.types {
     LAYOUT_C_STAMPED,
     LAYOUT_OPTIMAL,
     LAYOUT_PACKED,
+    META_ITEM_UNION,
     MOD_PINNED
 }
 import sema.model {
@@ -152,6 +153,29 @@ func capItemLayout(
             return capSizeAlign(prog, interner, it.bfBackingTy, subst, depth + 1)
         }
         return CapLayout { size: 4, align: 4 }
+    }
+    // Wave 3B (WP7): untagged union. Every field overlaps at offset 0, so the
+    // size is the largest field rounded to the largest alignment. `void`
+    // fields contribute (0, 1) and therefore change nothing.
+    if (it.metaFlags & META_ITEM_UNION) != 0 {
+        let maxSize: u32 = 0
+        let maxAlign: u32 = 1
+        for f in it.fieldStart..capFieldEnd(prog, it) {
+            const fl = capSizeAlign(prog, interner, prog.fields.asSlice()[f].tyId, subst, depth + 1)
+            if fl.size > maxSize {
+                maxSize = fl.size
+            }
+            if fl.align > maxAlign {
+                maxAlign = fl.align
+            }
+        }
+        if it.explicitAlign > maxAlign {
+            maxAlign = it.explicitAlign
+        }
+        if it.cacheAligned && maxAlign < 64 {
+            maxAlign = 64
+        }
+        return CapLayout { size: capAlignUp(maxSize, maxAlign), align: maxAlign }
     }
     const fstart = it.fieldStart
     const fend = capFieldEnd(prog, it)
@@ -479,6 +503,11 @@ func capTrivialItem(
             continue
         }
         if fld.tyId == TY_UNKNOWN || fld.tyId == TY_NONE {
+            continue
+        }
+        // Wave 3B (WP7): a `void` field occupies no storage and owns no
+        // resource, so it never breaks a union's (or struct's) triviality.
+        if prog.pool.get(fld.tyId).kind == .Void {
             continue
         }
         if !capTrivialSubst(prog, interner, fld.tyId, subst, depth + 1, destroySym) {
