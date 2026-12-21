@@ -377,6 +377,9 @@ export class TaskScope {
 // a preallocated slot array guarded by a kor_rt mutex; send/recv spin
 // through Thread.yieldNow with the lock released (never held across
 // the yield), so producers and consumers cannot deadlock on backpressure.
+// `countAtom`/`closedAtom` mirror the locked ring state so `len()` and
+// `isClosed()` are wait-free approximate snapshots; ring contents and
+// index updates remain serialized by the mutex.
 // ------------------------------------------------------------------
 
 meta const CHANNEL_MIN_CAP: usize = 1
@@ -385,24 +388,43 @@ export class Channel<T> {
     private lockHandle: u64
     private buf: T*
     private head: usize
-    private count: usize
+    private countAtom: Atomic<usize>
     private cap: usize
-    private closedFlag: bool
+    private closedAtom: Atomic<u8>
 
+    // Legacy infallible constructor: zero capacity clamps to 1 and any
+    // checked failure (bad layout, allocation, PAL mutex) traps.
     export static func bounded(cap: usize): Channel<T> uses { Alloc.Heap } {
-        let wantCap: usize = if cap == 0 {
+        const wantCap: usize = if cap == 0 {
             CHANNEL_MIN_CAP
         } else {
             cap
         }
+        return Channel<T>.boundedChecked(wantCap) catch (e) => trapSyncErr(e)
+    }
+
+    // Fallible constructor: zero capacity and byte-layout overflow are
+    // InvalidCapacity, allocation failure is OutOfMemory, and PAL mutex
+    // creation failure releases the buffer before reporting InitFailed.
+    // ZST elements allocate one byte per slot so alloc/dealloc match.
+    export static func boundedChecked(cap: usize): Channel<T> ! SyncErr uses { Alloc.Heap } {
+        if cap == 0 {
+            throw SyncErr.InvalidCapacity
+        }
+        const elemSize: usize = if sizeOf<T>() == 0 {
+            1
+        } else {
+            sizeOf<T>()
+        }
+        if cap > USIZE_MAX / elemSize {
+            throw SyncErr.InvalidCapacity
+        }
+        const bytes = cap * elemSize
         let bufRaw: u8* = raw { ptrNull<u8>() }
-        if const got = alloc(wantCap * sizeOf<T>(), alignOf<T>()) {
+        if const got = alloc(bytes, alignOf<T>()) {
             bufRaw = got
         } else {
-            trap()
-        }
-        let buf = raw {
-            ptrCast<T>(bufRaw)
+            throw SyncErr.OutOfMemory
         }
         let mtxFailed = false
         const mtx = mutexCreate() catch (e) => {
@@ -410,9 +432,20 @@ export class Channel<T> {
             PalHandle.invalid()
         }
         if mtxFailed {
-            trap()
+            dealloc(bufRaw, bytes, alignOf<T>())
+            throw SyncErr.InitFailed
         }
-        return Channel<T> { lockHandle: mtx.rawId, buf, head: 0, count: 0, cap: wantCap, closedFlag: false }
+        const buf = raw {
+            ptrCast<T>(bufRaw)
+        }
+        return Channel<T> {
+            lockHandle: mtx.rawId,
+            buf,
+            head: 0,
+            countAtom: Atomic<usize>.new(0),
+            cap,
+            closedAtom: Atomic<u8>.new(0)
+        }
     }
 
     func acquire() uses { Suspend } {
@@ -425,29 +458,51 @@ export class Channel<T> {
 
     export inout func trySend(v: T): bool {
         this.acquire()
-        if this.closedFlag || this.count == this.cap {
+        const count = this.countAtom.load(Ordering.Relaxed)
+        if this.closedAtom.load(Ordering.Relaxed) != 0 || count >= this.cap {
             this.release()
             return false
         }
-        let tailIdx: usize = this.head + this.count
-        if tailIdx == this.cap {
-            for i in 0..this.count {
-                let mv = raw {
-                    ptrRead(ptrAdd(this.buf, this.head + i))
-                }
-                raw {
-                    ptrWrite(ptrAdd(this.buf, i), mv)
-                }
-            }
-            this.head = 0
-            tailIdx = this.count
+        // O(1) circular tail: no wrap shift and no head subtraction.
+        const distToEnd = this.cap - this.head
+        const tail = if count < distToEnd {
+            this.head + count
+        } else {
+            count - distToEnd
         }
         raw {
-            ptrWrite(ptrAdd(this.buf, tailIdx), v)
+            ptrWrite(ptrAdd(this.buf, tail), v)
         }
-        this.count += 1
+        const _ = this.countAtom.fetchAdd(1, Ordering.Release)
         this.release()
         return true
+    }
+
+    // Checked send: null means accepted; Full/Closed return the moved
+    // item back so a rejected value is never silently lost.
+    export inout func trySendChecked(move item: T): SendErr<T>? {
+        this.acquire()
+        const count = this.countAtom.load(Ordering.Relaxed)
+        if this.closedAtom.load(Ordering.Relaxed) != 0 {
+            this.release()
+            return SendErr<T> { kind: SendErrKind.Closed, item: move item }
+        }
+        if count >= this.cap {
+            this.release()
+            return SendErr<T> { kind: SendErrKind.Full, item: move item }
+        }
+        const distToEnd = this.cap - this.head
+        const tail = if count < distToEnd {
+            this.head + count
+        } else {
+            count - distToEnd
+        }
+        raw {
+            ptrWrite(ptrAdd(this.buf, tail), move item)
+        }
+        const _ = this.countAtom.fetchAdd(1, Ordering.Release)
+        this.release()
+        return null
     }
 
     export inout func send(v: T) uses { Spawn, Suspend } {
@@ -464,16 +519,48 @@ export class Channel<T> {
 
     export inout func tryRecv(): T? {
         this.acquire()
-        if this.count == 0 {
+        const count = this.countAtom.load(Ordering.Relaxed)
+        if count == 0 {
             this.release()
             return null
         }
-        let v = raw {
+        const v = raw {
             ptrRead(ptrAdd(this.buf, this.head))
         }
         this.head += 1
-        this.count -= 1
-        if this.count == 0 {
+        if this.head == this.cap {
+            this.head = 0
+        }
+        const prevCount = this.countAtom.fetchSub(1, Ordering.Release)
+        if prevCount == 1 {
+            this.head = 0
+        }
+        this.release()
+        return v
+    }
+
+    // Checked receive: drains buffered items before reporting Closed and
+    // distinguishes an empty open channel (Empty) from a closed one.
+    export inout func tryRecvChecked(): T ! RecvErr {
+        this.acquire()
+        const count = this.countAtom.load(Ordering.Relaxed)
+        if count == 0 {
+            const closed = this.closedAtom.load(Ordering.Relaxed) != 0
+            this.release()
+            if closed {
+                throw RecvErr.Closed
+            }
+            throw RecvErr.Empty
+        }
+        const v = raw {
+            ptrRead(ptrAdd(this.buf, this.head))
+        }
+        this.head += 1
+        if this.head == this.cap {
+            this.head = 0
+        }
+        const prevCount = this.countAtom.fetchSub(1, Ordering.Release)
+        if prevCount == 1 {
             this.head = 0
         }
         this.release()
@@ -494,34 +581,50 @@ export class Channel<T> {
 
     export inout func close() {
         this.acquire()
-        this.closedFlag = true
+        this.closedAtom.store(1, Ordering.Release)
         this.release()
     }
 
     export func isClosed(): bool {
-        this.acquire()
-        let c = this.closedFlag
-        this.release()
-        return c
+        return this.closedAtom.load(Ordering.Acquire) != 0
     }
 
+    // Approximate wait-free snapshot: may observe a concurrent send or
+    // recv in flight, but never blocks or races with the ring indices.
     export func len(): usize {
-        this.acquire()
-        let n = this.count
-        this.release()
-        return n
+        return this.countAtom.load(Ordering.Acquire)
     }
 
     export func capacity(): usize => this.cap
 
     destroy {
+        const live = this.countAtom.load(Ordering.Relaxed)
+        if needsDrop<T>() && live > 0 {
+            let i: usize = live
+            while i > 0 {
+                i -= 1
+                let idx = this.head + i
+                if idx >= this.cap {
+                    idx -= this.cap
+                }
+                raw {
+                    dropInPlace<T>(ptrAdd(this.buf, idx))
+                }
+            }
+        }
         mutexDestroy(PalHandle { rawId: this.lockHandle })
-        if this.cap > 0 {
+        if this.cap > 0 && this.buf != raw { ptrNull<T>() } {
+            const elemSize: usize = if sizeOf<T>() == 0 {
+                1
+            } else {
+                sizeOf<T>()
+            }
             dealloc(
                 raw { ptrCast<u8>(this.buf) },
-                this.cap * sizeOf<T>(),
+                this.cap * elemSize,
                 alignOf<T>()
             )
+            this.cap = 0
         }
     }
 }
