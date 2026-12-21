@@ -504,6 +504,11 @@ enum AtomicProbe {
     Rmw,
     Cas,
     Fence,
+    RmwWithOp(u8),
+    CasWeak,
+    Pause,
+    Yield,
+    CompilerFence,
 }
 
 fn atomic_probe_module(pointee: crate::types::KirType, probe: AtomicProbe, ordering: u8) -> Omega {
@@ -621,6 +626,80 @@ fn atomic_probe_module_with(
             let sig = builder.ty_fn_sig(vec![state_ty], vec![state_ty]);
             (region, sig)
         }
+        AtomicProbe::RmwWithOp(op) => {
+            let value = builder.alloc_value(pointee_ty);
+            let region = builder.begin_region(vec![st0, ptr, value]).unwrap();
+            let out = builder
+                .emit_op(
+                    KirOp::AtomicRmw {
+                        state: st0,
+                        ptr,
+                        value,
+                        op,
+                        ordering,
+                    },
+                    vec![pointee_ty, state_ty],
+                )
+                .unwrap();
+            builder.finish_region(region, vec![out[0], out[1]]).unwrap();
+            let sig = builder.ty_fn_sig(
+                vec![state_ty, ptr_ty, pointee_ty],
+                vec![pointee_ty, state_ty],
+            );
+            (region, sig)
+        }
+        AtomicProbe::CasWeak => {
+            let expected = builder.alloc_value(pointee_ty);
+            let desired = builder.alloc_value(pointee_ty);
+            let region = builder
+                .begin_region(vec![st0, ptr, expected, desired])
+                .unwrap();
+            let out = builder
+                .emit_op(
+                    KirOp::AtomicCasWeak {
+                        state: st0,
+                        ptr,
+                        expected,
+                        desired,
+                        ordering,
+                    },
+                    vec![pointee_ty, state_ty],
+                )
+                .unwrap();
+            builder.finish_region(region, vec![out[0], out[1]]).unwrap();
+            let sig = builder.ty_fn_sig(
+                vec![state_ty, ptr_ty, pointee_ty, pointee_ty],
+                vec![pointee_ty, state_ty],
+            );
+            (region, sig)
+        }
+        AtomicProbe::Pause => {
+            let region = builder.begin_region(vec![st0]).unwrap();
+            let out = builder
+                .emit_op(KirOp::CpuPause { state: st0 }, vec![state_ty])
+                .unwrap();
+            builder.finish_region(region, vec![out[0]]).unwrap();
+            let sig = builder.ty_fn_sig(vec![state_ty], vec![state_ty]);
+            (region, sig)
+        }
+        AtomicProbe::Yield => {
+            let region = builder.begin_region(vec![st0]).unwrap();
+            let out = builder
+                .emit_op(KirOp::ThreadYield { state: st0 }, vec![state_ty])
+                .unwrap();
+            builder.finish_region(region, vec![out[0]]).unwrap();
+            let sig = builder.ty_fn_sig(vec![state_ty], vec![state_ty]);
+            (region, sig)
+        }
+        AtomicProbe::CompilerFence => {
+            let region = builder.begin_region(vec![st0]).unwrap();
+            let out = builder
+                .emit_op(KirOp::AtomicCompilerFence { state: st0 }, vec![state_ty])
+                .unwrap();
+            builder.finish_region(region, vec![out[0]]).unwrap();
+            let sig = builder.ty_fn_sig(vec![state_ty], vec![state_ty]);
+            (region, sig)
+        }
     };
     let main = builder.begin_lambda("main", sig, CallingConv::Kor);
     builder.finish_lambda(main, region);
@@ -703,6 +782,63 @@ fn atomic_verifier_accepts_supported_widths_and_legal_orderings() {
         0,
     );
     assert!(verify_module(&omega, u64::MAX).is_ok());
+}
+
+#[test]
+fn wp10_atomic_ops_accept_extended_domain_and_reject_overruns() {
+    use crate::types::KirType;
+    for pointee in [KirType::I32, KirType::U64, KirType::I8, KirType::U16] {
+        for ordering in 0u8..=4 {
+            // WP10 extends the RMW domain to Nand/Min/Max.
+            for op in [6u8, 7, 8] {
+                assert!(
+                    verify_module(
+                        &atomic_probe_module(pointee.clone(), AtomicProbe::RmwWithOp(op), ordering),
+                        u64::MAX
+                    )
+                    .is_ok(),
+                    "rmw op {op} of {pointee:?} at ordering {ordering} should verify"
+                );
+            }
+            assert!(
+                verify_module(
+                    &atomic_probe_module(pointee.clone(), AtomicProbe::CasWeak, ordering),
+                    u64::MAX
+                )
+                .is_ok(),
+                "weak cas of {pointee:?} at ordering {ordering} should verify"
+            );
+        }
+        for probe in [
+            AtomicProbe::Pause,
+            AtomicProbe::Yield,
+            AtomicProbe::CompilerFence,
+        ] {
+            assert!(
+                verify_module(&atomic_probe_module(pointee.clone(), probe, 4), u64::MAX).is_ok(),
+                "state-only wp10 probe should verify for {pointee:?}"
+            );
+        }
+
+        // One past the extended RMW domain.
+        assert!(
+            verify_module(
+                &atomic_probe_module(pointee.clone(), AtomicProbe::RmwWithOp(9), 4),
+                u64::MAX
+            )
+            .is_err(),
+            "rmw op 9 must stay rejected for {pointee:?}"
+        );
+        // A weak CAS keeps the strong form's ordering ceiling.
+        assert!(
+            verify_module(
+                &atomic_probe_module(pointee.clone(), AtomicProbe::CasWeak, 5),
+                u64::MAX
+            )
+            .is_err(),
+            "weak cas ordering 5 must be rejected for {pointee:?}"
+        );
+    }
 }
 
 #[test]
