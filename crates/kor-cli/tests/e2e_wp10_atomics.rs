@@ -363,6 +363,76 @@ fn state_case(builder: &mut KirBuilder, state_ty: KirTypeId, name: &str, kind: u
     builder.finish_lambda(draft, root);
 }
 
+/// A `main` lambda that pauses and yields twice each, so the runtime helper
+/// imports must be declared once and reused, then returns 42.
+fn wp10_aot_module() -> Omega {
+    let mut builder = KirBuilder::new("wp10-atomics-aot");
+    let state_ty = builder.ty_state_mem();
+    let i32_ty = builder.ty(KirType::I32);
+    let st0 = builder.alloc_value(state_ty);
+    let root = builder.begin_region(vec![st0]).unwrap();
+    let st1 = builder
+        .emit_op(KirOp::CpuPause { state: st0 }, vec![state_ty])
+        .unwrap()[0];
+    let st2 = builder
+        .emit_op(KirOp::ThreadYield { state: st1 }, vec![state_ty])
+        .unwrap()[0];
+    let st3 = builder
+        .emit_op(KirOp::CpuPause { state: st2 }, vec![state_ty])
+        .unwrap()[0];
+    let st4 = builder
+        .emit_op(KirOp::ThreadYield { state: st3 }, vec![state_ty])
+        .unwrap()[0];
+    builder.emit_op(KirOp::Consume(st4), Vec::new()).unwrap();
+    let answer = builder.emit_const_int(i32_ty, 42).unwrap();
+    builder.finish_region(root, vec![answer]).unwrap();
+    let sig = builder.ty_fn_sig(vec![state_ty], vec![i32_ty]);
+    let draft = builder.begin_lambda("main", sig, CallingConv::Kor);
+    builder.finish_lambda(draft, root);
+    builder.finish()
+}
+
+#[test]
+fn wp10_aot_links_and_runs_pause_and_yield_helpers() {
+    let dir = std::env::temp_dir().join(format!("kor-wp10-aot-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let kbc = dir.join("wp10-aot.kbc");
+    let exe = dir.join(format!("wp10-aot{}", std::env::consts::EXE_SUFFIX));
+    std::fs::write(
+        &kbc,
+        kor_kir::emit_kbc(&wp10_aot_module(), u64::MAX).unwrap(),
+    )
+    .unwrap();
+
+    // The link is the duplicate-symbol check: `__kor_pal_cpu_pause` and
+    // `__kor_pal_thread_yield` are imported by lowering, defined once by the
+    // runtime shim, and referenced twice each from the same module.
+    let built = std::process::Command::new(env!("CARGO_BIN_EXE_kor"))
+        .args([
+            "ir",
+            "build",
+            kbc.to_str().unwrap(),
+            "-o",
+            exe.to_str().unwrap(),
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "native AOT link failed: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+
+    let run = std::process::Command::new(&exe).output().unwrap();
+    assert_eq!(
+        run.status.code(),
+        Some(42),
+        "AOT executable did not run the pause/yield chain: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
 #[test]
 fn wp10_module_verifies() {
     let omega = wp10_module();
