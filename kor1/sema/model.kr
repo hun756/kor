@@ -11,6 +11,7 @@ import sema.diag { SemaDiag }
 import sema.ty {
     TY_NONE,
     TY_UNKNOWN,
+    TY_VOID,
     TyId,
     TyKind,
     TyNode,
@@ -44,6 +45,7 @@ export meta const GEN_NO_DEFAULT: u32 = 0x7FFFFFFF
 export meta const ERR_UNION_SYM: u32 = 0xFFFFFFFE
 export meta const TUPLE_SYM: u32 = 0xFFFFFFFD
 export meta const BUILTIN_STRING_ITEM: u32 = 0xFFFFFFFC
+export meta const DISTINCT_VALUE_SYM: u32 = 0xFFFFFFF9
 // Enum field roles (RFC-0004 enum common): every field in an item's field span
 // carries its role and, for variant payloads, the variant index it belongs to.
 export meta const FIELD_ROLE_NORMAL: u8 = 0
@@ -112,6 +114,11 @@ export struct TypeRefSpec {
     // and the bottom error kind `never` in type-argument position.
     export isFxArg: bool
     export fxArgMask: u64
+    export fxArgProp: u32
+    // Named associated-type argument inside a generic argument list
+    // (`IReader<Err = ..., Effects = ..., Forbids = ...>`).
+    export isAssocArg: bool
+    export assocNameSym: u32
     export isNeverArg: bool
 }
 
@@ -261,6 +268,9 @@ export linear class SemaProgram {
     export fxMethodHead: FrozenMap<u32, u32>
     export fxMethodNext: List<u32>
     export fxCallTarget: FlatMap<u64, u64>
+    // Per-call effective uses override (poly receiver assoc `Effects`
+    // substitution), keyed like fxCallTarget; high bit marks presence.
+    export fxCallUses: FlatMap<u64, u64>
     // Receiver TyId -> allocator projection strip (0 or Alloc.Heap); declarations are fixed before body calls run.
     export fxStripCache: FlatMap<u32, u64>
     // Associated type declarations (`type Effects: effects`, `type Forbids: forbids`)
@@ -271,6 +281,7 @@ export linear class SemaProgram {
     export assocEff: List<u64>
     export assocProp: List<u32>
     export assocHasValue: List<bool>
+    export assocErrSym: List<u32>
     export fxNlPos: List<usize>
     export conformOwner: List<u32>
     export conformIface: List<u32> // Generic bounds declared by function signatures: owner item, type-param
@@ -380,6 +391,10 @@ export linear class SemaProgram {
     // `uses { A.Effects, Ef }` / `forbids { A.Forbids }` clauses.
     export fnFxSymA: List<u32>
     export fnFxSymB: List<u32>
+    // Builtin `IAny` marker interface item/symbol (created lazily at
+    // check time; NONE_ITEM / 0 until ensured).
+    export ianySym: u32
+    export ianyItem: u32
     export static func new(): SemaProgram uses { Alloc.Heap } {
         let p = SemaProgram {
             modules: List<ModMeta>.withCapacity(8),
@@ -489,6 +504,7 @@ export linear class SemaProgram {
             fxMethodHead: FrozenMap<u32, u32>.new(),
             fxMethodNext: List<u32>.new(),
             fxCallTarget: FlatMap<u64, u64>.withCapacity(cap: 16384),
+            fxCallUses: FlatMap<u64, u64>.withCapacity(cap: 1024),
             fxStripCache: FlatMap<u32, u64>.withCapacity(cap: 512),
             assocOwner: List<u32>.withCapacity(8),
             assocName: List<u32>.withCapacity(8),
@@ -496,6 +512,7 @@ export linear class SemaProgram {
             assocEff: List<u64>.withCapacity(8),
             assocProp: List<u32>.withCapacity(8),
             assocHasValue: List<bool>.withCapacity(8),
+            assocErrSym: List<u32>.withCapacity(8),
             fxNlPos: List<usize>.new(),
             polyForbidsMask: List<u64>.withCapacity(8),
             polyForbidsProp: List<u32>.withCapacity(8),
@@ -511,7 +528,9 @@ export linear class SemaProgram {
             instArgCount: List<usize>.new(),
             instArgs: List<TyId>.new(),
             fnFxSymA: List<u32>.withCapacity(8),
-            fnFxSymB: List<u32>.withCapacity(8)
+            fnFxSymB: List<u32>.withCapacity(8),
+            ianySym: 0,
+            ianyItem: NONE_ITEM
         }
         return p
     }
@@ -652,6 +671,7 @@ export linear class SemaProgram {
         (move this.fxMethodHead).free()
         (move this.fxMethodNext).free()
         (move this.fxCallTarget).free()
+        (move this.fxCallUses).free()
         (move this.fxStripCache).free()
         (move this.assocOwner).free()
         (move this.assocName).free()
@@ -659,6 +679,7 @@ export linear class SemaProgram {
         (move this.assocEff).free()
         (move this.assocProp).free()
         (move this.assocHasValue).free()
+        (move this.assocErrSym).free()
         (move this.modules).free()
         (move this.items).free()
         (move this.imports).free()
@@ -852,7 +873,8 @@ export func isContainerKind(k: HirItemKind): bool => switch k {
     .LinearClass,
     .ViewStruct,
     .SealedStruct,
-    .Mixin => true
+    .Mixin,
+    .DistinctStruct => true
     _ => false
 }
 
@@ -1332,11 +1354,15 @@ export func isTypeItemKind(k: HirItemKind): bool => switch k {
     .TypeAlias,
     .Unit,
     .Mixin,
-    .SealedStruct => true
+    .SealedStruct,
+    .DistinctStruct => true
     _ => false
 }
 
 export func findTypeItem(prog: SemaProgram, modIdx: u32, nameSym: u32): u32 {
+    if prog.ianyItem != NONE_ITEM && nameSym != 0 && nameSym == prog.ianySym {
+        return prog.ianyItem
+    }
     const local = findLocalTopItem(prog, modIdx, nameSym)
     if local != NONE_ITEM && isTypeItemKind(prog.items.asSlice()[local.toUsize()].kind) {
         return local
@@ -1617,4 +1643,124 @@ export func countPendingAliases(prog: SemaProgram): usize {
         }
     }
     return n
+}
+
+// Lazy builtin `IAny` marker interface: synthesize one Interface item
+// outside module item ranges on first check and remember its symbol so
+// every module resolves the name to it.
+export func ensureAnyIface(inout prog: SemaProgram, inout interner: Interner) uses { Alloc.Heap } {
+    if prog.ianyItem != NONE_ITEM {
+        return
+    }
+    const sym = interner.intern("IAny")
+    const idx = prog.items.len().toU32()
+    const modIdx: u32 = if prog.modules.len() > 0 {
+        0
+    } else {
+        0
+    }
+    prog.items.push(SemaItem {
+            modIdx,
+            kind: HirItemKind.Interface,
+            vis: Visibility.Export,
+            nameSym: sym,
+            ownerItemIdx: NONE_ITEM,
+            declaredEff: 0,
+            transEff: 0,
+            tokStart: 0,
+            recvMode: ParamMode.In,
+            isStatic: false,
+            retTy: TY_VOID,
+            paramStart: 0,
+            paramCount: 0,
+            fieldStart: 0,
+            fieldCount: 0,
+            aliasTy: TY_VOID,
+            retSpecIdx: 0xFFFFFFFF,
+            aliasSpecIdx: 0xFFFFFFFF,
+            errTy: TY_NONE,
+            errSpecIdx: 0xFFFFFFFF,
+            genericStart: 0,
+            genericCount: 0,
+            cstNodeId: 0xFFFFFFFF,
+            classMods: 0,
+            fnFlags: 0,
+            layoutKind: 0,
+            cacheAligned: false,
+            explicitAlign: 0,
+            bfFlags: 0,
+            bfBackingSpec: 0xFFFFFFFF,
+            bfBackingTy: TY_NONE,
+            bodyModIdx: 0,
+            hasBody: false,
+            hasProj: false,
+            projReadMask: 0,
+            projWriteMask: 0,
+            vtableSlotCount: 0,
+            vtableSlotIdx: 0xFFFFFFFF,
+            deriveFlags: 0,
+            fxUses: 0,
+            fxForbids: 0,
+            fxForbidsProp: 0,
+            fxFlags: 0
+        })
+    prog.ianySym = sym
+    prog.ianyItem = idx
+}
+
+func conformsToAnyDepth(prog: SemaProgram, itemIdx: u32, depth: u32): bool {
+    if depth > 16 || itemIdx.toUsize() >= prog.items.len() {
+        return false
+    }
+    if itemIdx == prog.ianyItem {
+        return true
+    }
+    const modIdx = prog.items.asSlice()[itemIdx.toUsize()].modIdx
+    const owners = prog.conformOwner.asSlice()
+    const ifaces = prog.conformIface.asSlice()
+    for i in 0..owners.len {
+        if owners[i] != itemIdx || i >= ifaces.len {
+            continue
+        }
+        if ifaces[i] == prog.ianySym {
+            return true
+        }
+        const tgt = findTypeItem(prog, modIdx, ifaces[i])
+        if tgt != NONE_ITEM && conformsToAnyDepth(prog, tgt, depth + 1) {
+            return true
+        }
+    }
+    return false
+}
+
+// True when `itemIdx` is the builtin IAny marker or an interface derived
+// from it (transitively through `: IAny` conformances).
+export func isAnyIface(prog: SemaProgram, itemIdx: u32): bool {
+    if prog.ianyItem == NONE_ITEM || itemIdx.toUsize() >= prog.items.len() {
+        return false
+    }
+    return conformsToAnyDepth(prog, itemIdx, 0)
+}
+
+// Replace the synthetic `.value` field symbol of distinct structs with
+// the interned source symbol once the check phase owns the interner.
+export func patchDistinctValueFields(inout prog: SemaProgram, inout interner: Interner) {
+    let any = false
+    for i in 0..prog.fields.len() {
+        if prog.fields.asSlice()[i].nameSym == DISTINCT_VALUE_SYM {
+            any = true
+            break
+        }
+    }
+    if !any {
+        return
+    }
+    const valueSym = interner.intern("value")
+    for i in 0..prog.fields.len() {
+        let fld = prog.fields.asSlice()[i]
+        if fld.nameSym == DISTINCT_VALUE_SYM {
+            fld.nameSym = valueSym
+            const _ = prog.fields.set(i, fld)
+        }
+    }
 }
