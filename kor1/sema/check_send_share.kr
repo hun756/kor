@@ -1,0 +1,434 @@
+module sema.check_send_share
+
+// Sprint 79 (RFC-0007): orthogonal Send / Share auto-properties.
+// Layout capabilities (Movable/Droppable/Trivial/Zeroable/Pod) stay in
+// sema.check_caps; this module is a separate structural checker over the
+// type pool with explicit rules for sync types, classes, linear/pinned
+// types, raw pointers/slices, closures and TaskScope.
+
+import hir.types {
+    HirItemKind,
+    MOD_ISOLATED,
+    MOD_PINNED
+}
+import sema.model { NONE_ITEM, SemaProgram }
+import sema.ty {
+    TY_ERROR,
+    TY_NONE,
+    TY_UNKNOWN,
+    TyId,
+    TyKind,
+    isFloatKind,
+    isIntKind
+}
+import std.interner { Interner }
+import std.list { List }
+import std.str { Str, strEq }
+
+func listHasTy(seen: List<TyId>, ty: TyId): bool {
+    const slice = seen.asSlice()
+    for i in 0..slice.len {
+        if slice[i] == ty {
+            return true
+        }
+    }
+    return false
+}
+
+func itemModName(prog: SemaProgram, interner: Interner, itemIdx: u32): Str {
+    if itemIdx.toUsize() >= prog.items.len() {
+        return ""
+    }
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    if it.modIdx.toUsize() >= prog.modules.len() {
+        return ""
+    }
+    return interner.resolve(prog.modules.asSlice()[it.modIdx.toUsize()].modSym)
+}
+
+func substTy(prog: SemaProgram, ty: TyId, subst: TyId[], depth: u32): TyId {
+    if depth > 16 || ty == TY_NONE || ty == TY_UNKNOWN || ty == TY_ERROR {
+        return ty
+    }
+    const n = prog.pool.get(ty)
+    if n.kind == .TypeParam {
+        const idx = n.data.toUsize()
+        if idx < subst.len {
+            return substTy(prog, subst[idx], subst, depth + 1)
+        }
+        return ty
+    }
+    return ty
+}
+
+func atomicElemOk(prog: SemaProgram, ty: TyId, subst: TyId[], depth: u32): bool {
+    const resolved = substTy(prog, ty, subst, depth)
+    if resolved == TY_NONE || resolved == TY_UNKNOWN || resolved == TY_ERROR {
+        return true
+    }
+    const n = prog.pool.get(resolved)
+    if n.kind == .TypeParam || n.kind == .Bool || n.kind == .Ptr {
+        return true
+    }
+    return isIntKind(n.kind)
+}
+
+func fieldsCopiedSend(
+    prog: SemaProgram,
+    interner: Interner,
+    itemIdx: u32,
+    subst: TyId[],
+    inout seen: List<TyId>,
+    depth: u32
+): bool uses { Alloc.Heap } {
+    if itemIdx.toUsize() >= prog.items.len() {
+        return true
+    }
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    const end = if it.fieldStart + it.fieldCount > prog.fields.len() {
+        prog.fields.len
+    } else {
+        it.fieldStart + it.fieldCount
+    }
+    for f in it.fieldStart..end {
+        const fty = prog.fields.asSlice()[f].tyId
+        if !isSendRec(prog, interner, fty, subst, inout seen, depth + 1) {
+            return false
+        }
+    }
+    return true
+}
+
+func fieldsCopiedShare(
+    prog: SemaProgram,
+    interner: Interner,
+    itemIdx: u32,
+    subst: TyId[],
+    inout seen: List<TyId>,
+    depth: u32
+): bool uses { Alloc.Heap } {
+    if itemIdx.toUsize() >= prog.items.len() {
+        return true
+    }
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    const end = if it.fieldStart + it.fieldCount > prog.fields.len() {
+        prog.fields.len
+    } else {
+        it.fieldStart + it.fieldCount
+    }
+    for f in it.fieldStart..end {
+        const fty = prog.fields.asSlice()[f].tyId
+        if !isShareRec(prog, interner, fty, subst, inout seen, depth + 1) {
+            return false
+        }
+    }
+    return true
+}
+
+func closureSend(
+    prog: SemaProgram,
+    interner: Interner,
+    cid: u32,
+    subst: TyId[],
+    inout seen: List<TyId>,
+    depth: u32
+): bool uses { Alloc.Heap } {
+    if cid.toUsize() >= prog.cloCapCount.len() || cid.toUsize() >= prog.cloCapStart.len() {
+        return true
+    }
+    const start = prog.cloCapStart.asSlice()[cid.toUsize()]
+    const count = prog.cloCapCount.asSlice()[cid.toUsize()]
+    for ci in 0..count {
+        const at = start + ci
+        if at >= prog.cloCapTy.len() {
+            continue
+        }
+        const ty = prog.cloCapTy.asSlice()[at]
+        if !isSendRec(prog, interner, ty, subst, inout seen, depth + 1) {
+            return false
+        }
+    }
+    return true
+}
+
+func closureShare(
+    prog: SemaProgram,
+    interner: Interner,
+    cid: u32,
+    subst: TyId[],
+    inout seen: List<TyId>,
+    depth: u32
+): bool uses { Alloc.Heap } {
+    if cid.toUsize() >= prog.cloCapCount.len() || cid.toUsize() >= prog.cloCapStart.len() {
+        return true
+    }
+    const start = prog.cloCapStart.asSlice()[cid.toUsize()]
+    const count = prog.cloCapCount.asSlice()[cid.toUsize()]
+    for ci in 0..count {
+        const at = start + ci
+        if at >= prog.cloCapTy.len() {
+            continue
+        }
+        const ty = prog.cloCapTy.asSlice()[at]
+        if !isShareRec(prog, interner, ty, subst, inout seen, depth + 1) {
+            return false
+        }
+    }
+    return true
+}
+
+func isSendRec(
+    prog: SemaProgram,
+    interner: Interner,
+    ty: TyId,
+    subst: TyId[],
+    inout seen: List<TyId>,
+    depth: u32
+): bool uses { Alloc.Heap } {
+    if depth > 32 || ty == TY_NONE || ty == TY_UNKNOWN || ty == TY_ERROR {
+        return true
+    }
+    const n = prog.pool.get(ty)
+    const k = n.kind
+    if k == .TypeParam {
+        const idx = n.data.toUsize()
+        if idx < subst.len {
+            return isSendRec(prog, interner, subst[idx], subst, inout seen, depth + 1)
+        }
+        return true
+    }
+    if k == .Void || k == .Bool || k == .Str || k == .FnType || k == .NullLit || k == .IntLit || k == .FloatLit || k == .FieldLens || k == .Unknown || k == .Error || k == .ConstIntArg || k == .Poly {
+        return true
+    }
+    if k == .ErrorUnion {
+        return true
+    }
+    if isIntKind(k) || isFloatKind(k) {
+        return true
+    }
+    if k == .Option || k == .Array || k == .Slice || k == .Ptr {
+        return isSendRec(prog, interner, n.inner, subst, inout seen, depth + 1)
+    }
+    if k == .Tuple {
+        const tc = prog.pool.tupleLen(ty)
+        for ti in 0..tc {
+            const et = prog.pool.tupleAt(ty, ti)
+            if !isSendRec(prog, interner, et, subst, inout seen, depth + 1) {
+                return false
+            }
+        }
+        return true
+    }
+    if k == .Closure {
+        return closureSend(prog, interner, n.data, subst, inout seen, depth)
+    }
+    if k != .Aggregate && k != .GenericApp && k != .Enum {
+        return true
+    }
+    const itemIdx = n.data
+    if itemIdx.toUsize() >= prog.items.len() {
+        return true
+    }
+    if listHasTy(seen, ty) {
+        return true
+    }
+    const before = seen.len()
+    seen.push(ty)
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    const name = interner.resolve(it.nameSym)
+    const modName = itemModName(prog, interner, itemIdx)
+    let result = true
+    if (it.classMods & MOD_PINNED) != 0 {
+        result = false
+    } else if strEq(modName, "core.atomic") && strEq(name, "Atomic") {
+        if k == .GenericApp && prog.pool.genericArgCount(ty) >= 1 {
+            result = atomicElemOk(prog, prog.pool.genericArgAt(ty, 0), subst, 0)
+        } else {
+            result = true
+        }
+    } else if strEq(modName, "sys.sync") && (strEq(name, "Mutex") || strEq(name, "OsMutex") || strEq(name, "Channel")) {
+        if k == .GenericApp && prog.pool.genericArgCount(ty) >= 1 {
+            const payload = substTy(prog, prog.pool.genericArgAt(ty, 0), subst, 0)
+            result = isSendRec(prog, interner, payload, subst, inout seen, depth + 1)
+        } else {
+            result = true
+        }
+    } else if strEq(modName, "sys.sync") && (strEq(name, "CancelToken") || strEq(name, "CancelErr")) {
+        result = true
+    } else if strEq(modName, "sys.sync") && strEq(name, "TaskScope") {
+        result = true
+    } else if strEq(modName, "sys.sync") && strEq(name, "Thread") {
+        result = false
+    } else if it.kind == HirItemKind.LinearClass {
+        result = fieldsCopiedSend(prog, interner, itemIdx, subst, inout seen, depth)
+    } else if k == .GenericApp {
+        const cnt = prog.pool.genericArgCount(ty)
+        let sub2 = List<TyId>.withCapacity(cnt)
+        defer {
+            (move sub2).free()
+        }
+        for ai in 0..cnt {
+            sub2.push(substTy(prog, prog.pool.genericArgAt(ty, ai), subst, 0))
+        }
+        result = fieldsCopiedSend(prog, interner, itemIdx, sub2.asSlice(), inout seen, depth)
+    } else if it.kind == HirItemKind.Interface || it.kind == HirItemKind.Unit || it.kind == HirItemKind.TypeAlias {
+        result = true
+    } else {
+        result = fieldsCopiedSend(prog, interner, itemIdx, subst, inout seen, depth)
+    }
+    seen.truncate(before)
+    return result
+}
+
+func isShareRec(
+    prog: SemaProgram,
+    interner: Interner,
+    ty: TyId,
+    subst: TyId[],
+    inout seen: List<TyId>,
+    depth: u32
+): bool uses { Alloc.Heap } {
+    if depth > 32 || ty == TY_NONE || ty == TY_UNKNOWN || ty == TY_ERROR {
+        return true
+    }
+    const n = prog.pool.get(ty)
+    const k = n.kind
+    if k == .TypeParam {
+        const idx = n.data.toUsize()
+        if idx < subst.len {
+            return isShareRec(prog, interner, subst[idx], subst, inout seen, depth + 1)
+        }
+        return true
+    }
+    if k == .Void || k == .Bool || k == .Str || k == .FnType || k == .NullLit || k == .IntLit || k == .FloatLit || k == .FieldLens || k == .Unknown || k == .Error || k == .ConstIntArg || k == .Poly {
+        return true
+    }
+    if k == .ErrorUnion {
+        return true
+    }
+    if isIntKind(k) || isFloatKind(k) {
+        return true
+    }
+    if k == .Option || k == .Array || k == .Slice {
+        if k == .Slice && n.isMut {
+            return false
+        }
+        return isShareRec(prog, interner, n.inner, subst, inout seen, depth + 1)
+    }
+    if k == .Ptr {
+        return isShareRec(prog, interner, n.inner, subst, inout seen, depth + 1)
+    }
+    if k == .Tuple {
+        const tc = prog.pool.tupleLen(ty)
+        for ti in 0..tc {
+            const et = prog.pool.tupleAt(ty, ti)
+            if !isShareRec(prog, interner, et, subst, inout seen, depth + 1) {
+                return false
+            }
+        }
+        return true
+    }
+    if k == .Closure {
+        return closureShare(prog, interner, n.data, subst, inout seen, depth)
+    }
+    if k != .Aggregate && k != .GenericApp && k != .Enum {
+        return true
+    }
+    const itemIdx = n.data
+    if itemIdx.toUsize() >= prog.items.len() {
+        return true
+    }
+    if listHasTy(seen, ty) {
+        return true
+    }
+    const before = seen.len()
+    seen.push(ty)
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    const name = interner.resolve(it.nameSym)
+    const modName = itemModName(prog, interner, itemIdx)
+    let result = true
+    if (it.classMods & MOD_PINNED) != 0 {
+        result = false
+    } else if strEq(modName, "core.atomic") && strEq(name, "Atomic") {
+        if k == .GenericApp && prog.pool.genericArgCount(ty) >= 1 {
+            result = atomicElemOk(prog, prog.pool.genericArgAt(ty, 0), subst, 0)
+        } else {
+            result = true
+        }
+    } else if strEq(modName, "sys.sync") && (strEq(name, "Mutex") || strEq(name, "OsMutex") || strEq(name, "Channel")) {
+        if k == .GenericApp && prog.pool.genericArgCount(ty) >= 1 {
+            const payload = substTy(prog, prog.pool.genericArgAt(ty, 0), subst, 0)
+            result = isSendRec(prog, interner, payload, subst, inout seen, depth + 1)
+        } else {
+            result = true
+        }
+    } else if strEq(modName, "sys.sync") && (strEq(name, "CancelToken") || strEq(name, "CancelErr")) {
+        result = true
+    } else if strEq(modName, "sys.sync") && (strEq(name, "TaskScope") || strEq(name, "Thread")) {
+        result = false
+    } else if it.kind == HirItemKind.LinearClass {
+        result = false
+    } else if (it.classMods & MOD_ISOLATED) != 0 {
+        result = true
+    } else if k == .GenericApp {
+        const cnt = prog.pool.genericArgCount(ty)
+        let sub2 = List<TyId>.withCapacity(cnt)
+        defer {
+            (move sub2).free()
+        }
+        for ai in 0..cnt {
+            sub2.push(substTy(prog, prog.pool.genericArgAt(ty, ai), subst, 0))
+        }
+        result = fieldsCopiedShare(prog, interner, itemIdx, sub2.asSlice(), inout seen, depth)
+    } else if it.kind == HirItemKind.Interface || it.kind == HirItemKind.Unit || it.kind == HirItemKind.TypeAlias {
+        result = true
+    } else {
+        result = fieldsCopiedShare(prog, interner, itemIdx, subst, inout seen, depth)
+    }
+    seen.truncate(before)
+    return result
+}
+
+export func isSend(prog: SemaProgram, interner: Interner, ty: TyId, subst: TyId[]): bool uses { Alloc.Heap } {
+    let seen = List<TyId>.new()
+    defer {
+        (move seen).free()
+    }
+    return isSendRec(prog, interner, ty, subst, inout seen, 0)
+}
+
+export func isShare(prog: SemaProgram, interner: Interner, ty: TyId, subst: TyId[]): bool uses { Alloc.Heap } {
+    let seen = List<TyId>.new()
+    defer {
+        (move seen).free()
+    }
+    return isShareRec(prog, interner, ty, subst, inout seen, 0)
+}
+
+export func isSendEmpty(prog: SemaProgram, interner: Interner, ty: TyId): bool uses { Alloc.Heap } {
+    let subst = List<TyId>.new()
+    defer {
+        (move subst).free()
+    }
+    return isSend(prog, interner, ty, subst.asSlice())
+}
+
+export func isShareEmpty(prog: SemaProgram, interner: Interner, ty: TyId): bool uses { Alloc.Heap } {
+    let subst = List<TyId>.new()
+    defer {
+        (move subst).free()
+    }
+    return isShare(prog, interner, ty, subst.asSlice())
+}
+
+export func checkChannelPayload(prog: SemaProgram, interner: Interner, payloadTy: TyId): bool uses { Alloc.Heap } {
+    return isSendEmpty(prog, interner, payloadTy)
+}
+
+export func checkThreadBoundarySend(prog: SemaProgram, interner: Interner, valueTy: TyId): bool uses { Alloc.Heap } {
+    return isSendEmpty(prog, interner, valueTy)
+}
+
+export func checkThreadBoundaryShare(prog: SemaProgram, interner: Interner, valueTy: TyId): bool uses { Alloc.Heap } {
+    return isShareEmpty(prog, interner, valueTy)
+}
