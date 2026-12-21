@@ -1,0 +1,256 @@
+// #expect_result(42)
+module main
+
+import sys.sync {
+    CancelErr,
+    CancelToken,
+    Channel,
+    Mutex,
+    RecvErr,
+    SendErr,
+    SendErrKind,
+    SyncErr,
+    TaskScope,
+    Thread
+}
+
+meta const RING_CAP: usize = 3
+meta const RING_CYCLES: i64 = 5
+meta const HUGE_CAP: usize = 0xFFFFFFFFFFFFFFFF
+meta const C_EMPTY: i64 = 1
+meta const C_CLOSED: i64 = 2
+meta const C_CANCELLED: i64 = 3
+meta const V_FIRST: i64 = 40
+meta const V_FULL: i64 = 77
+meta const V_BUFFERED: i64 = 55
+meta const V_CLOSED: i64 = 99
+meta const WORKERS: i32 = 6
+
+private static mut DROPS: i32 = 0
+
+export class DropToken {
+    export id: i32
+
+    export init(id: i32) {
+        this.id = id
+    }
+
+    destroy {
+        DROPS += 1
+    }
+}
+
+export class CancelProbe {
+    export token: CancelToken
+    export seen: Mutex<i64>
+}
+
+func watcher(inout p: CancelProbe) uses { Thread, Alloc.Heap, Lock, Suspend } {
+    loop {
+        if p.token.isCancelled() {
+            lock (n = p.seen) {
+                n += 1
+            }
+            return
+        }
+        Thread.yieldNow()
+    }
+}
+
+func checkThrows(tok: CancelToken): i32 {
+    tok.check() catch (e) => switch e {
+        CancelErr.Cancelled => return 1
+    }
+    return 0
+}
+
+func checkedCapacity(cap: usize): i32 ! SyncErr uses { Alloc.Heap } {
+    const ch = try Channel<i64>.boundedChecked(cap)
+    return ch.capacity().toI32()
+}
+
+func sendErrKind(err: SendErr<i64>): SendErrKind => err.kind
+
+func fillAndDrop(): void uses { Alloc.Heap, Spawn, Suspend } {
+    let ch = Channel<DropToken>.bounded(3)
+    let t1 = DropToken(10)
+    let t2 = DropToken(20)
+    if const r1 = ch.trySendChecked(move t1) {
+        const _ = r1
+        return
+    }
+    if const r2 = ch.trySendChecked(move t2) {
+        const _ = r2
+        return
+    }
+}
+
+func main(): i32 uses { Alloc.Heap, Spawn, Suspend, Lock } {
+    // O(1) circular ring across several full wrap cycles.
+    let ring = Channel<i64>.bounded(RING_CAP)
+    for cycle in 0..RING_CYCLES {
+        for j in 0..RING_CAP.toI64() {
+            const expect: i64 = cycle * RING_CAP.toI64() + j
+            if !ring.trySend(expect) {
+                return -1
+            }
+        }
+        if ring.trySend(999) {
+            return -2
+        }
+        if ring.len() != RING_CAP {
+            return -3
+        }
+        for j in 0..RING_CAP.toI64() {
+            const expect: i64 = cycle * RING_CAP.toI64() + j
+            if const got = ring.tryRecv() {
+                if got != expect {
+                    return -4
+                }
+            } else {
+                return -5
+            }
+        }
+        if ring.len() != 0 {
+            return -6
+        }
+    }
+
+    // Checked send/recv distinguish full, closed, empty, and preserve item.
+    let chk = Channel<i64>.bounded(1)
+    if const rejected = chk.trySendChecked(V_FIRST) {
+        const _ = rejected
+        return -12
+    }
+    if const full = chk.trySendChecked(V_FULL) {
+        if !full.isFull() || sendErrKind(full) != SendErrKind.Full || full.item != V_FULL {
+            return -13
+        }
+    } else {
+        return -14
+    }
+    if const first = chk.tryRecvChecked() {
+        if first != V_FIRST {
+            return -15
+        }
+    } else {
+        const _ = first
+    }
+    const emptyCode = chk.tryRecvChecked() catch (e) => switch e {
+        RecvErr.Empty => C_EMPTY
+        RecvErr.Closed => C_CLOSED
+        RecvErr.Cancelled => C_CANCELLED
+    }
+    if emptyCode != C_EMPTY {
+        return -17
+    }
+    if const rejected = chk.trySendChecked(V_BUFFERED) {
+        const _ = rejected
+        return -18
+    }
+    chk.close()
+    if const buffered = chk.tryRecvChecked() {
+        if buffered != V_BUFFERED {
+            return -19
+        }
+    } else {
+        const _ = buffered
+    }
+    const afterClosed = chk.tryRecvChecked() catch (e) => switch e {
+        RecvErr.Empty => C_EMPTY
+        RecvErr.Closed => C_CLOSED
+        RecvErr.Cancelled => C_CANCELLED
+    }
+    if afterClosed != C_CLOSED {
+        return -20
+    }
+    if const closedSend = chk.trySendChecked(V_CLOSED) {
+        if !closedSend.isClosed() || sendErrKind(closedSend) != SendErrKind.Closed {
+            return -21
+        }
+        if (move closedSend).intoItem() != V_CLOSED {
+            return -22
+        }
+    } else {
+        return -23
+    }
+
+    // Capacity validation: zero and multiplication overflow reject cleanly.
+    const zeroBad = checkedCapacity(0) catch (e) => switch e {
+        SyncErr.InvalidCapacity => 42
+        SyncErr.InitFailed => -24
+        SyncErr.JoinFailed => -24
+        SyncErr.SpawnFailed => -24
+        SyncErr.OutOfMemory => -24
+    }
+    if zeroBad != 42 {
+        return zeroBad
+    }
+    const hugeBad = checkedCapacity(HUGE_CAP) catch (e) => switch e {
+        SyncErr.InvalidCapacity => 42
+        SyncErr.InitFailed => -25
+        SyncErr.JoinFailed => -25
+        SyncErr.SpawnFailed => -25
+        SyncErr.OutOfMemory => -25
+    }
+    if hugeBad != 42 {
+        return hugeBad
+    }
+    const okCap = checkedCapacity(4) catch (e) => switch e {
+        SyncErr.InvalidCapacity => -26
+        SyncErr.InitFailed => -26
+        SyncErr.JoinFailed => -26
+        SyncErr.SpawnFailed => -26
+        SyncErr.OutOfMemory => -26
+    }
+    if okCap != 4 {
+        return okCap
+    }
+    if Channel<i32>.bounded(0).capacity() != 1 {
+        return -27
+    }
+
+    // TaskScope doubles its handle stack to WORKERS and shares atomic cancel.
+    let probe = CancelProbe {
+        token: CancelToken.new(raw { ptrNull<u64>() }),
+        seen: Mutex<i64>.new(0)
+    }
+    let scopeCode: i32 = 0
+    scope (s) {
+        probe.token = s.token()
+        if s.isCancelled() {
+            scopeCode = 1
+        }
+        if checkThrows(s.token()) != 0 {
+            scopeCode = 2
+        }
+        for _ in 0..WORKERS {
+            s.spawn(watcher, probe)
+        }
+        s.cancel()
+        if !s.isCancelled() {
+            scopeCode = 3
+        }
+        if !probe.token.isCancelled() {
+            scopeCode = 4
+        }
+        if checkThrows(s.token()) != 1 {
+            scopeCode = 5
+        }
+    }
+    if scopeCode != 0 {
+        return -30 - scopeCode
+    }
+    lock (seen = probe.seen) {
+        if seen != WORKERS.toI64() {
+            return -40
+        }
+    }
+
+    // Channel.destroy drops live owned payloads through needsDrop/dropInPlace.
+    fillAndDrop()
+    if DROPS != 2 {
+        return -50 - DROPS
+    }
+    return 42
+}
