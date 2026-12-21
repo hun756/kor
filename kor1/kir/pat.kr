@@ -17,6 +17,7 @@ import kir.ctx_eval {
     bindRestore,
     bindScope,
     boolOf,
+    enumCommonFieldIndex,
     enumIsTagged,
     enumVariantBase,
     enumVariantFieldCount,
@@ -30,6 +31,7 @@ import kir.ctx_types {
     findTypeItem,
     isAggregateKir,
     isIntTy,
+    itemKindOf,
     pointeeOf,
     structOwner,
     typeTagOf
@@ -216,7 +218,12 @@ export func patternCond(
                 }
             }
         } else if p.kind == PAT_STRUCT && scrut.v != NO_VAL {
-            one = structPatCond(inout m, inout c, inout interner, scrut, p.lo.toU32(), mv)
+            const en = enumScrutOwner(m, c, scrut)
+            if en != NO_ITEM {
+                one = enumStructPatCond(inout m, inout c, inout interner, scrut, en, p.lo.toU32(), mv)
+            } else {
+                one = structPatCond(inout m, inout c, inout interner, scrut, p.lo.toU32(), mv)
+            }
         } else if p.kind == PAT_STR && scrut.v != NO_VAL && (typeTagOf(m, scrut.ty) == KTY_SLICE || typeTagOf(m, scrut.ty) == KTY_STRUCT) {
             const patS = rodataStringLit(
                 inout m,
@@ -280,6 +287,174 @@ func structFieldOf(
 }
 
 func badEV(): EVal uses { Alloc.Heap } => valE(NO_TY, NO_VAL)
+
+// A brace variant pattern (`Label { textId }`, `UiNode.Button { onClick, .. }`)
+// is parsed with the StructPattern node shape; when the scrutinee is an enum
+// it denotes a variant pattern checked against the tag and bound by payload
+// field name instead of a struct field lookup.
+func enumScrutOwner(m: KirModule, c: LCtx, scrut: EVal): u32 {
+    let aggTy = scrut.ty
+    if aggTy != NO_TY && typeTagOf(m, aggTy) == KTY_PTR {
+        aggTy = pointeeOf(m, aggTy)
+    }
+    if aggTy == NO_TY || typeTagOf(m, aggTy) != KTY_STRUCT {
+        return NO_ITEM
+    }
+    const owner = structOwner(m, c, aggTy)
+    if owner == NO_ITEM || itemKindOf(c, owner) != 2 {
+        return NO_ITEM
+    }
+    return owner
+}
+
+func structPatVariantSym(mv: ModView, patId: u32): u32 {
+    const n = mv.nodes[patId.toUsize()]
+    let stop = n.firstTok + n.tokCount
+    if stop > mv.toks.len {
+        stop = mv.toks.len
+    }
+    let last: u32 = 0
+    let i = n.firstTok
+    while i < stop {
+        if tokIs(mv.src, mv.toks, i, "{") {
+            break
+        }
+        const k = mv.toks[i].kind
+        if k == .Ident || k == .Keyword {
+            last = mv.toks[i].sym
+        }
+        i += 1
+    }
+    return last
+}
+
+func enumPatFieldOf(
+    inout m: KirModule,
+    inout c: LCtx,
+    scrut: EVal,
+    enumItem: u32,
+    variant: u32,
+    nameSym: u32
+): EVal uses { Alloc.Heap } {
+    let aggTy = scrut.ty
+    if aggTy != NO_TY && typeTagOf(m, aggTy) == KTY_PTR {
+        aggTy = pointeeOf(m, aggTy)
+    }
+    if aggTy == NO_TY || scrut.v == NO_VAL {
+        return badEV()
+    }
+    let fIdx: u32 = 0xFFFFFFFF
+    const ord = enumVariantPayloadIndexByName(c, enumItem, variant, nameSym)
+    if ord != 0xFFFFFFFF {
+        fIdx = enumVariantBase(c, enumItem, variant) + ord + 1
+    } else {
+        fIdx = enumCommonFieldIndex(c, enumItem, nameSym)
+    }
+    if fIdx == 0xFFFFFFFF {
+        return badEV()
+    }
+    const fTy = semaFieldTypeAt(m, c, aggTy, fIdx)
+    if fTy == NO_TY {
+        return badEV()
+    }
+    const fp = fieldPtr(inout m, inout c, scrut.v, fIdx, true)
+    if isAggregateKir(m, fTy) || typeTagOf(m, fTy) == KTY_ARRAY {
+        return placeE(fTy, fp, fp, fTy, true)
+    }
+    return placeE(fTy, memLoad(inout m, inout c, fp, fTy), fp, fTy, true)
+}
+
+func enumStructPatCond(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    scrut: EVal,
+    enumItem: u32,
+    patId: u32, mv: ModView): u32 uses { Alloc.Heap } {
+    const vsym = structPatVariantSym(mv, patId)
+    const tag = enumVariantTag(c, enumItem, vsym)
+    if tag == 0xFFFFFFFF {
+        return constBool(inout m, inout c, false)
+    }
+    let aggTy = scrut.ty
+    if aggTy != NO_TY && typeTagOf(m, aggTy) == KTY_PTR {
+        aggTy = pointeeOf(m, aggTy)
+    }
+    const tagTy = fieldTypeAt(m, aggTy, 0)
+    if tagTy == NO_TY {
+        return constBool(inout m, inout c, false)
+    }
+    const tp = fieldPtr(inout m, inout c, scrut.v, 0, true)
+    const tagVal = memLoad(inout m, inout c, tp, tagTy)
+    let result = cmpOp(
+        inout m,
+        inout c,
+        KOP_CMP_EQ,
+        tagVal,
+        constInt(inout m, inout c, tagTy, tag, 0)
+    )
+    const vi = tag.toU32()
+    let fieldId = firstChildOf(mv.nodes, patId)
+    while fieldId != NO_NODE {
+        if mv.nodes[fieldId.toUsize()].kind == NodeKind.StructPatField {
+            const subId = firstChildOf(mv.nodes, fieldId)
+            if subId != NO_NODE {
+                const nt = patSigTok(mv, fieldId, 0)
+                let nameSym: u32 = 0
+                if nt < mv.toks.len {
+                    nameSym = mv.toks[nt].sym
+                }
+                const subE = enumPatFieldOf(inout m, inout c, scrut, enumItem, vi, nameSym)
+                if subE.ty == NO_TY {
+                    return constBool(inout m, inout c, false)
+                }
+                const sc = structSubCond(inout m, inout c, inout interner, subE, subId, mv)
+                result = boolAnd(inout m, inout c, result, sc)
+            }
+        }
+        fieldId = nextSiblingOf(mv.nodes, fieldId)
+    }
+    return result
+}
+
+func bindEnumStructPatFields(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    scrut: EVal,
+    enumItem: u32,
+    patId: u32,
+    swMode: u32, mv: ModView
+) uses { Alloc.Heap } {
+    const vsym = structPatVariantSym(mv, patId)
+    const tag = enumVariantTag(c, enumItem, vsym)
+    if tag == 0xFFFFFFFF {
+        return
+    }
+    const vi = tag.toU32()
+    let fieldId = firstChildOf(mv.nodes, patId)
+    while fieldId != NO_NODE {
+        if mv.nodes[fieldId.toUsize()].kind == NodeKind.StructPatField {
+            const nt = patSigTok(mv, fieldId, 0)
+            let nameSym: u32 = 0
+            if nt < mv.toks.len {
+                nameSym = mv.toks[nt].sym
+            }
+            if nameSym != 0 {
+                const subE = enumPatFieldOf(inout m, inout c, scrut, enumItem, vi, nameSym)
+                if subE.ty != NO_TY {
+                    const subId = firstChildOf(mv.nodes, fieldId)
+                    if subId == NO_NODE {
+                        bindStructFieldValue(inout m, inout c, inout interner, nameSym, subE.ptr, subE.ty, swMode)
+                    } else {
+                        bindStructSub(inout m, inout c, inout interner, subE, subE.ptr, subE.ty, subId, swMode, mv)
+                    }
+                }
+            }
+        }
+        fieldId = nextSiblingOf(mv.nodes, fieldId)
+    }
+}
 
 func structSubCond(
     inout m: KirModule,
@@ -457,6 +632,11 @@ func bindStructPatFields(
     patId: u32,
     swMode: u32, mv: ModView
 ) uses { Alloc.Heap } {
+    const enP = enumScrutOwner(m, c, scrut)
+    if enP != NO_ITEM {
+        bindEnumStructPatFields(inout m, inout c, inout interner, scrut, enP, patId, swMode, mv)
+        return
+    }
     let fieldId = firstChildOf(mv.nodes, patId)
     while fieldId != NO_NODE {
         if mv.nodes[fieldId.toUsize()].kind == NodeKind.StructPatField {
