@@ -238,10 +238,17 @@ fn run_stage0(jobs: Option<usize>) -> Result<(), String> {
     let mut paths = Vec::new();
     collect_files(&fixtures, &mut paths)?;
     // Versioned corpora are Stage-1 only: they carry their own expectation headers.
-    let versioned: Vec<PathBuf> = ["0.0.2", "0.0.3", "0.0.4", "0.2.2-alpha.2", "0.2.3-alpha.1"]
-        .iter()
-        .map(|name| fixtures.join(name))
-        .collect();
+    let versioned: Vec<PathBuf> = [
+        "0.0.2",
+        "0.0.3",
+        "0.0.4",
+        "0.2.2-alpha.2",
+        "0.2.3-alpha.1",
+        "0.2.4",
+    ]
+    .iter()
+    .map(|name| fixtures.join(name))
+    .collect();
     paths.retain(|path| !versioned.iter().any(|dir| path.starts_with(dir)));
     if paths.is_empty() {
         return Err(format!("no .kor fixtures found in {}", fixtures.display()));
@@ -349,11 +356,18 @@ fn run_stage1(report: bool, positive_only: bool, jobs: Option<usize>) -> Result<
     // carries its own expectation headers and shares the same machinery. A
     // missing version directory is skipped silently, so future corpora need
     // no runner change.
-    let versioned: Vec<PathBuf> = ["0.0.2", "0.0.3", "0.0.4", "0.2.2-alpha.2", "0.2.3-alpha.1"]
-        .iter()
-        .map(|name| fixtures.join(name))
-        .filter(|dir| dir.exists())
-        .collect();
+    let versioned: Vec<PathBuf> = [
+        "0.0.2",
+        "0.0.3",
+        "0.0.4",
+        "0.2.2-alpha.2",
+        "0.2.3-alpha.1",
+        "0.2.4",
+    ]
+    .iter()
+    .map(|name| fixtures.join(name))
+    .filter(|dir| dir.exists())
+    .collect();
     let mut v1_paths = Vec::new();
     collect_files(&fixtures, &mut v1_paths)?;
     v1_paths.retain(|path| !versioned.iter().any(|dir| path.starts_with(dir)));

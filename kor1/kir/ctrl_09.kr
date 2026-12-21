@@ -608,6 +608,26 @@ export func lowerDirectClosureCall(
     return valEId(retTy, valOf(inout m, n, 0), retSema)
 }
 
+// True when the subtree carries a `break` with a value, i.e. the loop really
+// produces a result of the break value's type.
+export func loopBreakHasValueNode(mv: ModView, nodeId: u32): bool {
+    if nodeId.toUsize() >= mv.nodes.len {
+        return false
+    }
+    const n = mv.nodes[nodeId.toUsize()]
+    if n.kind == NodeKind.BreakStmt && firstChildOf(mv.nodes, nodeId) != NO_NODE {
+        return true
+    }
+    let ch = firstChildOf(mv.nodes, nodeId)
+    while ch != NO_NODE {
+        if loopBreakHasValueNode(mv, ch) {
+            return true
+        }
+        ch = nextSiblingOf(mv.nodes, ch)
+    }
+    return false
+}
+
 export func runLoopBodyNode(
     inout m: KirModule,
     inout c: LCtx,
@@ -737,10 +757,23 @@ export func lowerForCollectionNode(
     const brk = allocSlotIdx(inout m, inout c, 0, boolOf(c))
     const cont = allocSlotIdx(inout m, inout c, 0, boolOf(c))
     let valTyF: u32 = want
-    if valTyF == NO_TY || (!isIntTy(inout m, valTyF) && valTyF != boolOf(c) && !isFloatTy(inout m, valTyF)) {
+    // Only a loop that actually breaks with a value needs an aggregate result
+    // slot; `want` is the enclosing block type, not this loop's break type.
+    if valTyF != NO_TY && isAggregateKir(m, valTyF) && !loopBreakHasValueNode(mv, nodeId) {
+        valTyF = NO_TY
+    }
+    if valTyF == NO_TY || (!isIntTy(inout m, valTyF) && valTyF != boolOf(c) && !isFloatTy(inout m, valTyF) && !isAggregateKir(m, valTyF)) {
         valTyF = i32Of(c)
     }
-    const valSlotF = allocSlotIdx(inout m, inout c, 0, valTyF)
+    // An aggregate EVal is its address, so the loop slot carries the pointer
+    // (the same shape lowerIfNode uses for aggregate results).
+    const isAggValF = isAggregateKir(m, valTyF)
+    const slotTyF: u32 = if isAggValF {
+        internPtr(inout m, valTyF, true)
+    } else {
+        valTyF
+    }
+    const valSlotF = allocSlotIdx(inout m, inout c, 0, slotTyF)
     const idxSlot = allocSlotIdx(inout m, inout c, 0, ut)
     const ptrSlot = allocSlotIdx(inout m, inout c, 0, valueType(m, basePtr))
     const lenSlot = allocSlotIdx(inout m, inout c, 0, ut)
@@ -755,12 +788,12 @@ export func lowerForCollectionNode(
     storeSlotIdx(inout m, inout c, ptrSlot, basePtr)
     storeSlotIdx(inout m, inout c, lenSlot, lenVal)
     clearFlags(inout m, inout c, brk, cont)
-    storeSlotIdx(inout m, inout c, valSlotF, zeroOf(inout m, inout c, valTyF))
+    storeSlotIdx(inout m, inout c, valSlotF, zeroOf(inout m, inout c, slotTyF))
     const lblSymF = labelSymOfNodeKir(mv, nodeId)
     const baseState = c.flow.state
     const bodyReg = beginStateRegion(inout m, inout c)
     clearFlags(inout m, inout c, brk, cont)
-    storeSlotIdx(inout m, inout c, valSlotF, zeroOf(inout m, inout c, valTyF))
+    storeSlotIdx(inout m, inout c, valSlotF, zeroOf(inout m, inout c, slotTyF))
     const scope = bindScope(c)
     if !forInout && bindSlot != NO_SLOT {
         bindPush(inout c, nameSym, bindSlot)
@@ -805,7 +838,7 @@ export func lowerForCollectionNode(
                 cont,
                 lblSymF,
                 valSlotF,
-                valTyF, mv, hook)
+                slotTyF, mv, hook)
         }
     } else {
         if bindSlot != NO_SLOT && nameSym != 0 {
@@ -830,7 +863,7 @@ export func lowerForCollectionNode(
                 cont,
                 lblSymF,
                 valSlotF,
-                valTyF, mv, hook)
+                slotTyF, mv, hook)
         }
     }
     const snapThen = ownedStateSnapshot(inout c)
@@ -881,13 +914,13 @@ export func lowerForCollectionNode(
         elseId,
         valTyF,
         true, mv, inout hook)
-    let evcF = coerce(inout m, inout c, evF2, valTyF)
+    let evcF = coerce(inout m, inout c, evF2, slotTyF)
     setResults2(inout m, elseRegF2, evcF, c.flow.state)
     bindRestore(inout c, scopeF)
     endRegion(inout c)
     c.flow.state = stF
     ownedStateDegradeAll(inout c)
-    const gF2 = gammaTy(inout m, inout c, brokeF, stF, thenRegF2, elseRegF2, valTyF)
+    const gF2 = gammaTy(inout m, inout c, brokeF, stF, thenRegF2, elseRegF2, slotTyF)
     c.flow.state = valOf(inout m, gF2, 1)
     return valE(valTyF, valOf(inout m, gF2, 0))
 }
