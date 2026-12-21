@@ -13,9 +13,13 @@ import kir.ctx_eval {
     bindRestore,
     bindScope,
     boolOf,
+    enumCommonCount,
+    enumCommonTyIdAt,
     enumVariantBase,
     enumVariantFieldCount,
+    enumVariantPayloadTyId,
     externSigOf,
+    isFieldTagAt,
     isTupleTy,
     listPut,
     scalarOf,
@@ -204,7 +208,7 @@ func needsDropTyIdCore(inout m: KirModule, inout c: LCtx, inout interner: Intern
             it.fieldStart + it.fieldCount
         }
         for f in it.fieldStart..fend {
-            if c.module.sfields[f].nameSym == 0 && needsDropTyId(inout m, inout c, inout interner, c.module.sfields[f].tyId, depth + 1) {
+            if !isFieldTagAt(c, f) && needsDropTyId(inout m, inout c, inout interner, c.module.sfields[f].tyId, depth + 1) {
                 return true
             }
         }
@@ -324,7 +328,7 @@ func isPinnedTyIdCore(inout m: KirModule, inout c: LCtx, inout interner: Interne
             it.fieldStart + it.fieldCount
         }
         for f in it.fieldStart..fend {
-            if n.kind == .Enum && c.module.sfields[f].nameSym != 0 {
+            if n.kind == .Enum && isFieldTagAt(c, f) {
                 continue
             }
             const fty = dropFieldTy(inout c, c.module.sfields[f].tyId, gargs.asSlice())
@@ -415,7 +419,7 @@ func isLinearTyIdCore(inout m: KirModule, inout c: LCtx, inout interner: Interne
             it.fieldStart + it.fieldCount
         }
         for f in it.fieldStart..fend {
-            if n.kind == .Enum && c.module.sfields[f].nameSym != 0 {
+            if n.kind == .Enum && isFieldTagAt(c, f) {
                 continue
             }
             const fty = dropFieldTy(inout c, c.module.sfields[f].tyId, gargs.asSlice())
@@ -1053,6 +1057,18 @@ func emitSealedDrop(
         args,
         depth
     )
+    // Common fields are variant-independent: drop them once, LIFO after the
+    // active variant's payload.
+    const commonCount = enumCommonCount(c, item)
+    let ci = commonCount
+    while ci > 0 {
+        ci -= 1
+        const fty = dropFieldTy(inout c, enumCommonTyIdAt(c, item, 1 + ci), args)
+        if isOwnedTyId(inout m, inout c, inout interner, fty) {
+            const fp = fieldPtr(inout m, inout c, ptr, 1 + ci, true)
+            emitDropValue(inout m, inout c, inout interner, fp, fty, depth + 1, true)
+        }
+    }
 }
 // Drops only the active variant's RAII payloads: a chain of gammaVoid
 // branches on the tag, one per variant that carries a needs-drop payload.
@@ -1073,7 +1089,7 @@ func emitSealedFrom(
     let seen: u32 = 0
     let found = false
     for f in it.fieldStart..fieldSpanEnd(c, item) {
-        if c.module.sfields[f].nameSym != 0 {
+        if isFieldTagAt(c, f) {
             if seen == vi {
                 found = true
                 break
@@ -1170,30 +1186,7 @@ func fieldSpanEnd(c: LCtx, itemIdx: u32): usize {
     }
 }
 func payloadSemaTy(c: LCtx, itemIdx: u32, vi: u32, pi: u32): TyId {
-    const it = c.module.items[itemIdx.toUsize()]
-    let seen: u32 = 0
-    let inVar = false
-    let unnamed: u32 = 0
-    for f in it.fieldStart..fieldSpanEnd(c, itemIdx) {
-        const fld = c.module.sfields[f]
-        if fld.nameSym != 0 {
-            if inVar {
-                break
-            }
-            if seen == vi {
-                inVar = true
-            }
-            seen += 1
-            continue
-        }
-        if inVar {
-            if unnamed == pi {
-                return fld.tyId
-            }
-            unnamed += 1
-        }
-    }
-    return TY_NONE
+    return enumVariantPayloadTyId(c, itemIdx, vi, pi)
 }
 export func emitConditionalDrop(
     inout m: KirModule,

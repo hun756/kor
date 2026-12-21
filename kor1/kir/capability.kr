@@ -2,7 +2,14 @@ module kir.capability
 
 import hir.types { HirItemKind, MOD_PINNED }
 import kir.ctx { LCtx, NO_ITEM }
-import kir.ctx_eval { isTupleTy, tupleElemAt, tupleElemCount }
+import kir.ctx_eval {
+    isFieldCommonAt,
+    isFieldPayloadAt,
+    isFieldTagAt,
+    isTupleTy,
+    tupleElemAt,
+    tupleElemCount
+}
 import kir.ctx_lookup { methodItemOf }
 import kir.mono { substTy }
 import kir.tymap { applySubst }
@@ -164,27 +171,34 @@ func kcapItemLayout(inout c: LCtx, itemIdx: u32, subst: TyId[], depth: u32): KCa
     }
     const it = c.module.items[itemIdx.toUsize()]
     if it.kind == .Enum {
-        let hasPayload = false
+        let hasFields = false
         for f in it.fieldStart..kcapFieldEnd(c, it) {
-            if c.module.sfields[f].nameSym == 0 {
-                hasPayload = true
+            if isFieldPayloadAt(c, f) || isFieldCommonAt(c, f) {
+                hasFields = true
             }
         }
-        if !hasPayload {
+        if !hasFields {
             return KCapLayout { size: 1, align: 1 }
         }
         let offset: u32 = 1
         let maxAlign: u32 = 1
-        for f in it.fieldStart..kcapFieldEnd(c, it) {
-            const fld = c.module.sfields[f]
-            if fld.nameSym != 0 {
-                continue
-            }
-            const fty = dropFieldTy(inout c, fld.tyId, subst)
-            const fl = kcapSizeAlign(inout c, fty, subst, depth + 1)
-            offset = kcapAlignUp(offset, fl.align) + fl.size
-            if fl.align > maxAlign {
-                maxAlign = fl.align
+        for phase in 0..2 {
+            for f in it.fieldStart..kcapFieldEnd(c, it) {
+                const isPhase = if phase == 0 {
+                    isFieldCommonAt(c, f)
+                } else {
+                    isFieldPayloadAt(c, f)
+                }
+                if !isPhase {
+                    continue
+                }
+                const fld = c.module.sfields[f]
+                const fty = dropFieldTy(inout c, fld.tyId, subst)
+                const fl = kcapSizeAlign(inout c, fty, subst, depth + 1)
+                offset = kcapAlignUp(offset, fl.align) + fl.size
+                if fl.align > maxAlign {
+                    maxAlign = fl.align
+                }
             }
         }
         return KCapLayout { size: kcapAlignUp(offset, maxAlign), align: maxAlign }
@@ -358,7 +372,7 @@ func kcapTrivialItem(inout c: LCtx, inout interner: Interner, itemIdx: u32, subs
     }
     for f in it.fieldStart..kcapFieldEnd(c, it) {
         const fld = c.module.sfields[f]
-        if it.kind == .Enum && fld.nameSym != 0 {
+        if it.kind == .Enum && isFieldTagAt(c, f) {
             continue
         }
         if fld.tyId == TY_UNKNOWN || fld.tyId == TY_NONE {
@@ -437,17 +451,22 @@ func kcapZeroableItem(inout c: LCtx, inout interner: Interner, itemIdx: u32, sub
     }
     if it.kind == .Enum {
         let foundZero = false
-        let inZero = false
+        let zeroVar: i32 = -1
+        let curVar: i32 = -1
         for f in it.fieldStart..kcapFieldEnd(c, it) {
             const fld = c.module.sfields[f]
-            if fld.nameSym != 0 {
+            if isFieldTagAt(c, f) {
+                curVar += 1
                 if fld.hasDiscr && fld.discrValue == 0 {
                     foundZero = true
-                    inZero = true
-                } else {
-                    inZero = false
+                    zeroVar = curVar
                 }
-            } else if inZero && fld.tyId != TY_UNKNOWN && fld.tyId != TY_NONE {
+                continue
+            }
+            if fld.tyId == TY_UNKNOWN || fld.tyId == TY_NONE {
+                continue
+            }
+            if isFieldCommonAt(c, f) || (isFieldPayloadAt(c, f) && foundZero && curVar == zeroVar) {
                 const fty = dropFieldTy(inout c, fld.tyId, subst)
                 if !kcapZeroableSub(inout c, inout interner, fty, subst, depth + 1) {
                     return false
@@ -621,7 +640,7 @@ func kcapItemHasPadding(inout c: LCtx, itemIdx: u32, subst: TyId[], depth: u32):
     }
     for f in it.fieldStart..kcapFieldEnd(c, it) {
         const fld = c.module.sfields[f]
-        if it.kind == .Enum && fld.nameSym != 0 {
+        if it.kind == .Enum && isFieldTagAt(c, f) {
             continue
         }
         if fld.tyId != TY_UNKNOWN && fld.tyId != TY_NONE {
