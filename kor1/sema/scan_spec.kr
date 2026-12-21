@@ -1,7 +1,7 @@
 module sema.scan_spec
 
 import sema.ty { POLY_LIST_DEFAULT_INLINE }
-import sema.model { ERR_UNION_SYM, SemaProgram, TypeRefSpec }
+import sema.model { ERR_UNION_SYM, TUPLE_SYM, SemaProgram, TypeRefSpec }
 import std.list { List }
 import std.str { Str }
 import syntax.kind { Token }
@@ -20,7 +20,9 @@ import sema.scan {
     scanDottedEnd,
     matchDelim,
     scanEffNameMask,
-    delimDelta
+    delimDelta,
+    angleDelta,
+    tokText
 }
 
 func fnFxSecondSym(src: Str, toks: Token[], firstTok: usize, stop: usize): u32 {
@@ -841,7 +843,116 @@ export func pushTypeSpec(
         }
         const arrow = nextSig(toks, close + 1)
         if arrow >= stop || !tokIs(src, toks, arrow, "=>") {
-            return pushUnknownSpec(inout prog)
+            // Tuple type `(T1, T2)` vs parenthesized type `(T)`.
+            let hasComma = false
+            let nest: i32 = 0
+            let ci = headTok + 1
+            while ci < close {
+                if tokIs(src, toks, ci, "(") || tokIs(src, toks, ci, "[") || tokIs(src, toks, ci, "{") {
+                    nest += 1
+                } else if tokIs(src, toks, ci, ")") || tokIs(src, toks, ci, "]") || tokIs(src, toks, ci, "}") {
+                    if nest > 0 {
+                        nest -= 1
+                    }
+                } else if nest == 0 && tokIs(src, toks, ci, "<") {
+                    nest += angleDelta(tokText(src, toks[ci]))
+                } else if nest == 0 && tokIs(src, toks, ci, ">") {
+                    nest -= 1
+                } else if tokIs(src, toks, ci, ">>") {
+                    nest -= 2
+                } else if nest == 0 && tokIs(src, toks, ci, ",") {
+                    hasComma = true
+                    break
+                }
+                ci += 1
+            }
+            if !hasComma {
+                const innerFrom = nextSig(toks, headTok + 1)
+                if innerFrom >= close {
+                    return pushUnknownSpec(inout prog)
+                }
+                return pushTypeSpec(src, toks, innerFrom, close, inout prog)
+            }
+            let tIds = List<u32>.withCapacity(4)
+            defer {
+                (move tIds).free()
+            }
+            let segFrom = nextSig(toks, headTok + 1)
+            let ti = headTok + 1
+            let tdepth: i32 = 0
+            while ti < close {
+                if tokIs(src, toks, ti, "(") || tokIs(src, toks, ti, "[") || tokIs(src, toks, ti, "{") {
+                    tdepth += 1
+                } else if tokIs(src, toks, ti, ")") || tokIs(src, toks, ti, "]") || tokIs(src, toks, ti, "}") {
+                    if tdepth > 0 {
+                        tdepth -= 1
+                    }
+                } else if tdepth == 0 && tokIs(src, toks, ti, "<") {
+                    tdepth += angleDelta(tokText(src, toks[ti]))
+                } else if tdepth == 0 && tokIs(src, toks, ti, ">>>") {
+                    tdepth -= 3
+                } else if tdepth == 0 && tokIs(src, toks, ti, ">>") {
+                    tdepth -= 2
+                } else if tdepth == 0 && tokIs(src, toks, ti, ">") {
+                    tdepth -= 1
+                } else if tdepth == 0 && tokIs(src, toks, ti, ",") {
+                    if segFrom < ti {
+                        tIds.push(pushTypeSpec(src, toks, segFrom, ti, inout prog))
+                    }
+                    segFrom = nextSig(toks, ti + 1)
+                }
+                ti += 1
+            }
+            if segFrom < close {
+                tIds.push(pushTypeSpec(src, toks, segFrom, close, inout prog))
+            }
+            if tIds.len() == 0 {
+                return pushUnknownSpec(inout prog)
+            }
+            const tArgStart = prog.typeArgSpecs.len()
+            const tsl = tIds.asSlice()
+            for k in 0..tsl.len {
+                prog.typeArgSpecs.push(tsl[k])
+            }
+            const idxT = prog.typeSpecs.len().toU32()
+            prog.typeSpecs.push(TypeRefSpec {
+                    baseSym: TUPLE_SYM,
+                    hasSlice: false,
+                    sliceMut: false,
+                    hasArray: false,
+                    arrLen: 0,
+                    arrLenSym: 0,
+                    hasPtr: false,
+                    ptrMut: false,
+                    hasOption: false,
+                    isUnknown: false,
+                    argStart: tArgStart,
+                    argCount: tsl.len,
+                    isFn: false,
+                    fnRetSpec: 0xFFFFFFFF,
+                    fnErrSpec: 0xFFFFFFFF,
+                    fnUsesMask: 0,
+                    fnUsesSymStart: 0,
+                    fnUsesSymCount: 0,
+                    fnForbidsSymStart: 0,
+                    fnForbidsSymCount: 0,
+                    fnForbidsMask: 0,
+                    fnForbidsProp: 0,
+                    isPoly: false,
+                    isThin: false,
+                    isPolyList: false,
+                    polyInlineCap: 0,
+                    polyListInlineCap: 0,
+                    polyForbidsMask: 0,
+                    polyForbidsProp: 0,
+                    polyForbidsSym: 0,
+                    isConstArg: false,
+                    constVal: 0,
+                    isFxArg: false,
+                    fxArgMask: 0,
+                    isNeverArg: false
+                })
+            return idxT
         }
         let paramIds = List<u32>.withCapacity(4)
         defer {
