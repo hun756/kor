@@ -1,15 +1,208 @@
 //! Interface conformance (E0251) and generic bound validation helpers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use kor_base::{SymId, TextSpan};
 use kor_diag::DiagCode;
-use kor_hir::ItemTree;
+use kor_hir::{HirGenericArg, ItemTree, ReceiverMode, TypeRefSummary};
 
 use crate::Checker;
-use crate::ty::Ty;
+use crate::ty::{ForwardMethodInfo, FunctionInfo, Ty};
+
+fn type_ref_mentions_self(ty: &TypeRefSummary) -> bool {
+    if ty.name.trim() == "Self" {
+        return true;
+    }
+    if ty
+        .tuple
+        .as_ref()
+        .is_some_and(|elements| elements.iter().any(type_ref_mentions_self))
+    {
+        return true;
+    }
+    ty.type_args.iter().any(|arg| match arg {
+        HirGenericArg::Type(inner) => type_ref_mentions_self(inner),
+        HirGenericArg::Int(_) | HirGenericArg::Bool(_) => false,
+    })
+}
 
 impl Checker<'_> {
+    pub(crate) fn check_forwards(&mut self, item_tree: &ItemTree) {
+        let mut claimed: BTreeMap<SymId, BTreeSet<SymId>> = BTreeMap::new();
+        for decl in &item_tree.types {
+            let Some(type_id) = self.type_ids.get(&decl.name).copied() else {
+                continue;
+            };
+            let owner = decl.name;
+            let own_methods = decl
+                .methods
+                .iter()
+                .map(|method| method.name)
+                .collect::<BTreeSet<_>>();
+            for field in &decl.fields {
+                let Some(targets) = &field.forward else {
+                    continue;
+                };
+                if targets.is_empty() {
+                    self.error(
+                        DiagCode::ForwardWithoutInterface,
+                        decl.span,
+                        format!(
+                            "field `{}` uses 'forward' without an interface list",
+                            self.resolve(field.name)
+                        ),
+                    );
+                    continue;
+                }
+                let field_ty = self.types.get(type_id).and_then(|info| {
+                    info.fields
+                        .iter()
+                        .find(|(name, _)| *name == field.name)
+                        .map(|(_, ty)| ty.clone())
+                });
+                for target in targets {
+                    let iface_text = target.name.trim();
+                    let iface_sym = self.interner.intern(iface_text);
+                    if !self.interfaces.contains_key(&iface_sym) {
+                        self.error(
+                            DiagCode::TypeMismatch,
+                            decl.span,
+                            format!("forward target `{iface_text}` is not an interface"),
+                        );
+                        continue;
+                    }
+                    let Some(iface_decl) = item_tree
+                        .interfaces
+                        .iter()
+                        .find(|interface| interface.name == iface_sym)
+                        .cloned()
+                    else {
+                        self.error(
+                            DiagCode::TypeMismatch,
+                            decl.span,
+                            format!("forward target `{iface_text}` is not an interface"),
+                        );
+                        continue;
+                    };
+                    let mut rule_error = false;
+                    for method in &iface_decl.methods {
+                        let mentions_self =
+                            method.ret_ty.as_ref().is_some_and(type_ref_mentions_self)
+                                || method
+                                    .params
+                                    .iter()
+                                    .any(|param| type_ref_mentions_self(&param.ty));
+                        if mentions_self {
+                            self.error(
+                                DiagCode::ForwardSelfMethod,
+                                decl.span,
+                                format!(
+                                    "forwarded interface method `{}` returns bare `Self` and cannot be forwarded",
+                                    self.resolve(method.name)
+                                ),
+                            );
+                            rule_error = true;
+                        }
+                        if method.receiver_mode == Some(ReceiverMode::Move) {
+                            self.error(
+                                DiagCode::ForwardMoveThis,
+                                decl.span,
+                                format!(
+                                    "forwarded interface method `{}` uses `move this` and cannot be forwarded",
+                                    self.resolve(method.name)
+                                ),
+                            );
+                            rule_error = true;
+                        }
+                    }
+                    if rule_error {
+                        continue;
+                    }
+                    let mut conflict = false;
+                    for method in &iface_decl.methods {
+                        let already_claimed = claimed
+                            .get(&owner)
+                            .is_some_and(|names| names.contains(&method.name));
+                        if own_methods.contains(&method.name) || already_claimed {
+                            self.error(
+                                DiagCode::ForwardPartialOverride,
+                                decl.span,
+                                format!(
+                                    "forwarded interface `{}` member `{}` conflicts with a manual or duplicate forward",
+                                    self.resolve(iface_sym),
+                                    self.resolve(method.name)
+                                ),
+                            );
+                            conflict = true;
+                        }
+                    }
+                    if conflict {
+                        continue;
+                    }
+                    let Some(field_ty) = field_ty.clone() else {
+                        self.error(
+                            DiagCode::TypeMismatch,
+                            decl.span,
+                            format!(
+                                "forward field `{}` has no resolved type",
+                                self.resolve(field.name)
+                            ),
+                        );
+                        continue;
+                    };
+                    if !self.type_conforms(&field_ty, iface_sym) {
+                        self.error(
+                            DiagCode::InterfaceMethodMissing,
+                            decl.span,
+                            format!(
+                                "forward field `{}` type does not implement interface `{}`",
+                                self.resolve(field.name),
+                                self.resolve(iface_sym)
+                            ),
+                        );
+                        continue;
+                    }
+                    let Some(iface_info) = self.interfaces.get(&iface_sym).cloned() else {
+                        continue;
+                    };
+                    for required in &iface_info.methods {
+                        let receiver_mode = match required.receiver_mode.clone() {
+                            Some(ReceiverMode::Inout) | Some(ReceiverMode::InoutFields(_)) => {
+                                ReceiverMode::InoutFields(vec![field.name])
+                            }
+                            Some(ReceiverMode::Static) => ReceiverMode::Static,
+                            Some(ReceiverMode::Move) => ReceiverMode::Move,
+                            _ => ReceiverMode::In,
+                        };
+                        let info = FunctionInfo {
+                            is_raw: false,
+                            is_extern: false,
+                            params: required.signature.params.clone(),
+                            param_modes: required.signature.param_modes.clone(),
+                            ret: required.signature.ret.clone(),
+                            allowed: required.signature.allowed_effects.clone(),
+                            forbidden: required.signature.forbidden_effects.clone(),
+                            error_effects: required.signature.error_effects.clone(),
+                            error_symbols: BTreeSet::new(),
+                            profiles: kor_hir::ProfileSet::default(),
+                            receiver_mode: Some(receiver_mode),
+                            generic_params: Vec::new(),
+                        };
+                        self.methods.insert((owner, required.name), info);
+                        self.forward_methods.insert(
+                            (owner, required.name),
+                            ForwardMethodInfo {
+                                field: field.name,
+                                field_ty: field_ty.clone(),
+                            },
+                        );
+                        claimed.entry(owner).or_default().insert(required.name);
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn check_conformances(&mut self, item_tree: &ItemTree) {
         for decl in &item_tree.types {
             for bound in &decl.conforms_to {

@@ -343,7 +343,7 @@ fn hides_private_members_of_transitively_imported_type() {
 
 const LEAK_MODULE: Source<'_> = Source {
     path: "leak.demo",
-    code: "module leak.demo\n\nexport linear class Res {\n    export id: i32\n    export move func free() {\n        consume(move this)\n    }\n}\n\nexport struct Holder {\n    export slot: Res\n}\n",
+    code: "module leak.demo\n\nexport linear class Res {\n    export id: i32\n    export move func free() {\n        consume(move this)\n    }\n}\n\nexport class Holder {\n    export slot: Res\n}\n",
     imports: &[],
 };
 
@@ -381,7 +381,7 @@ fn allows_reassignment_after_explicit_field_move() {
 /// frame only learns about if arm ownership reaches it.
 #[test]
 fn allows_field_refill_after_every_switch_arm_moved_it() {
-    let source = "module flow.switchrefill\n\nexport linear class Res {\n    export id: i32\n    export move func free() {\n        consume(move this)\n    }\n}\n\nexport struct Holder {\n    export slot: Res\n}\n\nexport enum Mode: u8 {\n    A,\n    B\n}\n\nexport func g(inout h: Holder, move n: Res, mode: Mode) {\n    switch mode {\n        .A => (move h.slot).free()\n        .B => (move h.slot).free()\n    }\n    h.slot = move n\n}\n";
+    let source = "module flow.switchrefill\n\nexport linear class Res {\n    export id: i32\n    export move func free() {\n        consume(move this)\n    }\n}\n\nexport class Holder {\n    export slot: Res\n}\n\nexport enum Mode: u8 {\n    A,\n    B\n}\n\nexport func g(inout h: Holder, move n: Res, mode: Mode) {\n    switch mode {\n        .A => (move h.slot).free()\n        .B => (move h.slot).free()\n    }\n    h.slot = move n\n}\n";
     let (_, diagnostics) = check(source);
     assert!(
         !has_code(&diagnostics, DiagCode::UnconsumedLinearResource),
@@ -394,7 +394,7 @@ fn allows_field_refill_after_every_switch_arm_moved_it() {
 /// refill after the switch must not be accepted.
 #[test]
 fn rejects_field_refill_after_partial_switch_move() {
-    let source = "module flow.switchpartial\n\nexport linear class Res {\n    export id: i32\n    export move func free() {\n        consume(move this)\n    }\n}\n\nexport struct Holder {\n    export slot: Res\n}\n\nexport enum Mode: u8 {\n    A,\n    B\n}\n\nexport func g(inout h: Holder, move n: Res, move other: Res, mode: Mode) {\n    switch mode {\n        .A => (move h.slot).free()\n        .B => consume(move other)\n    }\n    h.slot = move n\n}\n";
+    let source = "module flow.switchpartial\n\nexport linear class Res {\n    export id: i32\n    export move func free() {\n        consume(move this)\n    }\n}\n\nexport class Holder {\n    export slot: Res\n}\n\nexport enum Mode: u8 {\n    A,\n    B\n}\n\nexport func g(inout h: Holder, move n: Res, move other: Res, mode: Mode) {\n    switch mode {\n        .A => (move h.slot).free()\n        .B => consume(move other)\n    }\n    h.slot = move n\n}\n";
     let (_, diagnostics) = check(source);
     assert!(
         has_code(&diagnostics, DiagCode::UnconsumedLinearResource),
@@ -503,5 +503,162 @@ fn if_branches_with_two_concrete_integer_types_still_mismatch() {
         has_code(&diagnostics, DiagCode::IfBranchTypeMismatch),
         "{:?}",
         codes(&diagnostics)
+    );
+}
+
+// ---- Sprint 77: tuple, enum common, strict struct/class, forward ----
+
+#[test]
+fn tuples_copy_trivial_values_and_project_fields() {
+    let (module, diagnostics) = check(
+        "module s77.tuple\n\nexport struct Point { export x: i32, export y: i32 }\n\nexport class Token { export v: i32 }\n\nexport enum ValueTag { A(i32) B(f32) }\n\nexport func f(in p: Point, move t: Token): i32 {\n    const q = p\n    const t1: (i32, f32) = (q.x, 1.0)\n    const t2 = t1\n    const e1 = ValueTag.A(t2.0)\n    const e2 = e1\n    const opt: i32? = q.y\n    const opt2 = opt\n    let owned = move t\n    let moved = move owned\n    const _ = e2\n    return t2.0 + moved.v\n}\n",
+    );
+    assert!(!diagnostics.has_errors(), "{:?}", codes(&diagnostics));
+    assert!(
+        module
+            .expr_types
+            .iter()
+            .any(|ty| matches!(ty, Ty::Tuple(elements) if elements.len() == 2))
+    );
+}
+
+#[test]
+fn move_only_optional_and_tuple_require_explicit_move() {
+    let (_, diagnostics) = check(
+        "module s77.moveonly\n\nexport class Text { export v: i32 }\n\nexport func badOpt(move t: Text) {\n    const opt: Text? = move t\n    const dup = opt\n    const _ = dup\n}\n\nexport func badTuple(move t: Text) {\n    const pair: (Text, i32) = (move t, 1)\n    const dup = pair\n    const _ = dup\n}\n",
+    );
+    let copies = diagnostics
+        .items()
+        .iter()
+        .filter(|diagnostic| diagnostic.code == DiagCode::ImplicitCopyOfMoveOnly)
+        .count();
+    assert!(copies >= 2, "{:?}", codes(&diagnostics));
+}
+
+#[test]
+fn class_with_only_i32_fields_is_still_move_only() {
+    let (_, diagnostics) = check(
+        "module s77.classcopy\n\nexport class UniqueToken { export v: i32 }\n\nexport func bad(): i32 {\n    const a = UniqueToken { v: 1 }\n    const b = a\n    return b.v\n}\n",
+    );
+    assert!(
+        has_code(&diagnostics, DiagCode::ImplicitCopyOfMoveOnly),
+        "{:?}",
+        codes(&diagnostics)
+    );
+}
+
+#[test]
+fn value_struct_rejects_class_and_class_containing_enum_fields() {
+    let (_, diagnostics) = check(
+        "module s77.e0305\n\nexport class Token { export v: i32 }\n\nexport enum MaybeToken { None Some(Token) }\n\nexport struct Bad { export token: Token }\n\nexport struct AlsoBad { export hidden: MaybeToken }\n",
+    );
+    let count = diagnostics
+        .items()
+        .iter()
+        .filter(|diagnostic| diagnostic.code == DiagCode::ClassFieldInValueStruct)
+        .count();
+    assert!(count >= 2, "{:?}", codes(&diagnostics));
+}
+
+#[test]
+fn enum_common_fields_are_not_variants_and_exhaustiveness_checks_variants() {
+    let (_, diagnostics) = check(
+        "module s77.enumcommon\n\nexport struct NodeId { export value: u32 }\n\nexport enum UiNode {\n    common { export id: NodeId }\n    Label { textId: u32 }\n    Button { labelId: u32 }\n    Custom { widgetId: NodeId }\n}\n\nexport func title(in node: UiNode): u32 {\n    const id = node.id.value\n    switch node {\n        Label { textId } => return textId\n        Button { labelId } => return labelId\n        Custom { .. } => return id\n    }\n}\n",
+    );
+    assert!(!diagnostics.has_errors(), "{:?}", codes(&diagnostics));
+
+    let (_, missing) = check(
+        "module s77.enumcommon2\n\nexport struct NodeId { export value: u32 }\n\nexport enum UiNode {\n    common { export id: NodeId }\n    Label { textId: u32 }\n    Button { labelId: u32 }\n    Custom { widgetId: NodeId }\n}\n\nexport func labelIdOf(in node: UiNode): u32 {\n    switch node {\n        Label { textId } => return textId\n        Button { labelId } => return labelId\n    }\n}\n",
+    );
+    assert!(
+        has_code(&missing, DiagCode::NonExhaustiveSwitch),
+        "{:?}",
+        codes(&missing)
+    );
+}
+
+#[test]
+fn enum_common_named_variant_literal_construction_works() {
+    let (_, diagnostics) = check(
+        "module s77.enumlit\n\nexport enum Shape {\n    common { export id: u32 }\n    Circle { r: f32 }\n    Empty\n}\n\nexport func make(): Shape => Shape.Circle { id: 1, r: 2.0 }\n",
+    );
+    assert!(!diagnostics.has_errors(), "{:?}", codes(&diagnostics));
+}
+
+#[test]
+fn forward_synthesizes_methods_and_partial_borrow_passes() {
+    let (_, diagnostics) = check(
+        "module s77.fwdok\n\nexport struct Vec2 { export x: f32, export y: f32 }\n\nexport interface ITransformable {\n    pure in func pos(): Vec2\n    pure inout func moveBy(in delta: Vec2)\n}\n\nexport interface ICollidable {\n    pure in func radius(): f32\n    pure in func intersects(in otherPos: Vec2, in otherRadius: f32): bool\n}\n\nexport struct Transform2D : ITransformable {\n    private p: Vec2\n    export pure in func pos(): Vec2 => this.p\n    export pure inout func moveBy(in delta: Vec2) {\n        this.p.x += delta.x\n        this.p.y += delta.y\n    }\n}\n\nexport struct CircleBody : ICollidable {\n    private r: f32\n    export pure in func radius(): f32 => this.r\n    export pure in func intersects(in otherPos: Vec2, in otherRadius: f32): bool => otherRadius >= 0.0\n}\n\nexport struct Entity {\n    private transform: Transform2D forward ITransformable\n    private body: CircleBody forward ICollidable\n    export hp: i32\n}\n\nexport pure func step(inout e: Entity, in vel: Vec2, in hazardPos: Vec2, in hazardR: f32) {\n    const before = e.hp\n    const r = e.radius()\n    const _ = r\n    e.moveBy(in vel)\n    if e.intersects(in hazardPos, in hazardR) {\n        e.hp = before - 10\n    }\n}\n",
+    );
+    assert!(!diagnostics.has_errors(), "{:?}", codes(&diagnostics));
+}
+
+#[test]
+fn forward_validation_reports_all_five_rule_codes() {
+    let (_, empty) = check(
+        "module s77.fwdempty\n\nexport struct Vec2 { export x: f32, export y: f32 }\nexport struct Transform2D { private p: Vec2 }\nexport struct Bad { transform: Transform2D forward\n}\n",
+    );
+    assert!(
+        codes(&empty)
+            .iter()
+            .any(|(code, _)| *code == DiagCode::ForwardWithoutInterface),
+        "{:?}",
+        codes(&empty)
+    );
+
+    let (_, self_method) = check(
+        "module s77.fwdself\n\nexport struct Transform2D { private x: f32 }\nexport interface ICloneable { pure in func clone(): Self }\nexport struct Bad { inner: Transform2D forward ICloneable\n}\n",
+    );
+    assert_eq!(
+        codes(&self_method)
+            .iter()
+            .map(|(code, _)| *code)
+            .collect::<Vec<_>>(),
+        vec![DiagCode::ForwardSelfMethod]
+    );
+
+    let (_, move_this) = check(
+        "module s77.fwdmove\n\nexport linear class LinearToken { private id: u64 }\nexport interface IConsumable { move func finish(): u64 }\nexport linear class Bad { inner: LinearToken forward IConsumable\n}\n",
+    );
+    assert_eq!(
+        codes(&move_this)
+            .iter()
+            .map(|(code, _)| *code)
+            .collect::<Vec<_>>(),
+        vec![DiagCode::ForwardMoveThis]
+    );
+
+    let (_, partial) = check(
+        "module s77.fwdpartial\n\nexport struct Vec2 { export x: f32, export y: f32 }\nexport interface ITransformable { pure inout func moveBy(in delta: Vec2) }\nexport struct Transform2D : ITransformable {\n    private p: Vec2\n    export pure inout func moveBy(in delta: Vec2) {\n        this.p.x += delta.x\n    }\n}\nexport struct Bad {\n    private transform: Transform2D forward ITransformable\n    export pure inout func moveBy(in delta: Vec2) {\n        this.transform.moveBy(in delta)\n    }\n}\n",
+    );
+    assert!(
+        codes(&partial)
+            .iter()
+            .any(|(code, _)| *code == DiagCode::ForwardPartialOverride),
+        "{:?}",
+        codes(&partial)
+    );
+
+    let (_, subtype) = check(
+        "module s77.fwdsubtype\n\nexport struct Vec2 { export x: f32, export y: f32 }\nexport interface ITransformable { pure in func pos(): Vec2 }\nexport struct Transform2D : ITransformable {\n    private p: Vec2\n    export pure in func pos(): Vec2 => this.p\n}\nexport struct Entity { private transform: Transform2D forward ITransformable\n    export hp: i32\n}\nexport pure func bad(in e: Entity): Transform2D => e\n",
+    );
+    assert!(
+        has_code(&subtype, DiagCode::TypeMismatch),
+        "{:?}",
+        codes(&subtype)
+    );
+}
+
+#[test]
+fn struct_destroy_is_rejected_with_e0325() {
+    let (_, diagnostics) =
+        check("module s77.destroy\n\nexport struct Bad {\n    export x: i32\n    destroy { }\n}\n");
+    assert_eq!(
+        diagnostics
+            .items()
+            .iter()
+            .map(|diagnostic| diagnostic.code)
+            .collect::<Vec<_>>(),
+        vec![DiagCode::DestroyOnValueStruct]
     );
 }

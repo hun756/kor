@@ -42,10 +42,10 @@ use ty::{FunctionInfo, MetaConstValue};
 
 pub use imports::{ImportedKind, ImportedModule, ImportedModuleEnv, ImportedSelector};
 pub use ty::{
-    ArrayLen, ConstVal, EnumId, EnumInfo, EnumVariantInfo, FunctionSignature, GenericArgVal,
-    GenericParamInfo, ImportedFunction, InterfaceInfo, InterfaceKey, InterfaceMethodInfo,
-    QualifiedSymbol, Ty, TypedExtern, TypedFunction, TypedModule, TypedTypeAlias,
-    substitute_fields, substitute_ty,
+    ArrayLen, ConstVal, EnumId, EnumInfo, EnumVariantInfo, ForwardMethodInfo, FunctionSignature,
+    GenericArgVal, GenericParamInfo, ImportedFunction, InterfaceInfo, InterfaceKey,
+    InterfaceMethodInfo, QualifiedSymbol, Ty, TypedExtern, TypedFunction, TypedModule,
+    TypedTypeAlias, substitute_fields, substitute_ty,
 };
 
 pub fn check_module(
@@ -204,6 +204,7 @@ pub fn check_module_with_imports(
         externs: BTreeMap::new(),
         type_aliases,
         module_type_aliases: BTreeMap::new(),
+        forward_methods: BTreeMap::new(),
     };
     checker.merge_imports(imports);
     layout::refresh_type_fields(
@@ -265,6 +266,8 @@ pub fn check_module_with_imports(
             .methods
             .insert((owner, name), destroy_contract_info(interner));
     }
+    checker.check_struct_fields();
+    checker.check_forwards(item_tree);
     checker.check_conformances(item_tree);
     let function_snapshot = hir
         .functions
@@ -316,6 +319,7 @@ pub fn check_module_with_imports(
                 })
                 .collect(),
             module_type_aliases: checker.module_type_aliases,
+            forward_methods: checker.forward_methods,
         },
         checker.diagnostics,
     )
@@ -422,9 +426,92 @@ struct Checker<'a> {
     externs: BTreeMap<SymId, TypedExtern>,
     type_aliases: BTreeMap<SymId, Ty>,
     module_type_aliases: BTreeMap<(SymId, SymId), Ty>,
+    forward_methods: BTreeMap<(SymId, SymId), ty::ForwardMethodInfo>,
 }
 
 impl Checker<'_> {
+    fn check_struct_fields(&mut self) {
+        let mut diagnostics = Vec::new();
+        for (_, decl) in self.hir.types.iter() {
+            if decl.kind != kor_hir::TypeDeclKind::Struct {
+                continue;
+            }
+            let Some(type_id) = self.type_ids.get(&decl.name).copied() else {
+                continue;
+            };
+            let Some(info) = self.types.get(type_id) else {
+                continue;
+            };
+            for (field_name, field_ty) in &info.fields {
+                let mut visited = BTreeSet::new();
+                if self.ty_contains_class_field(field_ty, &mut visited) {
+                    diagnostics.push((decl.name, *field_name, decl.span));
+                }
+            }
+        }
+        for (owner, field, span) in diagnostics {
+            self.error(
+                DiagCode::ClassFieldInValueStruct,
+                span,
+                format!(
+                    "value struct `{}` cannot contain class field `{}`",
+                    self.resolve(owner),
+                    self.resolve(field)
+                ),
+            );
+        }
+    }
+
+    fn ty_contains_class_field(&self, ty: &Ty, visited: &mut BTreeSet<TypeId>) -> bool {
+        match ty {
+            Ty::Option(inner) => self.ty_contains_class_field(inner, visited),
+            Ty::Array { elem, .. } | Ty::Slice { elem, .. } => {
+                self.ty_contains_class_field(elem, visited)
+            }
+            Ty::Tuple(elements) => elements
+                .iter()
+                .any(|element| self.ty_contains_class_field(element, visited)),
+            Ty::Aggregate(id) => {
+                let Some(info) = self.types.get(*id) else {
+                    return false;
+                };
+                if info.kind != kor_hir::TypeDeclKind::Struct {
+                    return true;
+                }
+                if !visited.insert(*id) {
+                    return false;
+                }
+                info.fields
+                    .iter()
+                    .any(|(_, field)| self.ty_contains_class_field(field, visited))
+            }
+            Ty::GenericApp { base, args } => {
+                let Some(info) = self.types.get(*base) else {
+                    return false;
+                };
+                if info.kind != kor_hir::TypeDeclKind::Struct {
+                    return true;
+                }
+                let fields = ty::substitute_fields(&info.fields, args);
+                fields
+                    .iter()
+                    .any(|(_, field)| self.ty_contains_class_field(field, visited))
+            }
+            Ty::Enum(id) => self.enums.get(*id).is_some_and(|info| {
+                info.common_fields
+                    .iter()
+                    .any(|(_, field)| self.ty_contains_class_field(field, visited))
+                    || info.variants.iter().any(|variant| {
+                        variant
+                            .fields
+                            .iter()
+                            .any(|field| self.ty_contains_class_field(field, visited))
+                    })
+            }),
+            _ => false,
+        }
+    }
+
     fn register_extern(&mut self, item: &kor_hir::ExternFuncItem) {
         if !item.abi.is_empty() && item.abi != "C" {
             self.error(
@@ -645,7 +732,10 @@ impl Checker<'_> {
             }
         }
         let mut locals = std::mem::take(&mut self.current);
-        let _ = self.check_block(&function.body, Some(info.ret.clone()), &mut locals);
+        let body_ty = self.check_block(&function.body, Some(info.ret.clone()), &mut locals);
+        if info.ret != Ty::Void && info.ret != Ty::Error {
+            self.require_type_span(body_ty, info.ret.clone(), function.span);
+        }
         let this_symbol = self.interner.intern("this");
         let borrowed_params = function
             .params
@@ -730,6 +820,16 @@ impl Checker<'_> {
     }
 
     pub(crate) fn require_type(&mut self, actual: Ty, expected: Ty, expr: kor_hir::HirExprId) {
+        let span = self
+            .hir
+            .exprs
+            .get(expr)
+            .map(|expr| expr.span)
+            .unwrap_or(TextSpan::new(0, 0));
+        self.require_type_span(actual, expected, span);
+    }
+
+    pub(crate) fn require_type_span(&mut self, actual: Ty, expected: Ty, span: TextSpan) {
         if actual == expected
             || actual == Ty::Error
             || expected == Ty::Error
@@ -779,12 +879,6 @@ impl Checker<'_> {
                 return;
             }
         }
-        let span = self
-            .hir
-            .exprs
-            .get(expr)
-            .map(|expr| expr.span)
-            .unwrap_or(TextSpan::new(0, 0));
         if actual.is_numeric() && expected.is_numeric() {
             self.error(
                 DiagCode::ImplicitNumericConversion,
@@ -897,6 +991,13 @@ fn alias_deps_resolved(
 ) -> bool {
     let symbol = interner.intern(summary.name.trim());
     if known.contains(&symbol) && !resolved.contains_key(&symbol) {
+        return false;
+    }
+    if let Some(elements) = &summary.tuple
+        && !elements
+            .iter()
+            .all(|element| alias_deps_resolved(element, known, resolved, interner))
+    {
         return false;
     }
     summary.type_args.iter().all(|arg| match arg {
