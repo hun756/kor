@@ -757,3 +757,136 @@ fn generic_interface_bound_accepts_declared_comparator_and_rejects_other() {
         codes(&bad)
     );
 }
+
+// ---- Sprint 79: Lock effect and @thread_local (E0621) ----
+
+#[test]
+fn accepts_lock_effect_and_propagates_it() {
+    let (_, ok) = check(
+        "module s79.lock_ok\n\nexport func locked(): i32 uses { Lock } => 1\n\nexport func allowed(): i32 uses { Lock } => locked()\n\nexport func negated(): i32 forbids { Lock } => 1\n",
+    );
+    assert!(!ok.has_errors(), "{:?}", codes(&ok));
+
+    let (_, missing) = check(
+        "module s79.lock_missing\n\nfunc locked(): i32 uses { Lock } => 1\n\nexport func bad(): i32 => locked()\n",
+    );
+    assert!(
+        has_code(&missing, DiagCode::UnhandledEffect),
+        "{:?}",
+        codes(&missing)
+    );
+
+    let (_, ceiling) = check(
+        "module s79.lock_ceiling\n\nfunc locked(): i32 uses { Lock } => 1\n\nexport func bad(): i32 forbids { Lock } => locked()\n",
+    );
+    assert!(
+        has_code(&ceiling, DiagCode::EffectCeilingBreach),
+        "{:?}",
+        codes(&ceiling)
+    );
+}
+
+#[test]
+fn accepts_thread_local_scalar_statics_and_mutations() {
+    let (_, diagnostics) = check(
+        "module s79.tls_ok\n\n@thread_local\nprivate static mut COUNTER: i64 = 0\n\n@thread_local\nprivate static mut RATIO: f64 = 0.0\n\n@thread_local\nprivate static mut READY: bool = false\n\n@thread_local\nprivate static mut OMITTED: u32\n\nprivate static mut PLAIN: u64 = 7\n\nfunc bump(): i64 {\n    COUNTER += 1\n    PLAIN += 1\n    return COUNTER\n}\n\nexport func main(): i32 {\n    let _ = bump()\n    RATIO = 0.0\n    READY = true\n    OMITTED = 1\n    return COUNTER.toI32()\n}\n",
+    );
+    assert!(!diagnostics.has_errors(), "{:?}", codes(&diagnostics));
+}
+
+#[test]
+fn rejects_thread_local_on_non_static_target() {
+    let (_, diagnostics) = check("module s79.tls_target\n\n@thread_local\nfunc bad() {}\n");
+    assert!(
+        has_code(&diagnostics, DiagCode::InvalidThreadLocal),
+        "{:?}",
+        codes(&diagnostics)
+    );
+}
+
+#[test]
+fn rejects_thread_local_non_scalar_type_and_non_zero_init() {
+    for source in [
+        "module s79.tls_aggregate\n\nexport struct Pair { export a: i64, export b: i64 }\n\n@thread_local\nprivate static mut P: Pair = P { a: 0, b: 0 }\n\nfunc main() {}\n",
+        "module s79.tls_pointer\n\n@thread_local\nprivate static mut P: i64* = null\n\nfunc main() {}\n",
+        "module s79.tls_nonzero\n\n@thread_local\nprivate static mut X: i64 = 7\n\nfunc main() {}\n",
+        "module s79.tls_call\n\nfunc runtimeValue(): i64 => 1\n\n@thread_local\nprivate static mut X: i64 = runtimeValue()\n\nfunc main() {}\n",
+    ] {
+        let (_, diagnostics) = check(source);
+        assert!(
+            has_code(&diagnostics, DiagCode::InvalidThreadLocal),
+            "{:?}",
+            codes(&diagnostics)
+        );
+    }
+}
+
+#[test]
+fn rejects_thread_local_duplicate_arguments_and_slot_overflow() {
+    let (_, duplicate) = check(
+        "module s79.tls_dup\n\n@thread_local\n@thread_local\nprivate static mut A: i64 = 0\n\nfunc main() {}\n",
+    );
+    assert!(
+        has_code(&duplicate, DiagCode::InvalidThreadLocal),
+        "{:?}",
+        codes(&duplicate)
+    );
+
+    let (_, with_args) = check(
+        "module s79.tls_args\n\n@thread_local(1)\nprivate static mut A: i64 = 0\n\nfunc main() {}\n",
+    );
+    assert!(
+        has_code(&with_args, DiagCode::InvalidThreadLocal),
+        "{:?}",
+        codes(&with_args)
+    );
+
+    let mut overflow = String::from("module s79.tls_overflow\n\n");
+    for index in 0..33 {
+        overflow.push_str(&format!(
+            "@thread_local\nprivate static mut S{index}: i64 = 0\n\n"
+        ));
+    }
+    overflow.push_str("func main() {}\n");
+    let (_, diagnostics) = check(&overflow);
+    assert!(
+        has_code(&diagnostics, DiagCode::InvalidThreadLocal),
+        "{:?}",
+        codes(&diagnostics)
+    );
+}
+
+// Rust Stage-0 parity for the Sprint 79 KOR-1 surfaces: `core.atomic` owns
+// `Ordering`/`Atomic<T>`, and `sys.sync.Mutex<T>` carries a single type
+// parameter (numeric lock rank is retired).
+#[test]
+fn accepts_core_atomic_module_and_single_parameter_mutex() {
+    let atomic = Source {
+        path: "core.atomic",
+        code: "module core.atomic\n\nexport enum Ordering: u8 { Relaxed, Acquire, Release, AcqRel, SeqCst }\n\nexport class Atomic<T> {\n    private value: T\n\n    export static func new(v: T): Atomic<T> {\n        return Atomic<T> { value: v }\n    }\n\n    export func load(ord: Ordering): T => this.value\n\n    export inout func store(v: T, ord: Ordering) {\n        this.value = v\n    }\n}\n",
+        imports: &[],
+    };
+    let sync = Source {
+        path: "sys.sync",
+        code: "module sys.sync\n\nexport class Mutex<T> {\n    private handle: u64\n    private value: T\n\n    export static func new(v: T): Mutex<T> {\n        return Mutex<T> { handle: 0, value: v }\n    }\n}\n",
+        imports: &[],
+    };
+    let app = Source {
+        path: "app",
+        code: "module app\n\nimport core.atomic { Atomic, Ordering }\nimport sys.sync { Mutex }\n\nexport func run(): i64 {\n    let a = Atomic<i64>.new(0)\n    let v = a.load(Ordering.Relaxed)\n    a.store(v + 1, Ordering.Release)\n    let m = Mutex<i64>.new(0)\n    return a.load(Ordering.Acquire)\n}\n",
+        imports: &[
+            ("core.atomic", &["Atomic", "Ordering"]),
+            ("sys.sync", &["Mutex"]),
+        ],
+    };
+    let (_, diagnostics) = check_workspace(&[atomic, sync, app]);
+    assert!(
+        !diagnostics.has_errors(),
+        "{:?}",
+        diagnostics
+            .items()
+            .iter()
+            .map(|diagnostic| (diagnostic.code, diagnostic.message.clone()))
+            .collect::<Vec<_>>()
+    );
+}

@@ -392,6 +392,10 @@ pub(super) fn slice_len(ctx: &mut NodeCheckCtx<'_>, value: KirValId) {
 // scalar atomic widths; ordering codes: 0 Relaxed, 1 Acquire, 2 Release,
 // 3 AcqRel, 4 SeqCst. Load rejects Release/AcqRel; store rejects
 // Acquire/AcqRel (mirrors the C++ memory model).
+//
+// Sprint 79 parity: this verifier mirrors the KOR-1 `core.atomic` contract.
+// `Atomic<T>` widths match the supported set validated by E0619, and the
+// load/store ordering exclusions match the static ordering rules of E0620.
 // ---------------------------------------------------------------------------
 
 fn atomic_state_kind(omega: &crate::ir::Omega, ty: KirTypeId) -> Option<StateKind> {

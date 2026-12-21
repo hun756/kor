@@ -89,7 +89,8 @@ import sema.model {
     ownerSpanOf
 }
 import sema.scan_spec { pushTypeSpec }
-import sema.check_extra { resolveTypeRefSpec }
+import sema.check_extra { resolveTypeRefSpec, atomicElemSupported }
+import sema.check_send_share { checkChannelPayload }
 import sema.check_top { resolveTypeRefNode }
 import sema.ty {
     ARRAY_LEN_PARAM,
@@ -124,7 +125,7 @@ import syntax.parser_core { skipTrivia, tokIs, tokText }
 import syntax.ast { argNameSymOf }
 import syntax.tree { firstChildOf, nextSiblingOf, findChildKind }
 import sema.body_hook { ExprWalkHook }
-import sema.body_base { projFieldBit, applyBinary, findPropItem }
+import sema.body_base { projFieldBit, applyBinary, findPropItem, errTyContainsCancelErr }
 import sema.effect_audit {
     firstSigTok,
     emitMethodCallParensDiag,
@@ -848,9 +849,6 @@ func walkExprNode(
             if tokIs(c.src, c.toks, prevPolyList, "PolyList") {
                 got = expected.toU32()
             }
-            // Sprint 33: `Mutex<T>` may omit the trailing rank argument
-            // (default rank 1000); the lock walk supplies it from the
-            // application arity.
             let arityOk = got == expected.toU32()
             if !arityOk && got < expected.toU32() {
                 let reqd: usize = 0
@@ -872,12 +870,13 @@ func walkExprNode(
                     arityOk = true
                 }
             }
-            if !arityOk && got == 1 && expected == 2 && syncOwnerIs(c, e.typeName, c.mutexSym, c.mutexModSym) {
-                arityOk = true
-            }
             if !arityOk {
                 const aNode = c.nodes[argsId.toUsize()]
-                emitTok(inout c, .GenericArityMismatch, e.typeName, aNode.firstTok + aNode.tokCount)
+                if got > expected.toU32() && syncOwnerIs(c, e.typeName, c.mutexSym, c.mutexModSym) {
+                    emitTok(inout c, .TypeMismatch, e.typeName, aNode.firstTok + aNode.tokCount)
+                } else {
+                    emitTok(inout c, .GenericArityMismatch, e.typeName, aNode.firstTok + aNode.tokCount)
+                }
             }
             const aNode = c.nodes[argsId.toUsize()]
             let t = aNode.firstTok
@@ -911,6 +910,18 @@ func walkExprNode(
                     inout interner
                 )
                 refreshPool(inout prog, inout c)
+                if syncOwnerIs(c, e.typeName, c.atomicSym, c.coreModSym) && kindOf(c, resTy) == TyKind.GenericApp && appArgCount(c, resTy) >= 1 {
+                    const atomElem = appArgAt(c, resTy, 0)
+                    if atomElem != TY_NONE && atomElem != TY_UNKNOWN && kindOf(c, atomElem) != TyKind.TypeParam && !atomicElemSupported(prog, atomElem) {
+                        emitTok(inout c, .UnsupportedAtomicType, e.typeName, node.firstTok)
+                    }
+                }
+                if syncOwnerIs(c, e.typeName, interner.intern("Channel"), c.syncModSym) && kindOf(c, resTy) == TyKind.GenericApp && appArgCount(c, resTy) >= 1 {
+                    const chElem = appArgAt(c, resTy, 0)
+                    if chElem != TY_NONE && chElem != TY_UNKNOWN && kindOf(c, chElem) != TyKind.TypeParam && !checkChannelPayload(prog, interner, chElem) {
+                        emitTok(inout c, .NonSendAcrossFiber, e.typeName, node.firstTok)
+                    }
+                }
                 let hasConstArg = false
                 if kindOf(c, resTy) == TyKind.GenericApp {
                     for agi in 0..appArgCount(c, resTy) {
@@ -1057,12 +1068,16 @@ func walkExprNode(
             return blankE()
         }
         const opIdx = opTokBetween(c, lhsId, rhsId)
+        c.lastCallErrTy = TY_NONE
         const lhs = hook.walk(inout prog, inout interner, inout c, lhsId, inout hook)
+        const lhsErrTy = c.lastCallErrTy
         // Binding form `catch (err) => ...`: the parenthesised identifier
-        // between the `catch` token and the fallback becomes a local typed
-        // with this function's declared error type for the fallback walk.
+        // becomes a local typed with the caught error set; `catch (_)`
+        // is a wildcard binding and may not swallow CancelErr.
         let bindSym: u32 = 0
         let bindTok: usize = 0
+        let isWildBind = false
+        let wildTok: usize = 0
         {
             let bi = node.firstTok
             let bstop = node.firstTok + node.tokCount
@@ -1080,8 +1095,13 @@ func walkExprNode(
                                 let ai = qi + 1
                                 skipTrivia(c.toks, inout ai)
                                 if ai < bstop && ai < c.toks.len && tokIs(c.src, c.toks, ai, "=>") {
-                                    bindSym = c.toks[ni].sym
-                                    bindTok = ni
+                                    if tokIs(c.src, c.toks, ni, "_") {
+                                        isWildBind = true
+                                        wildTok = ni
+                                    } else {
+                                        bindSym = c.toks[ni].sym
+                                        bindTok = ni
+                                    }
                                 }
                             }
                         }
@@ -1091,9 +1111,14 @@ func walkExprNode(
                 bi += 1
             }
         }
+        if isWildBind && errTyContainsCancelErr(prog, interner, lhsErrTy) {
+            emitTok(inout c, .CancelErrWildcardForbidden, 0, wildTok)
+        }
         let savedTop = c.localTop
         if bindSym != 0 {
-            let bty: TyId = if c.fnErrTy == TY_NONE {
+            let bty: TyId = if lhsErrTy != TY_NONE && lhsErrTy != TY_UNKNOWN {
+                lhsErrTy
+            } else if c.fnErrTy == TY_NONE {
                 TY_UNKNOWN
             } else {
                 c.fnErrTy
@@ -1144,73 +1169,6 @@ func walkExprNode(
     }
 
     return blankE()
-}
-
-// Transitive minLockRank fixpoint + E0601 for calls made under a held
-// lock (RFC-0007 S2.3.1): minLockRank[f] = min(direct[f], min over
-// callees g of minLockRank[g]); a callsite under held rank H violates
-// when the callee's transitive minimum is in (0, H].
-export func checkLockRankCalls(inout prog: SemaProgram, inout diags: List<SemaDiag>) uses { Alloc.Heap } {
-    let n = prog.items.len()
-    let minRank = List<u32>.withCapacity(n)
-    defer {
-        (move minRank).free()
-    }
-    for i in 0..n {
-        minRank.push(0)
-    }
-    for i in 0..prog.lockDirectMin.len() {
-        if i < n {
-            const _ = minRank.set(i, prog.lockDirectMin.asSlice()[i])
-        }
-    }
-    let rounds: usize = 0
-    let changed: bool = true
-    while changed && rounds <= n {
-        changed = false
-        rounds += 1
-        for ei in 0..prog.lockEdgeCaller.len() {
-            const caller = prog.lockEdgeCaller.asSlice()[ei]
-            const calleeIt = prog.lockEdgeCallee.asSlice()[ei]
-            if caller.toUsize() >= n || calleeIt.toUsize() >= n {
-                continue
-            }
-            const cm = minRank.asSlice()[calleeIt.toUsize()]
-            if cm == 0 {
-                continue
-            }
-            const cur = minRank.asSlice()[caller.toUsize()]
-            if cur == 0 || cm < cur {
-                const _ = minRank.set(caller.toUsize(), cm)
-                changed = true
-            }
-        }
-    }
-    for si in 0..prog.lockCallCaller.len() {
-        const calleeIt = prog.lockCallCallee.asSlice()[si]
-        const held = prog.lockCallHeld.asSlice()[si]
-        if calleeIt.toUsize() >= n {
-            continue
-        }
-        const cm = minRank.asSlice()[calleeIt.toUsize()]
-        if cm > 0 && cm <= held {
-            let modSymV: u32 = 0
-            const callerIt = prog.lockCallCaller.asSlice()[si]
-            if callerIt.toUsize() < n {
-                const cMod = prog.items.asSlice()[callerIt.toUsize()].modIdx
-                if cMod.toUsize() < prog.modules.len() {
-                    modSymV = prog.modules.asSlice()[cMod.toUsize()].modSym
-                }
-            }
-            diags.push(SemaDiag { msgSym: 0,
-                    kind: DiagKind.LockRankOrderViolation,
-                    modSym: modSymV,
-                    subjectSym: 0,
-                    tokStart: prog.lockCallTok.asSlice()[si].toUsize()
-                    tokLen: 0,
-                })
-        }
-    }
 }
 
 func checkFunctionBody(
@@ -1420,11 +1378,11 @@ export func checkModuleBodies(
         anyFrameAllocSym: interner.intern("AnyFrameAlloc"),
         mutexSym: interner.intern("Mutex"),
         mutexModSym: interner.intern("sys.sync"),
+        syncModSym: interner.intern("sys.sync"),
         atomicSym: interner.intern("Atomic"),
-        atomicModSym: interner.intern("sys.sync"),
+        coreModSym: interner.intern("core.atomic"),
         simdSym: interner.intern("Simd"),
         simdModSym: interner.intern("sys.simd"),
-        heldRank: 0,
         endTok: toks.len,
         depth: 0,
         loopDepth: 0,
@@ -1436,6 +1394,10 @@ export func checkModuleBodies(
         deferMode: DEF_NORMAL,
         fnDeclaredEff: 0,
         fnErrTy: TY_NONE,
+        lastCallErrTy: TY_NONE,
+        lockDepth: 0,
+        lockForbidsMask: 0,
+        lockForbidsProp: 0,
         rawDepth: 0,
         projectionActive: false,
         projectionFields: List<u32>.withCapacity(4),

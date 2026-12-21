@@ -1,10 +1,11 @@
 module sema.check_extra
 
-import hir.types { FN_SELF_SIG }
-import sema.diag { SemaDiag }
+import hir.types { FN_SELF_SIG, FN_THREAD_LOCAL }
+import sema.diag { DiagKind, SemaDiag }
 import sema.model {
     ArenaSpan,
     ERR_UNION_SYM,
+    FIELD_ROLE_PAYLOAD,
     GENK_ERROR,
     GENK_EFFECTS,
     GEN_NEVER_SPEC,
@@ -38,6 +39,7 @@ import sema.ty {
     TyId,
     TyKind,
     constArg,
+    isIntKind,
     namedTy,
     wrappedTy
 }
@@ -46,6 +48,7 @@ import std.str { Str, strEq, startsWith }
 import std.list { List }
 import ws.manifest { WsManifest }
 import sema.check_impl { genOwnerModOf, substGenDefaultTy, resolveFxSymMask }
+import sema.check_send_share { checkChannelPayload }
 import sema.assoc {
     ASSOC_KIND_EFFECTS,
     ASSOC_KIND_ERROR,
@@ -118,6 +121,73 @@ func resolveFnFxAtom(
         return AssocMask { eff: mask, propBits: 0, found: true }
     }
     return AssocMask { eff: 0, propBits: 0, found: false }
+}
+
+export func pushDeferredDiag(
+    inout prog: SemaProgram,
+    kind: DiagKind,
+    modSym: u32,
+    subjectSym: u32,
+    tokStart: usize
+) {
+    for i in 0..prog.deferred.len() {
+        const d = prog.deferred.asSlice()[i]
+        if d.kind == kind && d.modSym == modSym && d.subjectSym == subjectSym && d.tokStart == tokStart {
+            return
+        }
+    }
+    prog.deferred.push(SemaDiag {
+            msgSym: 0,
+            kind: kind,
+            modSym: modSym,
+            subjectSym: subjectSym,
+            tokStart: tokStart,
+            tokLen: 0
+        })
+}
+
+func enumHasPayloadField(prog: SemaProgram, ty: TyId): bool {
+    const n = prog.pool.get(ty)
+    if n.kind != .Enum || n.data.toUsize() >= prog.items.len() {
+        return false
+    }
+    const it = prog.items.asSlice()[n.data.toUsize()]
+    const end = if it.fieldStart + it.fieldCount > prog.fields.len() {
+        prog.fields.len()
+    } else {
+        it.fieldStart + it.fieldCount
+    }
+    for f in it.fieldStart..end {
+        if prog.fields.asSlice()[f].fieldRole == FIELD_ROLE_PAYLOAD {
+            return true
+        }
+    }
+    return false
+}
+
+export func atomicElemSupported(prog: SemaProgram, ty: TyId): bool {
+    if ty == TY_NONE || ty == TY_UNKNOWN {
+        return true
+    }
+    const n = prog.pool.get(ty)
+    if n.kind == .TypeParam || n.kind == .Error || n.kind == .IntLit {
+        return true
+    }
+    if n.kind == .Bool || n.kind == .Ptr {
+        return true
+    }
+    return isIntKind(n.kind)
+}
+
+func isSyncOwnerItem(prog: SemaProgram, interner: Interner, itemIdx: u32, ownerName: Str, modName: Str): bool {
+    if itemIdx == NONE_ITEM || itemIdx.toUsize() >= prog.items.len() {
+        return false
+    }
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    if it.modIdx.toUsize() >= prog.modules.len() {
+        return false
+    }
+    return strEq(interner.resolve(it.nameSym), ownerName) && strEq(interner.resolve(prog.modules.asSlice()[it.modIdx.toUsize()].modSym), modName)
 }
 
 func checkPolyIfaceObjectSafe(inout prog: SemaProgram, innerTy: TyId) uses { Alloc.Heap } {
@@ -273,19 +343,61 @@ func resolveTypeRefSpecCtx(
                 continue
             }
             const kindU = prog.pool.get(termU).kind
-            if kindU == .TypeParam {
+            if kindU == .ErrorUnion {
+                const un = prog.pool.errorUnionLen(termU)
+                for ui in 0..un {
+                    const subU = prog.pool.errorUnionAt(termU, ui)
+                    if subU == TY_NONE || subU == TY_UNKNOWN || subU == TY_VOID {
+                        continue
+                    }
+                    if prog.pool.get(subU).kind == .TypeParam {
+                        genMembers.push(subU)
+                    } else {
+                        members.push(subU)
+                    }
+                }
+            } else if kindU == .TypeParam {
                 genMembers.push(termU)
             } else {
                 members.push(termU)
             }
         }
-        if members.len() > 0 {
-            return prog.pool.internErrorUnion(members.asSlice())
+        const totalU = members.len() + genMembers.len()
+        if totalU == 0 {
+            return TY_NONE
         }
-        if genMembers.len() > 0 {
-            return prog.pool.internErrorUnion(genMembers.asSlice())
+        if totalU >= 2 {
+            for mi in 0..members.len() {
+                const mt = members.asSlice()[mi]
+                if prog.pool.get(mt).kind == .Enum && enumHasPayloadField(prog, mt) {
+                    const enumItemU = prog.pool.get(mt).data
+                    let subjU: u32 = 0
+                    let tokU: usize = 0
+                    if enumItemU.toUsize() < prog.items.len() {
+                        const eit = prog.items.asSlice()[enumItemU.toUsize()]
+                        subjU = eit.nameSym
+                        tokU = eit.tokStart
+                    }
+                    const modSymU = if modIdx.toUsize() < prog.modules.len() {
+                        prog.modules.asSlice()[modIdx.toUsize()].modSym
+                    } else {
+                        0
+                    }
+                    pushDeferredDiag(inout prog, .TypeMismatch, modSymU, subjU, tokU)
+                }
+            }
         }
-        return TY_NONE
+        let allTerms = List<TyId>.withCapacity(totalU)
+        defer {
+            (move allTerms).free()
+        }
+        for mi in 0..members.len() {
+            allTerms.push(members.asSlice()[mi])
+        }
+        for gi in 0..genMembers.len() {
+            allTerms.push(genMembers.asSlice()[gi])
+        }
+        return prog.pool.internErrorUnion(allTerms.asSlice())
     }
     if spec.isFn {
         let fargs = List<TyId>.withCapacity(spec.argCount)
@@ -586,6 +698,15 @@ func resolveTypeRefSpecCtx(
             base = TY_UNKNOWN
         } else {
             const targetIt = prog.items.asSlice()[itemIdx.toUsize()]
+            const retiredRank = spec.argCount > 1 && isSyncOwnerItem(prog, interner, itemIdx, "Mutex", "sys.sync")
+            if retiredRank {
+                const modSymR = if modIdx.toUsize() < prog.modules.len() {
+                    prog.modules.asSlice()[modIdx.toUsize()].modSym
+                } else {
+                    0
+                }
+                pushDeferredDiag(inout prog, .TypeMismatch, modSymR, targetIt.nameSym, targetIt.tokStart)
+            }
             let posArgs = List<TyId>.withCapacity(spec.argCount)
             defer (move posArgs).free()
             let assocVals = List<TyId>.withCapacity(3)
@@ -595,6 +716,9 @@ func resolveTypeRefSpecCtx(
             assocVals.push(TY_NONE)
             let hasNamedAssoc = false
             for ai in 0..spec.argCount {
+                if retiredRank && ai > 0 {
+                    continue
+                }
                 const childIdx = prog.typeArgSpecs.asSlice()[spec.argStart + ai].toUsize()
                 const childSpec = prog.typeSpecs.asSlice()[childIdx]
                 const val = resolveTypeRefSpecCtx(
@@ -673,6 +797,25 @@ func resolveTypeRefSpecCtx(
                 posArgs.push(assocVals.asSlice()[2])
             }
             base = prog.pool.internGenericApp(itemIdx, posArgs.asSlice())
+            if posArgs.len() >= 1 && isSyncOwnerItem(prog, interner, itemIdx, "Atomic", "core.atomic") && !atomicElemSupported(prog, posArgs.asSlice()[0]) {
+                const modSymA = if modIdx.toUsize() < prog.modules.len() {
+                    prog.modules.asSlice()[modIdx.toUsize()].modSym
+                } else {
+                    0
+                }
+                pushDeferredDiag(inout prog, .UnsupportedAtomicType, modSymA, targetIt.nameSym, targetIt.tokStart)
+            }
+            if posArgs.len() >= 1 && isSyncOwnerItem(prog, interner, itemIdx, "Channel", "sys.sync") {
+                const chPayload = posArgs.asSlice()[0]
+                if chPayload != TY_NONE && chPayload != TY_UNKNOWN && prog.pool.get(chPayload).kind != .TypeParam && !checkChannelPayload(prog, interner, chPayload) {
+                    const modSymC = if modIdx.toUsize() < prog.modules.len() {
+                        prog.modules.asSlice()[modIdx.toUsize()].modSym
+                    } else {
+                        0
+                    }
+                    pushDeferredDiag(inout prog, .NonSendAcrossFiber, modSymC, targetIt.nameSym, targetIt.tokStart)
+                }
+            }
             // Sprint 59: record concrete instantiations for the
             // staticAssert post-pass (constructor asserts of the
             // owner item are evaluated against these arguments).
@@ -751,6 +894,49 @@ func resolveTypeRefSpecCtx(
         base = prog.pool.intern(wrappedTy(.Option, base, 0, false))
     }
     return base
+}
+
+func threadLocalScalarOk(prog: SemaProgram, ty: TyId): bool {
+    if ty == TY_NONE || ty == TY_UNKNOWN || ty == TY_VOID {
+        return false
+    }
+    const k = prog.pool.get(ty).kind
+    return switch k {
+        .Bool,.I8,.I16,.I32,.I64,.Isize,.U8,.U16,.U32,.U64,.Usize,.F32,.F64 => true
+        _ => false
+    }
+}
+
+export func checkThreadLocals(inout prog: SemaProgram, inout diags: List<SemaDiag>) uses { Alloc.Heap } {
+    let count: u32 = 0
+    for i in 0..prog.items.len() {
+        const it = prog.items.asSlice()[i]
+        if (it.fnFlags & FN_THREAD_LOCAL) == 0 {
+            continue
+        }
+        const modSymT = modSymOfItem(prog, it)
+        count += 1
+        if count > 32 {
+            diags.push(SemaDiag {
+                    msgSym: 0,
+                    kind: .InvalidThreadLocal,
+                    modSym: modSymT,
+                    subjectSym: it.nameSym,
+                    tokStart: it.tokStart,
+                    tokLen: 0
+                })
+        }
+        if it.kind != .StaticVar || !threadLocalScalarOk(prog, it.retTy) {
+            diags.push(SemaDiag {
+                    msgSym: 0,
+                    kind: .InvalidThreadLocal,
+                    modSym: modSymT,
+                    subjectSym: it.nameSym,
+                    tokStart: it.tokStart,
+                    tokLen: 0
+                })
+        }
+    }
 }
 
 export func resolveGenDefaults(inout prog: SemaProgram, inout interner: Interner) uses { Alloc.Heap } {
@@ -1029,7 +1215,7 @@ export func layerAllows(ws: WsManifest, fromLayer: usize, targetNameSym: u32): b
 }
 
 func isCoreModuleName(name: Str): bool {
-    return strEq(name, "core.intrinsics")
+    return strEq(name, "core.intrinsics") || strEq(name, "core.atomic")
 }
 
 func isForbiddenCoreTarget(name: Str): bool {

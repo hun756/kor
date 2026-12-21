@@ -1797,3 +1797,80 @@ fn parses_assoc_shorthand_named_poly_args_and_error_union() {
         Some("Forbids")
     );
 }
+
+// ---- Sprint 79: static mut, @thread_local, Lock effect parity ----
+
+#[test]
+fn parses_thread_local_static_mut_losslessly() {
+    let source = "module m\n\n@thread_local\nprivate static mut COUNTER: i64 = 0\n\nprivate static mut RAW: u64 = 0\n\nfunc main(): i32 {\n    COUNTER += 1\n    return COUNTER.toI32()\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let statics = source_file
+        .items()
+        .filter_map(|item| item.static_decl())
+        .collect::<Vec<_>>();
+    assert_eq!(statics.len(), 2);
+    let attrs = statics[0].attrs().collect::<Vec<_>>();
+    assert_eq!(attrs.len(), 1);
+    assert_eq!(
+        attrs[0].name().as_ref().map(|token| token.text()),
+        Some("thread_local")
+    );
+    assert_eq!(
+        statics[0].mut_().as_ref().map(|token| token.text()),
+        Some("mut")
+    );
+    assert_eq!(
+        statics[0].name().as_ref().map(|token| token.text()),
+        Some("COUNTER")
+    );
+    assert_eq!(statics[0].ty().unwrap().to_string().trim(), "i64");
+    assert_eq!(statics[0].value().unwrap().to_string().trim(), "0");
+    assert_eq!(statics[1].attrs().count(), 0);
+    assert_eq!(
+        statics[1].name().as_ref().map(|token| token.text()),
+        Some("RAW")
+    );
+}
+
+#[test]
+fn static_func_is_not_confused_with_static_mut() {
+    let source = "class C {\n    export static func make(): C => C {}\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let class_decl = source_file
+        .items()
+        .find_map(|item| item.class_decl())
+        .unwrap();
+    assert_eq!(class_decl.func_decls().count(), 1);
+    assert_eq!(
+        source_file
+            .items()
+            .filter_map(|item| item.static_decl())
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn accepts_lock_effect_name_in_uses_and_forbids() {
+    let source = "module m\n\nexport func hold(): i32 uses { Lock } {\n    return 1\n}\n\nexport func noHold(): i32 forbids { Lock } => 2\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let functions = source_file
+        .items()
+        .filter_map(|item| item.func_decl())
+        .collect::<Vec<_>>();
+    assert_eq!(functions.len(), 2);
+    assert!(functions[0].effect_clause().is_some());
+    assert!(functions[1].effect_clause().is_some());
+}

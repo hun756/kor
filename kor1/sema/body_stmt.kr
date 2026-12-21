@@ -5,7 +5,14 @@ import sema.effects {
     channelOfName,
     familyOfChannel,
     providedOfHandlerSym,
+    EFF_LEGACY_LOCK,
     CH_NONE
+}
+import sema.effects.mask {
+    FXM_SUSPEND,
+    FXM_FOREIGN,
+    FXM_LOCK,
+    FXM_PROP_BLOCKING
 }
 import sema.bctx {
     BCtx,
@@ -83,7 +90,7 @@ import syntax.kind { TokKind, NodeKind, NO_NODE }
 import syntax.parser_core { skipTrivia, tokIs }
 import syntax.tree { firstChildOf, nextSiblingOf, findChildKind }
 import sema.body_hook { ExprWalkHook }
-import sema.body_base { bindingNameTok }
+import sema.body_base { bindingNameTok, errTyContainsCancelErr }
 import sema.effect_audit {
     checkWithExprEscape,
     childList,
@@ -99,7 +106,6 @@ import sema.body_ops {
     lockResolveMutexTy
 }
 import sema.body_expr {
-    recordDirectMinLock,
     resolveCallee,
     strEqDiagFx,
     structItemOfTy
@@ -494,8 +500,18 @@ export func walkLockNode(
         bindCount -= 1
         hasBlock = true
     }
-    const heldBefore = c.heldRank
-    let maxRank = heldBefore
+    const lockStmtTok = c.nodes[stmtId.toUsize()].firstTok
+    if c.lockDepth > 0 {
+        emitTok(inout c, .EffectPropertyForbidden, 0, lockStmtTok)
+    } else if (c.fnDeclaredEff & EFF_LEGACY_LOCK) == 0 {
+        emitTok(inout c, .UnhandledEffect, 0, lockStmtTok)
+    }
+    if c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len {
+        const lockCallerIt = c.items[c.itemIdx.toUsize()]
+        if (lockCallerIt.fxForbids & FXM_LOCK) != 0 {
+            emitTok(inout c, .EffectPropertyForbidden, 0, lockStmtTok)
+        }
+    }
     let bindNames = List<u32>.new()
     defer {
         (move bindNames).free()
@@ -516,34 +532,13 @@ export func walkLockNode(
         const nameSym = lockBindingNameSym(c, searchFrom, exprNode.firstTok)
         searchFrom = exprNode.firstTok + exprNode.tokCount
         let innerTy = TY_UNKNOWN
-        let rank: u32 = 1000
         const mutexTy = lockResolveMutexTy(inout prog, inout interner, inout c, exprId, e)
         if mutexTy == TY_UNKNOWN || !isMutexTy(c, mutexTy) {
             emitTok(inout c, .TypeMismatch, e.sym, exprNode.firstTok)
+        } else if prog.pool.genericArgCount(mutexTy) != 1 {
+            emitTok(inout c, .TypeMismatch, e.sym, exprNode.firstTok)
         } else {
-            const cnt = prog.pool.genericArgCount(mutexTy)
-            if cnt >= 1 {
-                innerTy = prog.pool.genericArgAt(mutexTy, 0)
-            }
-            if cnt >= 2 {
-                const argTy = prog.pool.genericArgAt(mutexTy, 1)
-                const an = poolGet(c, argTy)
-                if an.kind == TyKind.ConstIntArg {
-                    rank = an.data
-                } else {
-                    emitTok(inout c, .TypeMismatch, e.sym, exprNode.firstTok)
-                }
-            }
-            if rank == 0 || rank > 65535 {
-                emitTok(inout c, .TypeMismatch, e.sym, exprNode.firstTok)
-            }
-            if rank <= heldBefore {
-                emitTok(inout c, .LockRankOrderViolation, e.sym, exprNode.firstTok)
-            }
-            if rank > maxRank {
-                maxRank = rank
-            }
-            recordDirectMinLock(inout prog, c.itemIdx, rank)
+            innerTy = prog.pool.genericArgAt(mutexTy, 0)
         }
         bindNames.push(nameSym)
         bindTys.push(innerTy)
@@ -559,13 +554,20 @@ export func walkLockNode(
             bindLocal(inout c, nm, bindTys.asSlice()[bi], true, .Local, bindTokBytes.asSlice()[bi].toUsize())
         }
     }
-    c.heldRank = maxRank
+    const savedLockDepth = c.lockDepth
+    const savedLockMask = c.lockForbidsMask
+    const savedLockProp = c.lockForbidsProp
+    c.lockDepth += 1
+    c.lockForbidsMask = c.lockForbidsMask | FXM_SUSPEND | FXM_FOREIGN | FXM_LOCK
+    c.lockForbidsProp = c.lockForbidsProp | FXM_PROP_BLOCKING
     let res = if hasBlock {
         walkBlockNode(inout prog, inout interner, inout c, kids.asSlice()[bindCount], hook)
     } else {
         SRes { ty: TY_NONE, diverges: false }
     }
-    c.heldRank = heldBefore
+    c.lockDepth = savedLockDepth
+    c.lockForbidsMask = savedLockMask
+    c.lockForbidsProp = savedLockProp
     return res
 }
 
@@ -865,6 +867,7 @@ export func walkSwitchNode(
         swMode = 2
     }
     const scrut = hook.walk(inout prog, inout interner, inout c, scrutId, inout hook)
+    const scrutCancel = errTyContainsCancelErr(prog, interner, scrut.ty)
     if swMode == 1 && scrut.sym != 0 {
         requireMutable(inout c, scrut.sym, switchTok)
         requireLive(inout c, scrut.sym, switchTok)
@@ -984,6 +987,7 @@ export func walkSwitchNode(
             let orMismatchDone = false
             c.depth += 1
             let armWild = false
+            let reportedCancelWild = false
             let armTrue = false
             let armFalse = false
             let bodyId: u32 = NO_NODE
@@ -1063,6 +1067,10 @@ export func walkSwitchNode(
                     }
                     if ps.kind == SP_WILD {
                         armWild = true
+                        if scrutCancel && !hasGuard && !reportedCancelWild {
+                            emitTok(inout c, .CancelErrWildcardForbidden, 0, beforePat)
+                            reportedCancelWild = true
+                        }
                     }
                     if ps.kind == SP_STR {
                         const litTok = c.toks[beforePat]

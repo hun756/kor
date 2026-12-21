@@ -25,6 +25,7 @@ import kir.ctx_eval {
     deferMark,
     deferPop,
     deferPushLockVal,
+    externSigOf,
     scalarOf
 }
 import kir.ctx_types {
@@ -97,6 +98,7 @@ import kir.emit_inst {
     constInt,
     copyAggregate,
     endRegion,
+    gammaVoid,
     internOption,
     optionIsSome,
     optionNone,
@@ -135,7 +137,9 @@ import kir.types {
     KTY_PTR,
     KTY_RESULT,
     KTY_SLICE,
+    KTY_U32,
     KTY_U64,
+    NONE_INDEX,
     TRAP_PANIC,
     KirModule
 }
@@ -150,10 +154,15 @@ import syntax.tree { firstChildOf, nextSiblingOf }
 import syntax.parser_core { tokText }
 import kir.ctrl_03 { collectArgsCountedNode, constBindingName }
 import kir.ctrl_05 { emitDefers }
-import kir.ctrl_01 { emitSyncMutexCall }
+import kir.ctrl_01 { emitSyncMutexCall, syncExternIdx }
 import kir.ctrl_06 { emitTrapIf2Call }
 import kir.ctrl_07 { isPtrSliceName }
 import kir.lower_hook { LowerHook }
+
+// Sprint 79: mirrors hir.types.FN_THREAD_LOCAL (the free fnFlags bit 128).
+// Kept local so the KIR lane compiles independently of the hir/sema merge
+// order; the bit value is the shared contract.
+meta const FN_THREAD_LOCAL: u8 = 128
 
 export func lowerIfNode(
     inout m: KirModule,
@@ -640,6 +649,210 @@ export func ensureStaticDelta(
     return found
 }
 
+// Sprint 79: per-thread storage for `@thread_local` statics. The process-wide
+// TLS layout is the deterministic sequence of all FN_THREAD_LOCAL items
+// ordered by (module index, item index); each slot is aligned to the value
+// type and the block is rounded up to the maximum alignment. One process
+// static holds the keyed PAL key; `rt.start.rtTlsEnsureBlock` lazily allocates
+// and zeroes a block per thread on first access.
+struct TlsLayoutInfo {
+    found: bool
+    offset: u64
+    totalBytes: u64
+    totalAlign: u64
+}
+
+func tlsLayoutInfo(inout m: KirModule, inout c: LCtx, targetIdx: u32): TlsLayoutInfo uses { Alloc.Heap } {
+    let found = targetIdx == 0xFFFFFFFF
+    let targetOffset: u64 = 0
+    let cursor: u64 = 0
+    let maxAlign: u64 = 1
+    for mi in 0..c.module.mods.len {
+        const mi32 = mi.toU32()
+        for ii in 0..c.module.items.len {
+            const cand = c.module.items[ii]
+            if cand.modIdx != mi32 || (cand.fnFlags & FN_THREAD_LOCAL) == 0 {
+                continue
+            }
+            const cRaw = valueTyKir(inout m, inout c, cand.retTy, 0)
+            const cTy = if typeTagOf(m, cRaw) == KTY_PTR {
+                pointeeOf(m, cRaw)
+            } else {
+                cRaw
+            }
+            if cTy == NO_TY {
+                continue
+            }
+            let cAl = kirTypeAlignOf(m, cTy)
+            if cAl == 0 {
+                cAl = 1
+            }
+            const cSz = kirTypeSizeOf(m, cTy)
+            if cAl > maxAlign {
+                maxAlign = cAl
+            }
+            const aligned = ((cursor + cAl - 1) / cAl) * cAl
+            if ii.toU32() == targetIdx {
+                targetOffset = aligned
+                found = true
+            }
+            cursor = aligned + cSz
+        }
+    }
+    const totalBytes = ((cursor + maxAlign - 1) / maxAlign) * maxAlign
+    return TlsLayoutInfo {
+        found: found,
+        offset: targetOffset,
+        totalBytes: totalBytes,
+        totalAlign: maxAlign
+    }
+}
+
+func tlsKeyPtrOf(inout m: KirModule, inout c: LCtx, inout interner: Interner): u32 uses { Alloc.Heap } {
+    const keySym = interner.intern("__kor_tls_key")
+    let keyDelta = m.staticFind(keySym)
+    if keyDelta == 0xFFFFFFFF {
+        keyDelta = m.staticIntern(keySym, 4, 4)
+    }
+    if keyDelta == 0xFFFFFFFF {
+        return NO_VAL
+    }
+    return staticAddr(inout m, inout c, keyDelta)
+}
+
+func emitTlsEnsureCall(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    keyPtr: u32,
+    totalBytes: u64,
+    totalAlign: u64
+): u32 uses { Alloc.Heap } {
+    const u32Ty = scalarOf(c, KTY_U32)
+    const u64Ty = scalarOf(c, KTY_U64)
+    const usizeTy = usizeOf(c)
+    const u8PtrTy = internPtr(inout m, u8Of(c), true)
+    const keyU32Ptr = castPtr(inout m, inout c, keyPtr, internPtr(inout m, u32Ty, true))
+    const keyVal = memLoad(inout m, inout c, keyU32Ptr, u32Ty)
+    let ps = SmallList<u32, 8>.new()
+    defer {
+        (move ps).free()
+    }
+    ps.pushSmall(u32Ty)
+    ps.pushSmall(u8PtrTy)
+    ps.pushSmall(usizeTy)
+    ps.pushSmall(usizeTy)
+    const extIdx = syncExternIdx(
+        inout m,
+        inout c,
+        inout interner,
+        "rt_start__rtTlsEnsureBlock",
+        u64Ty,
+        ps.asSlice()
+    )
+    if extIdx == NONE_INDEX {
+        return NO_VAL
+    }
+    let args = SmallList<u32, 8>.new()
+    defer {
+        (move args).free()
+    }
+    args.pushSmall(keyVal)
+    args.pushSmall(keyPtr)
+    args.pushSmall(constInt(inout m, inout c, usizeTy, totalBytes, 0))
+    args.pushSmall(constInt(inout m, inout c, usizeTy, totalAlign, 0))
+    args.pushSmall(c.flow.state)
+    const extSig = externSigOf(m, extIdx)
+    const addrV = callExtern(inout m, inout c, extIdx, args.asSlice(), extSig)
+    // Null address means key creation or allocation failed: trap.
+    const zero64 = constInt(inout m, inout c, u64Ty, 0, 0)
+    const isNullAddr = cmpOp(inout m, inout c, KOP_CMP_EQ, addrV, zero64)
+    const st0 = c.flow.state
+    const trapReg = beginStateRegion(inout m, inout c)
+    const _tr = emitTrap(inout m, inout c, TRAP_PANIC)
+    setResults2(inout m, trapReg, c.types.voidVal, c.flow.state)
+    endRegion(inout c)
+    c.flow.state = st0
+    const okReg = beginStateRegion(inout m, inout c)
+    setResults2(inout m, okReg, c.types.voidVal, c.flow.state)
+    endRegion(inout c)
+    c.flow.state = st0
+    const nullGuard = gammaVoid(inout m, inout c, isNullAddr, st0, trapReg, okReg)
+    c.flow.state = valOf(inout m, nullGuard, 1)
+    return addrV
+}
+
+// Program-entry prologue: the entry `main` eagerly creates the process-global
+// TLS key and attaches the main thread's block before user code can spawn
+// threads. Threads spawned later attach lazily on first TLS access.
+export func emitTlsPrologue(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    itemIdx: u32
+): void uses { Alloc.Heap } {
+    if itemIdx.toUsize() >= c.module.items.len {
+        return
+    }
+    const it = c.module.items[itemIdx.toUsize()]
+    if it.modIdx != c.module.entryModIdx || it.ownerItemIdx != NO_ITEM || !strEq(interner.resolve(it.nameSym), "main") {
+        return
+    }
+    const info = tlsLayoutInfo(inout m, inout c, 0xFFFFFFFF)
+    if info.totalBytes == 0 {
+        return
+    }
+    const keyPtr = tlsKeyPtrOf(inout m, inout c, inout interner)
+    if keyPtr == NO_VAL {
+        return
+    }
+    const _addr = emitTlsEnsureCall(inout m, inout c, inout interner, keyPtr, info.totalBytes, info.totalAlign)
+}
+
+func staticTlsPlaceE(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    itemIdx: u32
+): EVal uses { Alloc.Heap } {
+    const it = c.module.items.asSlice()[itemIdx.toUsize()]
+    const rawTy = valueTyKir(inout m, inout c, it.retTy, 0)
+    const ty = if typeTagOf(m, rawTy) == KTY_PTR {
+        pointeeOf(m, rawTy)
+    } else {
+        rawTy
+    }
+    if ty == NO_TY {
+        return badE()
+    }
+    const info = tlsLayoutInfo(inout m, inout c, itemIdx)
+    if !info.found {
+        return badE()
+    }
+    const keyPtr = tlsKeyPtrOf(inout m, inout c, inout interner)
+    if keyPtr == NO_VAL {
+        return badE()
+    }
+    const addrV = emitTlsEnsureCall(inout m, inout c, inout interner, keyPtr, info.totalBytes, info.totalAlign)
+    if addrV == NO_VAL {
+        return badE()
+    }
+    const u64Ty = scalarOf(c, KTY_U64)
+    const usizeTy = usizeOf(c)
+    const addrUsize = coerce(inout m, inout c, valE(u64Ty, addrV), usizeTy)
+    const nullU8 = nullPtr(inout m, inout c, u8Of(c), true)
+    const blockBase = elemPtr(inout m, inout c, nullU8, addrUsize, true)
+    const offsetV = constInt(inout m, inout c, usizeTy, info.offset, 0)
+    const slotBytes = elemPtr(inout m, inout c, blockBase, offsetV, true)
+    const ptrTy = internPtr(inout m, ty, true)
+    const ptr = castPtr(inout m, inout c, slotBytes, ptrTy)
+    if isAggregateKir(m, ty) || typeTagOf(m, ty) == KTY_ARRAY {
+        return placeEId(ty, ptr, ptr, ty, true, it.retTy)
+    }
+    const loaded = memLoad(inout m, inout c, ptr, ty)
+    return placeEId(ty, loaded, ptr, ty, true, it.retTy)
+}
+
 // A `private static mut` place: aggregates/arrays stay addressed by pointer,
 // scalars load their current value (writes go through the place pointer).
 export func staticPlaceE(
@@ -649,6 +862,9 @@ export func staticPlaceE(
     itemIdx: u32
 ): EVal uses { Alloc.Heap } {
     const it = c.module.items.asSlice()[itemIdx.toUsize()]
+    if (it.fnFlags & FN_THREAD_LOCAL) != 0 {
+        return staticTlsPlaceE(inout m, inout c, inout interner, itemIdx)
+    }
     const rawTy = valueTyKir(inout m, inout c, it.retTy, 0)
     const ty = if typeTagOf(m, rawTy) == KTY_PTR {
         pointeeOf(m, rawTy)

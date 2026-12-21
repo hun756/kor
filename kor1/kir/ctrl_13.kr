@@ -20,6 +20,7 @@ import kir.ctx_eval {
     bindRestore,
     bindScope,
     boolOf,
+    cloLambdaOf,
     deferMark,
     deferPushScopeVal,
     deferPop,
@@ -35,6 +36,7 @@ import kir.ctx_types {
     isAggregateKir,
     kirTypeSizeOf,
     lambdaOf,
+    lambdaSigOf,
     pointeeOf,
     typeTagOf
 }
@@ -42,8 +44,10 @@ import kir.ctx_lookup {
     methodItemOf,
     placeE,
     ptrIsMut,
+    sigResult,
     usizeOf,
     valE,
+    valEId,
     valueType,
     voidOf
 }
@@ -51,10 +55,12 @@ import kir.drop { ownedDisarmSym }
 import kir.emit { constBool, internPtr, valOf }
 import kir.emit_ops { coerce, elemPtr, memStore }
 import kir.emit_flow {
+    emitTrap,
     fieldPtr,
     fieldPtrRaw,
     funcAddr,
     gammaBool,
+    gammaTy,
     internSimdTy,
     memLoad
 }
@@ -77,7 +83,7 @@ import kir.emit_mem {
 import kir.emit_str { stackSlot, storePlace }
 import kir.mono { NONE_MONO }
 import kir.tymap { simdAppKir, simdNaturalLanes, isSimdAppTy }
-import kir.tymap_types { ensureMonoFreeFunc }
+import kir.tymap_types { ensureMonoForTyId, ensureMonoFreeFunc, paramTyKir }
 import kir.tymap_generics { itemTyKir }
 import kir.types {
     KOP_CMP_SLT,
@@ -94,6 +100,7 @@ import kir.types {
     KTY_U32,
     KTY_U64,
     KTY_U8,
+    TRAP_PANIC,
     KirModule
 }
 import sema.ty { TY_NONE }
@@ -112,8 +119,251 @@ import kir.ctrl_08 {
     syncFieldIndexOf
 }
 import kir.ctrl_12 { lowerLockArmBody }
-import kir.ctrl_01 { syncExternIdx }
+import kir.ctrl_01 { emitSyncMutexCall, syncExternIdx }
+import kir.ctrl_02 { cloIdOfNode }
 import kir.lower_hook { LowerHook }
+
+// ----------------------------------------------------------------------
+// Sprint 79 (RFC-0007 Rev. 4): Mutex.withLock / Mutex.withLockPair /
+// OsMutex.withLock KIR intrinsics. Mutex handles are read from the class
+// instance exactly like `lock (...)` sugar; the callback closure is called
+// while the lock(s) are held (lambda call keeps return/throw/errdefer
+// semantics local to the callback). withLockPair traps on equal handles and
+// acquires in canonical handle-address order via KOP_CMP_SLT.
+// ----------------------------------------------------------------------
+
+func withLockTrapE(inout m: KirModule, inout c: LCtx, want: u32): EVal uses { Alloc.Heap } {
+    emitTrap(inout m, inout c, TRAP_PANIC)
+    const tty: u32 = if want != NO_TY {
+        want
+    } else {
+        i32Of(c)
+    }
+    return valE(tty, zeroOf(inout m, inout c, tty))
+}
+
+func invokeWithLockCb(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    cloId: u32,
+    lam: u32,
+    retKir: u32,
+    envPtrVal: u32,
+    valuePtrs: List<u32>,
+    want: u32
+): EVal uses { Alloc.Heap } {
+    const idx = cloId.toUsize()
+    if idx >= c.poly.cloParamStart.len || idx >= c.poly.cloParamCount.len {
+        return withLockTrapE(inout m, inout c, want)
+    }
+    const pStart = c.poly.cloParamStart[idx]
+    const pCount = c.poly.cloParamCount[idx]
+    if pCount != valuePtrs.len() {
+        return withLockTrapE(inout m, inout c, want)
+    }
+    let vals = List<u32>.new()
+    defer {
+        (move vals).free()
+    }
+    vals.push(envPtrVal)
+    for pj in 0..pCount {
+        const pty = c.poly.cloParamTy[pStart + pj]
+        ensureMonoForTyId(inout m, inout c, pty, inout interner)
+        const expected = paramTyKir(inout m, inout c, pty, .Inout)
+        const actualPtr = valuePtrs.asSlice()[pj]
+        const actualTy = valueType(m, actualPtr)
+        vals.push(coerce(inout m, inout c, valE(actualTy, actualPtr), expected))
+    }
+    vals.push(c.flow.state)
+    const n = callRet(inout m, inout c, lam, vals.asSlice(), retKir)
+    c.flow.state = valOf(inout m, n, 1)
+    if retKir == NO_TY || retKir == voidOf(c) {
+        return valE(voidOf(c), c.types.voidVal)
+    }
+    const retSema = if idx < c.poly.cloRetTy.len {
+        c.poly.cloRetTy[idx]
+    } else {
+        TY_NONE
+    }
+    return valEId(retKir, valOf(inout m, n, 0), retSema)
+}
+
+func runWithLockArm(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    order: List<u32>,
+    handles: List<u32>,
+    valuePtrs: List<u32>,
+    cloId: u32,
+    lam: u32,
+    retKir: u32,
+    envPtrVal: u32,
+    want: u32
+): EVal uses { Alloc.Heap } {
+    for oi in 0..order.len() {
+        const hi = order.asSlice()[oi]
+        emitSyncMutexCall(inout m, inout c, inout interner, "sys_pal__mutexLockRaw", handles.asSlice()[hi.toUsize()])
+    }
+    const res = invokeWithLockCb(inout m, inout c, inout interner, cloId, lam, retKir, envPtrVal, valuePtrs, want)
+    let ui = order.len()
+    while ui > 0 {
+        ui -= 1
+        const hi = order.asSlice()[ui]
+        emitSyncMutexCall(inout m, inout c, inout interner, "sys_pal__mutexUnlockRaw", handles.asSlice()[hi.toUsize()])
+    }
+    return res
+}
+
+export func lowerWithLockNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    isPair: bool,
+    isOs: bool,
+    argListId: u32,
+    want: u32, mv: ModView, inout hook: poly<LowerHook>
+): EVal uses { Alloc.Heap, Env } {
+    let aIds = List<u32>.new()
+    defer {
+        (move aIds).free()
+    }
+    if argListId != NO_NODE {
+        simdArgIds(mv, argListId, inout aIds)
+    }
+    const mutexArgCount: usize = if isPair {
+        2
+    } else {
+        1
+    }
+    if aIds.len() != mutexArgCount + 1 {
+        return withLockTrapE(inout m, inout c, want)
+    }
+    let handles = List<u32>.new()
+    defer {
+        (move handles).free()
+    }
+    let valuePtrs = List<u32>.new()
+    defer {
+        (move valuePtrs).free()
+    }
+    for ai in 0..mutexArgCount {
+        const e = hook.expr(inout m, inout c, inout interner, aIds.asSlice()[ai], NO_TY, true, mv, inout hook)
+        if e.ty == NO_TY {
+            return withLockTrapE(inout m, inout c, want)
+        }
+        let recvTyL: u32 = e.ty
+        if typeTagOf(m, recvTyL) == KTY_PTR {
+            recvTyL = pointeeOf(m, recvTyL)
+        }
+        const hIdx = if isOs {
+            syncFieldIndexOf(inout m, inout c, recvTyL, interner.intern("handle"), interner.intern("OsMutex"), inout interner)
+        } else {
+            syncFieldIndexOf(inout m, inout c, recvTyL, interner.intern("handle"), interner.intern("Mutex"), inout interner)
+        }
+        const vIdx = if isOs {
+            syncFieldIndexOf(inout m, inout c, recvTyL, interner.intern("value"), interner.intern("OsMutex"), inout interner)
+        } else {
+            syncFieldIndexOf(inout m, inout c, recvTyL, interner.intern("value"), interner.intern("Mutex"), inout interner)
+        }
+        if hIdx == 0xFFFFFFFF || vIdx == 0xFFFFFFFF {
+            return withLockTrapE(inout m, inout c, want)
+        }
+        let basePtr = e.v
+        if basePtr == NO_VAL {
+            basePtr = e.ptr
+        }
+        if basePtr == NO_VAL {
+            return withLockTrapE(inout m, inout c, want)
+        }
+        const baseMut = ptrIsMut(m, valueType(m, basePtr))
+        const hFp = fieldPtr(inout m, inout c, basePtr, hIdx, baseMut)
+        const handle = memLoad(inout m, inout c, hFp, scalarOf(c, KTY_U64))
+        const vFp = fieldPtr(inout m, inout c, basePtr, vIdx, baseMut)
+        handles.push(handle)
+        valuePtrs.push(vFp)
+    }
+    const cbNode = aIds.asSlice()[mutexArgCount]
+    if cbNode.toUsize() >= mv.nodes.len || mv.nodes[cbNode.toUsize()].kind != NodeKind.ClosureExpr {
+        return withLockTrapE(inout m, inout c, want)
+    }
+    const cloId = cloIdOfNode(c, cbNode)
+    if cloId == 0xFFFFFFFF {
+        return withLockTrapE(inout m, inout c, want)
+    }
+    const cbE = hook.expr(inout m, inout c, inout interner, cbNode, NO_TY, true, mv, inout hook)
+    if cbE.v == NO_VAL {
+        return withLockTrapE(inout m, inout c, want)
+    }
+    const lam = cloLambdaOf(c, cloId)
+    if lam == NO_VAL {
+        return withLockTrapE(inout m, inout c, want)
+    }
+    const lamSig = lambdaSigOf(inout m, lam)
+    if lamSig == NO_TY {
+        return withLockTrapE(inout m, inout c, want)
+    }
+    const retKir = sigResult(inout m, lamSig, 0)
+    const envPtrVal = cbE.v
+    if isPair {
+        if handles.len() != 2 {
+            return withLockTrapE(inout m, inout c, want)
+        }
+        emitTrapIfEq(inout m, inout c, handles.asSlice()[0], handles.asSlice()[1])
+        const cond = binOp(inout m, inout c, KOP_CMP_SLT, handles.asSlice()[0], handles.asSlice()[1], boolOf(c))
+        const st0 = c.flow.state
+        const scope0 = bindScope(c)
+        const thenReg = beginStateRegion(inout m, inout c)
+        let ordT = List<u32>.new()
+        defer {
+            (move ordT).free()
+        }
+        ordT.push(0)
+        ordT.push(1)
+        const resT = runWithLockArm(inout m, inout c, inout interner, ordT, handles, valuePtrs, cloId, lam, retKir, envPtrVal, want)
+        const valT = if retKir == NO_TY || retKir == voidOf(c) {
+            c.types.voidVal
+        } else {
+            resT.v
+        }
+        setResults2(inout m, thenReg, valT, c.flow.state)
+        bindRestore(inout c, scope0)
+        endRegion(inout c)
+        c.flow.state = st0
+        const elseReg = beginStateRegion(inout m, inout c)
+        let ordE = List<u32>.new()
+        defer {
+            (move ordE).free()
+        }
+        ordE.push(1)
+        ordE.push(0)
+        const resE = runWithLockArm(inout m, inout c, inout interner, ordE, handles, valuePtrs, cloId, lam, retKir, envPtrVal, want)
+        const valE2 = if retKir == NO_TY || retKir == voidOf(c) {
+            c.types.voidVal
+        } else {
+            resE.v
+        }
+        setResults2(inout m, elseReg, valE2, c.flow.state)
+        bindRestore(inout c, scope0)
+        endRegion(inout c)
+        c.flow.state = st0
+        if retKir == NO_TY || retKir == voidOf(c) {
+            const gv = gammaVoid(inout m, inout c, cond, st0, thenReg, elseReg)
+            c.flow.state = valOf(inout m, gv, 1)
+            return valE(voidOf(c), c.types.voidVal)
+        }
+        const g = gammaTy(inout m, inout c, cond, st0, thenReg, elseReg, retKir)
+        c.flow.state = valOf(inout m, g, 1)
+        return valEId(retKir, valOf(inout m, g, 0), TY_NONE)
+    }
+    let ordOne = List<u32>.new()
+    defer {
+        (move ordOne).free()
+    }
+    ordOne.push(0)
+    return runWithLockArm(inout m, inout c, inout interner, ordOne, handles, valuePtrs, cloId, lam, retKir, envPtrVal, want)
+}
 
 export func lowerLockNode(
     inout m: KirModule,

@@ -59,6 +59,7 @@ import kir.drop { emitPolyListDropElements, ownedStateDegradeAll }
 import kir.emit { internPtr, internSlice, valOf }
 import kir.emit_ops { atomicFence, coerce, elemPtr }
 import kir.emit_flow {
+    emitTrap,
     ensureErrSlots,
     fieldPtr,
     gammaTy,
@@ -107,6 +108,7 @@ import kir.types {
     KTY_OPTION,
     KTY_PTR,
     KTY_SLICE,
+    TRAP_PANIC,
     KirModule
 }
 import sema.derive { DERIVE_JSON }
@@ -154,7 +156,7 @@ import kir.ctrl_09 { lowerDirectClosureCall }
 import kir.interp_lower { lowerFmtStringNode, lowerStrMethodNode }
 import kir.ctrl_11 { lowerHofParamCall }
 import kir.ctrl_12 { lowerInitCall, lowerIntrinsicCallNode }
-import kir.ctrl_13 { lowerScopeSpawnNode, simdArgIds, simdKirTyOf }
+import kir.ctrl_13 { lowerScopeSpawnNode, lowerWithLockNode, simdArgIds, simdKirTyOf }
 import kir.ctrl_14 { lowerAggregateCtorNode, lowerSimdMethodNode, lowerUninitMethodNode }
 import kir.ctrl_15 {
     lowerThreadSpawnNode,
@@ -269,7 +271,9 @@ export func lowerCallNode(
     if (callee.placeId != TY_NONE && c.types.pool.get(callee.placeId).kind == .GenericApp && c.types.pool.get(callee.placeId).data.toUsize() < c.module.items.len && strEq(interner.resolve(c.module.items[c.types.pool.get(callee.placeId).data.toUsize()].nameSym), "UninitArray")) || (callee.sym != 0 && strEq(interner.resolve(callee.sym), "UninitArray")) {
         return lowerUninitMethodNode(inout m, inout c, inout interner, callee, argListId, want, mv, hook)
     }
-    // Sprint 33: sys.sync atomicFence free function -> KOP_ATOMIC_FENCE.
+    // Sprint 79: core.atomic.atomicFence free function -> KOP_ATOMIC_FENCE.
+    // Resolution checks the owning item's module so a same-name user
+    // function is never captured by the atomic intrinsic.
     if c.symbols.atomicFenceSym == 0xFFFFFFFF {
         c.symbols.atomicFenceSym = interner.intern("atomicFence")
     }
@@ -277,14 +281,23 @@ export func lowerCallNode(
         c.symbols.consumeSym = interner.intern("consume")
     }
     if callee.member == 0 && callee.sym == c.symbols.atomicFenceSym {
-        const syncMod = syncModIdxOf(c, inout interner)
-        if syncMod != NO_ITEM && findModuleFunc(c, syncMod, callee.sym) != NO_ITEM && argListId != NO_NODE {
-            const argId0 = firstChildOf(mv.nodes, argListId)
-            if argId0 != NO_NODE {
-                atomicFence(inout m, inout c, orderingOfExpr(mv, argId0, inout interner))
-                return valE(voidOf(c), c.types.voidVal)
+        const fenceItem = findFuncItem(inout c, callee.sym)
+        if fenceItem != NO_ITEM && fenceItem.toUsize() < c.module.items.len {
+            const fit = c.module.items[fenceItem.toUsize()]
+            const fenceMod = fit.modIdx.toUsize()
+            if fenceMod < c.module.mods.len && strEq(interner.resolve(c.module.mods[fenceMod].modSym), "core.atomic") && argListId != NO_NODE {
+                const argId0 = firstChildOf(mv.nodes, argListId)
+                if argId0 != NO_NODE {
+                    const ord0 = orderingOfExpr(mv, argId0, inout interner)
+                    if ord0 == 0xFFFFFFFF {
+                        emitTrap(inout m, inout c, TRAP_PANIC)
+                        return valE(voidOf(c), c.types.voidVal)
+                    }
+                    atomicFence(inout m, inout c, ord0)
+                    return valE(voidOf(c), c.types.voidVal)
+                }
+                return badE()
             }
-            return badE()
         }
     }
     if callee.member != 0 {
@@ -410,7 +423,7 @@ export func lowerCallNode(
                 return valE(callee.ty, callee.v)
             }
         }
-        // Sprint 33: Atomic<T> method intercepts (sys.sync owner) emit
+        // Sprint 79: Atomic<T> method intercepts (core.atomic owner) emit
         // KOP_ATOMIC_* directly; Thread.spawn emits FuncAddr + extern.
         // Class receivers arrive as Ptr<struct> values, so the owner is
         // resolved through the pointee when the receiver type is a ptr.
@@ -426,7 +439,7 @@ export func lowerCallNode(
             const ownerA = ownerItemOfStructTy(inout m, inout c, recvTyA, inout interner)
             if ownerA != NO_ITEM && ownerA.toUsize() < c.module.items.len {
                 const ownerItemA = c.module.items[ownerA.toUsize()]
-                if ownerItemA.nameSym == interner.intern("Atomic") && ownerItemA.modIdx.toUsize() < c.module.mods.len && strEq(interner.resolve(c.module.mods[ownerItemA.modIdx.toUsize()].modSym), "sys.sync") {
+                if ownerItemA.nameSym == interner.intern("Atomic") && ownerItemA.modIdx.toUsize() < c.module.mods.len && strEq(interner.resolve(c.module.mods[ownerItemA.modIdx.toUsize()].modSym), "core.atomic") {
                     return lowerAtomicMethodNode(inout m, inout c, inout interner, callee, argListId, want, mv, hook)
                 }
             }
@@ -667,6 +680,29 @@ export func lowerCallNode(
                         let gR = gammaTy(inout m, inout c, isErrR, stR, errRegR, okRegR, resTyR)
                         c.flow.state = valOf(inout m, gR, 1)
                         return placeE(resTyR, valOf(inout m, gR, 0), resultSlotR, aggTyR, true)
+                    }
+                }
+            }
+        }
+        // Sprint 79: Mutex.withLock / Mutex.withLockPair / OsMutex.withLock
+        // static method intrinsics (sys.sync owner); lowered before generic
+        // fallback so the stub trap body is never emitted.
+        if callee.member != 0 && callee.sym != 0 {
+            const wlItem = findTypeItem(c, callee.sym)
+            if wlItem != NO_ITEM && wlItem.toUsize() < c.module.items.len {
+                const wlIt = c.module.items[wlItem.toUsize()]
+                const wlMod = wlIt.modIdx.toUsize()
+                if wlMod < c.module.mods.len && strEq(interner.resolve(c.module.mods[wlMod].modSym), "sys.sync") {
+                    const wlCls = interner.resolve(wlIt.nameSym)
+                    const wlMem = interner.resolve(callee.member)
+                    if strEq(wlCls, "Mutex") && strEq(wlMem, "withLock") {
+                        return lowerWithLockNode(inout m, inout c, inout interner, false, false, argListId, want, mv, hook)
+                    }
+                    if strEq(wlCls, "Mutex") && strEq(wlMem, "withLockPair") {
+                        return lowerWithLockNode(inout m, inout c, inout interner, true, false, argListId, want, mv, hook)
+                    }
+                    if strEq(wlCls, "OsMutex") && strEq(wlMem, "withLock") {
+                        return lowerWithLockNode(inout m, inout c, inout interner, false, true, argListId, want, mv, hook)
                     }
                 }
             }

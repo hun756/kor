@@ -89,6 +89,54 @@ fn switch_payload_bindings_lower_to_hir() {
 }
 
 #[test]
+fn static_mut_and_thread_local_lower_with_metadata() {
+    let (_, _, module) = lower(
+        "module m\n\n@thread_local\nprivate static mut COUNTER: i64 = 0\n\nprivate static mut RAW: u64 = 0\n\nfunc main(): i32 {\n    COUNTER += 1\n    return COUNTER.toI32()\n}\n",
+    );
+    let statics = module
+        .statics
+        .iter()
+        .map(|(_, decl)| decl)
+        .collect::<Vec<_>>();
+    assert_eq!(statics.len(), 2);
+    assert!(statics[0].ty.is_some());
+    assert!(statics[0].ty_span.is_some());
+    assert!(statics[0].init.is_some());
+    assert!(statics[0].init_span.is_some());
+    assert_eq!(statics[0].thread_local_count, 1);
+    assert!(!statics[0].thread_local_args);
+    assert!(statics[0].thread_local_span.is_some());
+    assert_eq!(statics[1].thread_local_count, 0);
+    assert!(!statics[1].thread_local_args);
+    assert!(statics[1].thread_local_span.is_none());
+    assert!(module.thread_local_invalid_targets.is_empty());
+}
+
+#[test]
+fn thread_local_duplicate_and_argument_attributes_are_retained() {
+    let (_, _, module) = lower(
+        "module m\n\n@thread_local\n@thread_local\nprivate static mut A: i64 = 0\n\n@thread_local(1)\nprivate static mut B: i64 = 0\n",
+    );
+    let statics = module
+        .statics
+        .iter()
+        .map(|(_, decl)| decl)
+        .collect::<Vec<_>>();
+    assert_eq!(statics.len(), 2);
+    assert_eq!(statics[0].thread_local_count, 2);
+    assert!(!statics[0].thread_local_args);
+    assert_eq!(statics[1].thread_local_count, 1);
+    assert!(statics[1].thread_local_args);
+}
+
+#[test]
+fn thread_local_attribute_on_non_static_item_is_recorded() {
+    let (_, _, module) = lower("module m\n\n@thread_local\nfunc bad() {}\n");
+    assert!(module.statics.iter().next().is_none());
+    assert_eq!(module.thread_local_invalid_targets.len(), 1);
+}
+
+#[test]
 fn guard_defer_throw_catch_lower_to_hir() {
     let (_, _, module) = lower(
         "func f(): i32 ! E {\n  defer { let a = 1 }\n  guard true else { throw E.Bad }\n  return try g() catch 0\n}\n",

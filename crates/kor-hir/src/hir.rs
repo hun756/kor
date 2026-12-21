@@ -400,6 +400,24 @@ pub struct HirMetaConstDecl {
     pub span: TextSpan,
 }
 
+/// A module-level `private static mut NAME: Type = expr` declaration.
+///
+/// `@thread_local` attributes are retained as counts/spans so sema can enforce
+/// the scalar/zero-init/storage-class contract with `E0621`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirStaticDecl {
+    pub name: SymId,
+    pub visibility: Visibility,
+    pub ty: Option<TypeRefSummary>,
+    pub ty_span: Option<TextSpan>,
+    pub init: Option<HirExprId>,
+    pub init_span: Option<TextSpan>,
+    pub thread_local_count: u32,
+    pub thread_local_args: bool,
+    pub thread_local_span: Option<TextSpan>,
+    pub span: TextSpan,
+}
+
 #[derive(Debug, Clone)]
 pub struct HirModule {
     pub exprs: Arena<HirExpr>,
@@ -409,6 +427,9 @@ pub struct HirModule {
     pub interfaces: Arena<HirInterfaceDecl>,
     pub enums: Arena<HirEnumDecl>,
     pub meta_consts: Arena<HirMetaConstDecl>,
+    pub statics: Arena<HirStaticDecl>,
+    /// Spans of `@thread_local` attributes attached to non-static items.
+    pub thread_local_invalid_targets: Vec<TextSpan>,
     pub extern_funcs: Arena<HirExternFuncDecl>,
     pub type_aliases: Arena<HirTypeAliasDecl>,
 }
@@ -423,6 +444,8 @@ impl Default for HirModule {
             interfaces: Arena::new(),
             enums: Arena::new(),
             meta_consts: Arena::new(),
+            statics: Arena::new(),
+            thread_local_invalid_targets: Vec::new(),
             extern_funcs: Arena::new(),
             type_aliases: Arena::new(),
         }
