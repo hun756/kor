@@ -67,6 +67,7 @@ pub(super) fn lower_const_value(
         kor_sema::ConstVal::Param(_) => Err(LowerError::new(
             "const generic parameter is not resolved at runtime",
         )),
+        kor_sema::ConstVal::Symbol(_) => Err(LowerError::new("an enum tag is not a runtime value")),
     }
 }
 

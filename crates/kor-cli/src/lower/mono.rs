@@ -362,9 +362,9 @@ impl GlobalTypeArena {
                         kor_sema::GenericArgVal::Const(kor_sema::ConstVal::Param(index)) => {
                             MonoArg::Param(*index)
                         }
-                        kor_sema::GenericArgVal::Const(kor_sema::ConstVal::Bool(_)) => {
-                            MonoArg::ConstInt(0)
-                        }
+                        kor_sema::GenericArgVal::Const(
+                            kor_sema::ConstVal::Bool(_) | kor_sema::ConstVal::Symbol(_),
+                        ) => MonoArg::ConstInt(0),
                     })
                     .collect();
                 match base_mono {

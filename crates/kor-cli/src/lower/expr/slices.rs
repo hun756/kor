@@ -338,7 +338,9 @@ pub(super) fn lower_repeat_count(
         return match value {
             kor_sema::ConstVal::Int(value) => u64::try_from(*value)
                 .map_err(|_| LowerError::new("array repeat count is out of range")),
-            kor_sema::ConstVal::Bool(_) | kor_sema::ConstVal::Param(_) => {
+            kor_sema::ConstVal::Bool(_)
+            | kor_sema::ConstVal::Symbol(_)
+            | kor_sema::ConstVal::Param(_) => {
                 Err(LowerError::new("array repeat count is not an integer"))
             }
         };
