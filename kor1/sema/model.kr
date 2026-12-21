@@ -21,6 +21,8 @@ import sema.ty {
 
 import std.interner { Interner }
 
+import std.str { strEq }
+
 import std.flat_map { FlatMap }
 
 import std.frozen_map { FrozenMap }
@@ -40,6 +42,15 @@ export meta const GENK_EFFECTS: u8 = 2
 export meta const GEN_NEVER_SPEC: u32 = 0x7FFFFFFE
 export meta const GEN_NO_DEFAULT: u32 = 0x7FFFFFFF
 export meta const ERR_UNION_SYM: u32 = 0xFFFFFFFE
+export meta const TUPLE_SYM: u32 = 0xFFFFFFFD
+export meta const BUILTIN_STRING_ITEM: u32 = 0xFFFFFFFC
+// Enum field roles (RFC-0004 enum common): every field in an item's field span
+// carries its role and, for variant payloads, the variant index it belongs to.
+export meta const FIELD_ROLE_NORMAL: u8 = 0
+export meta const FIELD_ROLE_TAG: u8 = 1
+export meta const FIELD_ROLE_PAYLOAD: u8 = 2
+export meta const FIELD_ROLE_COMMON: u8 = 3
+export meta const NO_VARIANT: u16 = 0xFFFF
 
 export struct ModMeta {
     export modSym: u32
@@ -136,6 +147,8 @@ export struct SemaField {
     export jsonNameSym: u32
     export discrValue: i64
     export hasDiscr: bool
+    export variantIdx: u16
+    export fieldRole: u8
 }
 
 export struct SemaItem {
@@ -276,6 +289,17 @@ export linear class SemaProgram {
     export mixinImplMixin: List<u32>
     export mixinImplMethodSym: List<u32>
     export mixinImplItem: List<u32>
+    // Forward clause table: one row per `field: T forward I1, I2` interface.
+    export fwdOwner: List<u32>
+    export fwdFieldNameSym: List<u32>
+    export fwdIfaceSym: List<u32>
+    export fwdTokStart: List<usize>
+    // Synthesized forwarding method table (replaces mixinImpl* at call sites).
+    export fwdImplOwner: List<u32>
+    export fwdImplIface: List<u32>
+    export fwdImplMethodSym: List<u32>
+    export fwdImplFieldIdx: List<u32>
+    export fwdImplItem: List<u32>
     export extOwner: List<u32>
     export extIfaceSym: List<u32>
     export vgOwner: List<u32>
@@ -398,6 +422,15 @@ export linear class SemaProgram {
             mixinImplMixin: List<u32>.withCapacity(8),
             mixinImplMethodSym: List<u32>.withCapacity(8),
             mixinImplItem: List<u32>.withCapacity(8),
+            fwdOwner: List<u32>.withCapacity(8),
+            fwdFieldNameSym: List<u32>.withCapacity(8),
+            fwdIfaceSym: List<u32>.withCapacity(8),
+            fwdTokStart: List<usize>.withCapacity(8),
+            fwdImplOwner: List<u32>.withCapacity(8),
+            fwdImplIface: List<u32>.withCapacity(8),
+            fwdImplMethodSym: List<u32>.withCapacity(8),
+            fwdImplFieldIdx: List<u32>.withCapacity(8),
+            fwdImplItem: List<u32>.withCapacity(8),
             extOwner: List<u32>.withCapacity(8),
             extIfaceSym: List<u32>.withCapacity(8),
             vgOwner: List<u32>.withCapacity(8),
@@ -681,6 +714,15 @@ export linear class SemaProgram {
         (move this.mixinImplMixin).free()
         (move this.mixinImplMethodSym).free()
         (move this.mixinImplItem).free()
+        (move this.fwdOwner).free()
+        (move this.fwdFieldNameSym).free()
+        (move this.fwdIfaceSym).free()
+        (move this.fwdTokStart).free()
+        (move this.fwdImplOwner).free()
+        (move this.fwdImplIface).free()
+        (move this.fwdImplMethodSym).free()
+        (move this.fwdImplFieldIdx).free()
+        (move this.fwdImplItem).free()
         (move this.extOwner).free()
         (move this.extIfaceSym).free()
         (move this.vgOwner).free()
@@ -1364,6 +1406,9 @@ export func resolveBaseTy(
     }
     const itemIdx = findTypeItem(prog, modIdx, nameSym)
     if itemIdx == NONE_ITEM {
+        if strEq(interner.resolve(nameSym), "String") {
+            return prog.pool.intern(namedTy(.Aggregate, BUILTIN_STRING_ITEM))
+        }
         return TY_UNKNOWN
     }
     const it = prog.items.asSlice()[itemIdx.toUsize()]
@@ -1423,7 +1468,9 @@ export func fieldWithTy(f: SemaField, tyId: TyId): SemaField => SemaField {
     bitOffset: f.bitOffset,
     bitSigned: f.bitSigned,
     discrValue: f.discrValue,
-    hasDiscr: f.hasDiscr
+    hasDiscr: f.hasDiscr,
+    variantIdx: f.variantIdx,
+    fieldRole: f.fieldRole
 }
 
 export func fieldWithBits(f: SemaField, tyId: TyId, bitWidth: u8, bitOffset: u8, bitSigned: bool): SemaField => SemaField {
@@ -1439,7 +1486,9 @@ export func fieldWithBits(f: SemaField, tyId: TyId, bitWidth: u8, bitOffset: u8,
     bitOffset,
     bitSigned,
     discrValue: f.discrValue,
-    hasDiscr: f.hasDiscr
+    hasDiscr: f.hasDiscr,
+    variantIdx: f.variantIdx,
+    fieldRole: f.fieldRole
 }
 
 export func itemWithFieldSpan(it: SemaItem, fieldStart: usize, fieldCount: usize): SemaItem => SemaItem {
@@ -1585,23 +1634,7 @@ export func itemWithLayout(it: SemaItem, layoutKind: u8, cacheAligned: bool, bfF
     fxFlags: it.fxFlags,
 }
 
-export func isSubclassOf(prog: SemaProgram, derived: u32, base: u32): bool {
-    if derived == base {
-        return true
-    }
-    let items = prog.items.asSlice()
-    let cap = items.len + 1
-    let cur = derived
-    let steps: usize = 0
-    while cur != NO_ITEM && cur.toUsize() < items.len && steps < cap {
-        cur = items[cur.toUsize()].superItemIdx
-        steps += 1
-        if cur == base {
-            return true
-        }
-    }
-    return false
-}
+export func isSubclassOf(prog: SemaProgram, derived: u32, base: u32): bool => derived == base
 
 export func specAt(prog: SemaProgram, idx: u32): TypeRefSpec => prog.typeSpecs.asSlice()[idx.toUsize()]
 

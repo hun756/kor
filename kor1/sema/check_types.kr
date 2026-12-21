@@ -4,6 +4,7 @@ import hir.types {
     BF_MSB,
     FN_INIT,
     HirItemKind,
+    ISO_LOCK_SYM,
     LAYOUT_BITFIELD,
     LAYOUT_C_STAMPED,
     LAYOUT_OPTIMAL,
@@ -13,6 +14,8 @@ import hir.types {
 import sema.diag { DiagKind, SemaDiag }
 import sema.effects { EFF_ALLOC }
 import sema.model {
+    BUILTIN_STRING_ITEM,
+    FIELD_ROLE_TAG,
     NONE_ITEM,
     ParamMode,
     NO_SPEC,
@@ -38,6 +41,7 @@ import std.interner { Interner }
 import std.list { List }
 import std.str { Str, StrBuf, strEq }
 import sema.check { backingWidthOf, bitfieldWidthOf, bitfieldAccessTy }
+import sema.bctx { emptyTyArgs }
 
 // Bitfield fields keep their declared spelling (`u4`, `bits(6)`, `bool`) in the
 // type spec; resolve them to a width, an offset and the smallest standard
@@ -158,6 +162,14 @@ export func isLinearDecl(prog: SemaProgram, ty: TyId, depth: u32): bool {
     if n.kind == .Option || n.kind == .Array {
         return isLinearDecl(prog, n.inner, depth + 1)
     }
+    if n.kind == .Tuple {
+        const tc = prog.pool.tupleLen(ty)
+        for ti in 0..tc {
+            if isLinearDecl(prog, prog.pool.tupleAt(ty, ti), depth + 1) {
+                return true
+            }
+        }
+    }
     return false
 }
 
@@ -237,7 +249,7 @@ export func needsDropDeclItem(prog: SemaProgram, itemIdx: u32, subst: TyId[], de
         }
         return false
     }
-    if it.kind == HirItemKind.SealedStruct {
+    if it.kind == HirItemKind.SealedStruct || it.kind == HirItemKind.Enum {
         const end = if it.fieldStart + it.fieldCount > prog.fields.len() {
             prog.fields.len()
         } else {
@@ -245,7 +257,7 @@ export func needsDropDeclItem(prog: SemaProgram, itemIdx: u32, subst: TyId[], de
         }
         for f in it.fieldStart..end {
             const fld = prog.fields.asSlice()[f]
-            if fld.nameSym == 0 && needsDropDeclSubst(prog, fld.tyId, subst, depth + 1, destroySym) {
+            if fld.fieldRole != FIELD_ROLE_TAG && needsDropDeclSubst(prog, fld.tyId, subst, depth + 1, destroySym) {
                 return true
             }
         }
@@ -269,6 +281,15 @@ export func needsDropDeclSubst(prog: SemaProgram, ty: TyId, subst: TyId[], depth
     if n.kind == .Option || n.kind == .Array {
         return needsDropDeclSubst(prog, n.inner, subst, depth + 1, destroySym)
     }
+    if n.kind == .Tuple {
+        const tcD = prog.pool.tupleLen(ty)
+        for tiD in 0..tcD {
+            if needsDropDeclSubst(prog, prog.pool.tupleAt(ty, tiD), subst, depth + 1, destroySym) {
+                return true
+            }
+        }
+        return false
+    }
     if n.kind == .GenericApp {
         const count = prog.pool.genericArgCount(ty)
         let sub2 = List<TyId>.withCapacity(count)
@@ -281,7 +302,7 @@ export func needsDropDeclSubst(prog: SemaProgram, ty: TyId, subst: TyId[], depth
         return needsDropDeclItem(prog, n.data, sub2.asSlice(), depth + 1, destroySym)
     }
     if n.kind == .Enum {
-        if n.data.toUsize() < prog.items.len() && prog.items.asSlice()[n.data.toUsize()].kind == HirItemKind.SealedStruct {
+        if n.data.toUsize() < prog.items.len() {
             return needsDropDeclItem(prog, n.data, subst, depth + 1, destroySym)
         }
         return false
@@ -309,7 +330,7 @@ export func isPinnedDeclItem(prog: SemaProgram, itemIdx: u32, subst: TyId[], dep
     if (it.classMods & MOD_PINNED) != 0 {
         return true
     }
-    if it.kind != HirItemKind.Struct && it.kind != HirItemKind.Class && it.kind != HirItemKind.LinearClass && it.kind != HirItemKind.SealedStruct {
+    if it.kind != HirItemKind.Struct && it.kind != HirItemKind.Class && it.kind != HirItemKind.LinearClass && it.kind != HirItemKind.SealedStruct && it.kind != HirItemKind.Enum {
         return false
     }
     const end = if it.fieldStart + it.fieldCount > prog.fields.len() {
@@ -340,6 +361,15 @@ export func isPinnedDeclSubst(prog: SemaProgram, ty: TyId, subst: TyId[], depth:
     if n.kind == .Option || n.kind == .Array {
         return isPinnedDeclSubst(prog, n.inner, subst, depth + 1)
     }
+    if n.kind == .Tuple {
+        const tcP = prog.pool.tupleLen(ty)
+        for tiP in 0..tcP {
+            if isPinnedDeclSubst(prog, prog.pool.tupleAt(ty, tiP), subst, depth + 1) {
+                return true
+            }
+        }
+        return false
+    }
     if n.kind == .GenericApp {
         const count = prog.pool.genericArgCount(ty)
         let sub2 = List<TyId>.withCapacity(count)
@@ -352,7 +382,7 @@ export func isPinnedDeclSubst(prog: SemaProgram, ty: TyId, subst: TyId[], depth:
         return isPinnedDeclItem(prog, n.data, sub2.asSlice(), depth + 1)
     }
     if n.kind == .Enum {
-        if n.data.toUsize() < prog.items.len() && prog.items.asSlice()[n.data.toUsize()].kind == HirItemKind.SealedStruct {
+        if n.data.toUsize() < prog.items.len() {
             return isPinnedDeclItem(prog, n.data, subst, depth + 1)
         }
         return false
@@ -372,6 +402,82 @@ export func isPinnedDecl(prog: SemaProgram, ty: TyId, depth: u32): bool uses { A
         (move empty).free()
     }
     return isPinnedDeclSubst(prog, ty, empty.asSlice(), depth)
+}
+
+func tyHasClassFieldSubst(prog: SemaProgram, interner: Interner, ty: TyId, subst: TyId[], depth: u32): bool uses { Alloc.Heap } {
+    if depth > 16 || ty == TY_NONE || ty == TY_UNKNOWN || ty == TY_ERROR {
+        return false
+    }
+    const n = prog.pool.get(ty)
+    if n.kind == .TypeParam {
+        const idx = n.data.toUsize()
+        if idx < subst.len {
+            return tyHasClassFieldSubst(prog, interner, subst[idx], emptyTyArgs(), depth + 1)
+        }
+        return false
+    }
+    if n.kind == .Option || n.kind == .Array {
+        return tyHasClassFieldSubst(prog, interner, n.inner, subst, depth + 1)
+    }
+    if n.kind == .Tuple {
+        const cnt = prog.pool.tupleLen(ty)
+        for i in 0..cnt {
+            if tyHasClassFieldSubst(prog, interner, prog.pool.tupleAt(ty, i), subst, depth + 1) {
+                return true
+            }
+        }
+        return false
+    }
+    if n.kind == .Aggregate || n.kind == .GenericApp || n.kind == .Enum {
+        if n.data == BUILTIN_STRING_ITEM {
+            return true
+        }
+        const idx = n.data.toUsize()
+        if idx >= prog.items.len() {
+            return false
+        }
+        const it = prog.items.asSlice()[idx]
+        if it.kind == HirItemKind.Class || it.kind == HirItemKind.LinearClass {
+            if it.modIdx.toUsize() < prog.modules.len() && strEq(interner.resolve(it.nameSym), "Simd") && strEq(interner.resolve(prog.modules.asSlice()[it.modIdx.toUsize()].modSym), "sys.simd") {
+                return false
+            }
+            return true
+        }
+        if it.kind == HirItemKind.ViewStruct || it.kind == HirItemKind.Interface {
+            return false
+        }
+        if it.kind != HirItemKind.Struct && it.kind != HirItemKind.SealedStruct && it.kind != HirItemKind.Enum {
+            return false
+        }
+        let nextSubst = subst
+        let tmpArgs: List<TyId> = List<TyId>.new()
+        defer {
+            (move tmpArgs).free()
+        }
+        if n.kind == .GenericApp {
+            const cntG = prog.pool.genericArgCount(ty)
+            for i in 0..cntG {
+                tmpArgs.push(prog.pool.genericArgAt(ty, i))
+            }
+            nextSubst = tmpArgs.asSlice()
+        }
+        const end = if it.fieldStart + it.fieldCount > prog.fields.len() {
+            prog.fields.len()
+        } else {
+            it.fieldStart + it.fieldCount
+        }
+        for f in it.fieldStart..end {
+            const fld = prog.fields.asSlice()[f]
+            if (it.kind == HirItemKind.Enum || it.kind == HirItemKind.SealedStruct) && fld.fieldRole == FIELD_ROLE_TAG {
+                continue
+            }
+            if tyHasClassFieldSubst(prog, interner, fld.tyId, nextSubst, depth + 1) {
+                return true
+            }
+        }
+        return false
+    }
+    return false
 }
 
 export func checkOwnedAndView(
@@ -409,8 +515,24 @@ export func checkOwnedAndView(
         if destroyCount > 1 {
             diags.push(ownedViewDiag(prog, it, .DuplicateSymbol, destroySym))
         }
-        if destroyCount >= 1 && (it.kind == .Struct || it.kind == .ViewStruct || it.kind == .LinearClass || it.kind == .Interface) {
+        if destroyCount >= 1 && (it.kind == .Struct || it.kind == .ViewStruct || it.kind == .LinearClass || it.kind == .Interface || it.kind == .Enum || it.kind == .SealedStruct) {
             diags.push(ownedViewDiag(prog, it, .DestroyOnValueStruct, destroySym))
+        }
+        if it.kind == .Struct {
+            const modName = interner.resolve(prog.modules.asSlice()[it.modIdx.toUsize()].modSym)
+            const itemName = interner.resolve(it.nameSym)
+            const allowUninit = strEq(modName, "std.slice") && strEq(itemName, "UninitArray")
+            if !allowUninit {
+                for f in it.fieldStart..fend {
+                    const fldS = prog.fields.asSlice()[f]
+                    if fldS.nameSym == ISO_LOCK_SYM {
+                        continue
+                    }
+                    if tyHasClassFieldSubst(prog, interner, fldS.tyId, emptyTyArgs(), 0) {
+                        diags.push(ownedViewDiag(prog, it, .ClassFieldInValueStruct, fldS.nameSym))
+                    }
+                }
+            }
         }
         let raiiClass = it.kind == .Class && destroyCount >= 1
         if it.kind == .Class && !raiiClass {

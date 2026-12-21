@@ -1,5 +1,6 @@
 module sema.check_extra
 
+import hir.types { FN_SELF_SIG }
 import sema.diag { SemaDiag }
 import sema.model {
     ArenaSpan,
@@ -13,6 +14,7 @@ import sema.model {
     SemaImport,
     SemaItem,
     SemaProgram,
+    TUPLE_SYM,
     TypeRefSpec,
     countPendingAliases,
     fieldWithTy,
@@ -107,6 +109,32 @@ func resolveFnFxAtom(
     return AssocMask { eff: 0, propBits: 0, found: false }
 }
 
+func checkPolyIfaceObjectSafe(inout prog: SemaProgram, innerTy: TyId) uses { Alloc.Heap } {
+    if innerTy == TY_NONE || innerTy == TY_UNKNOWN {
+        return
+    }
+    const ifaceItem = prog.pool.get(innerTy).data
+    if ifaceItem.toUsize() >= prog.items.len() {
+        return
+    }
+    for mi in 0..prog.items.len() {
+        const mit = prog.items.asSlice()[mi]
+        if mit.ownerItemIdx != ifaceItem || mit.kind != .Func {
+            continue
+        }
+        if mit.genericCount > 0 || (mit.fnFlags & FN_SELF_SIG) != 0 {
+            prog.deferred.push(SemaDiag { msgSym: 0,
+                    kind: .ObjectSafetyViolation,
+                    modSym: modSymOfItem(prog, prog.items.asSlice()[ifaceItem.toUsize()]),
+                    subjectSym: mit.nameSym,
+                    tokStart: mit.tokStart,
+                    tokLen: 0,
+                })
+            return
+        }
+    }
+}
+
 export func resolveTypeRefSpec(
     inout prog: SemaProgram,
     modIdx: u32,
@@ -128,6 +156,33 @@ export func resolveTypeRefSpec(
     }
     if spec.isUnknown {
         return TY_UNKNOWN
+    }
+    if spec.baseSym == TUPLE_SYM {
+        let tmembers = List<TyId>.withCapacity(spec.argCount)
+        defer {
+            (move tmembers).free()
+        }
+        for aiT in 0..spec.argCount {
+            const childIdxT = prog.typeArgSpecs.asSlice()[spec.argStart + aiT].toUsize()
+            if childIdxT >= prog.typeSpecs.len() {
+                continue
+            }
+            const childSpecT = prog.typeSpecs.asSlice()[childIdxT]
+            tmembers.push(resolveTypeRefSpec(
+                inout prog,
+                modIdx,
+                childSpecT,
+                ownerGenericStart,
+                ownerGenericCount,
+                itemGenericStart,
+                itemGenericCount,
+                inout interner
+                ))
+        }
+        if tmembers.len() == 0 {
+            return TY_UNKNOWN
+        }
+        return prog.pool.internTuple(tmembers.asSlice())
     }
     if spec.baseSym == ERR_UNION_SYM {
         let concreteErr: TyId = TY_NONE
@@ -303,6 +358,7 @@ export func resolveTypeRefSpec(
             )
             forbMask = forbMask | sm
         }
+        checkPolyIfaceObjectSafe(inout prog, innerTy)
         return prog.internPolyMeta(ikey, innerTy, forbMask, forbProp, forbSym, spec.polyInlineCap)
     }
     if spec.isPolyList {
@@ -346,6 +402,7 @@ export func resolveTypeRefSpec(
             )
             forbMaskP = forbMaskP | smP
         }
+        checkPolyIfaceObjectSafe(inout prog, innerTyP)
         const polyElem = prog.internPolyMeta(
             ifaceP,
             innerTyP,

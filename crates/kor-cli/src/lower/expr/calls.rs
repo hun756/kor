@@ -1,6 +1,8 @@
 //! Direct, method, generic, extern and plan-driven call lowering.
 
-use super::aggregate::{coerce_move_receiver, lower_place_ptr, lower_tagged_variant, read_pointee};
+use super::aggregate::{
+    coerce_move_receiver, lower_field_ptr, lower_place_ptr, lower_tagged_variant, read_pointee,
+};
 use super::intrinsics::{lower_consume_intrinsic, lower_intrinsic_call};
 use super::slices::mono_len_value;
 use super::{lower_expr, mono_kir};
@@ -635,6 +637,62 @@ pub(super) fn lower_method_call(
         && let Some(plan) = lowerer.plans.get(&(Some(type_name), method)).cloned()
     {
         return emit_plan_call(lowerer, &plan, args, None);
+    }
+    let receiver_mono = lowerer.expr_ty(target);
+    let owner = match &receiver_mono {
+        MonoTy::Aggregate(gid) => lowerer.arena.type_info(*gid).map(|info| info.name),
+        MonoTy::GenericApp { base, .. } => lowerer.arena.type_info(*base).map(|info| info.name),
+        _ => None,
+    };
+    if let Some(owner) = owner
+        && let Some(forward) = lowerer.typed.forward_methods.get(&(owner, method)).cloned()
+    {
+        let field_mono = lowerer
+            .arena
+            .concrete_fields(&receiver_mono)
+            .and_then(|fields| {
+                fields
+                    .into_iter()
+                    .find(|(name, _)| *name == forward.field)
+                    .map(|(_, ty)| ty)
+            })
+            .unwrap_or_else(|| lowerer.mono_ty_of(&forward.field_ty));
+        let plan = match &field_mono {
+            MonoTy::Aggregate(gid) => concrete_method_plan(lowerer, *gid, method),
+            MonoTy::GenericApp { base, args } => {
+                let method_info = lowerer
+                    .arena
+                    .type_info(*base)
+                    .and_then(|info| info.methods.get(&method))
+                    .cloned();
+                match method_info {
+                    Some(method_info) => {
+                        let key = MonoCallKey {
+                            module_idx: method_info.owner_module_idx,
+                            func_id: method_info.func_id,
+                            subst: args.clone(),
+                        };
+                        Some(lowerer.ensure_mono_lambda(&key)?.plan)
+                    }
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(plan) = plan {
+            let (field_ptr, _) = lower_field_ptr(lowerer, target, forward.field)?;
+            let receiver_ptr = if plan.receiver.is_some() {
+                Some(coerce_move_receiver(
+                    lowerer,
+                    field_ptr,
+                    plan.this_ty,
+                    plan.receiver_ty.as_ref(),
+                )?)
+            } else {
+                None
+            };
+            return emit_plan_call(lowerer, &plan, args, receiver_ptr);
+        }
     }
     let plan = resolve_value_method_plan(lowerer, target, method)?.ok_or_else(|| {
         LowerError::new(format!(

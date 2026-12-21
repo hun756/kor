@@ -266,6 +266,19 @@ fn resolve_field_type(
     summary: &TypeRefSummary,
     generic: &BTreeMap<SymId, GenericBinding>,
 ) -> Ty {
+    if let Some(elements) = &summary.tuple {
+        let ty = Ty::Tuple(
+            elements
+                .iter()
+                .map(|element| resolve_field_type(ctx, element, generic))
+                .collect(),
+        );
+        return if summary.optional {
+            Ty::Option(Box::new(ty))
+        } else {
+            ty
+        };
+    }
     let base = ctx
         .aliases
         .get(&ctx.interner.intern(summary.name.trim()))
@@ -500,6 +513,17 @@ fn ty_size_align_depth(
             (size.saturating_mul(count), align)
         }
         Ty::Slice { .. } => (16, 8),
+        Ty::Tuple(elements) => {
+            let mut offset = 0u32;
+            let mut max_align = 1u32;
+            for element in elements {
+                let (size, align) = inner(element);
+                offset = align_up(offset, align);
+                offset = offset.saturating_add(size);
+                max_align = max_align.max(align);
+            }
+            (align_up(offset, max_align), max_align)
+        }
         Ty::Unit { backing, .. } | Ty::AffineUnit { backing, .. } => inner(backing),
         Ty::TypeParam { .. } => (0, 1),
         Ty::GenericApp { base, args } => types

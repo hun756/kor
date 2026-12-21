@@ -98,6 +98,10 @@ impl Checker<'_> {
             HirExprKind::DotVariant(name) => {
                 self.check_dot_variant(*name, &expected_ctx, expr_id, span)
             }
+            HirExprKind::Tuple(elems) => self.check_tuple_lit(elems, &expected_ctx, span, locals),
+            HirExprKind::TupleField { base, index } => {
+                self.check_tuple_field(*base, *index, span, locals)
+            }
             HirExprKind::LocalRef(name) => self.check_local_ref(*name, expr_id, span, locals),
             HirExprKind::Unary { op, operand } => self.check_unary(*op, *operand, span, locals),
             HirExprKind::Binary { op, lhs, rhs } => {

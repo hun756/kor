@@ -8,6 +8,7 @@ import hir.types {
     MOD_PINNED
 }
 import sema.model {
+    FIELD_ROLE_TAG,
     NONE_ITEM,
     SemaItem,
     SemaProgram,
@@ -121,7 +122,7 @@ func capItemLayout(
     if it.kind == .Enum || it.kind == .SealedStruct {
         let hasPayload = false
         for f in it.fieldStart..capFieldEnd(prog, it) {
-            if prog.fields.asSlice()[f].nameSym == 0 {
+            if prog.fields.asSlice()[f].fieldRole != FIELD_ROLE_TAG {
                 hasPayload = true
             }
         }
@@ -132,7 +133,7 @@ func capItemLayout(
         let maxAlign: u32 = 1
         for f in it.fieldStart..capFieldEnd(prog, it) {
             const fld = prog.fields.asSlice()[f]
-            if fld.nameSym != 0 {
+            if fld.fieldRole == FIELD_ROLE_TAG {
                 continue
             }
             const fl = capSizeAlign(prog, interner, fld.tyId, subst, depth + 1)
@@ -268,6 +269,19 @@ func capSizeAlign(
         }
         return CapLayout { size: il.size * len, align: align }
     }
+    if n.kind == .Tuple {
+        const tcS = prog.pool.tupleLen(ty)
+        let offsetT: u32 = 0
+        let maxAlignT: u32 = 1
+        for tiS in 0..tcS {
+            const flT = capSizeAlign(prog, interner, prog.pool.tupleAt(ty, tiS), subst, depth + 1)
+            offsetT = capAlignUp(offsetT, flT.align) + flT.size
+            if flT.align > maxAlignT {
+                maxAlignT = flT.align
+            }
+        }
+        return CapLayout { size: capAlignUp(offsetT, maxAlignT), align: maxAlignT }
+    }
     if n.kind == .GenericApp {
         if capIsSimdApp(prog, interner, n) {
             return CapLayout { size: 16, align: 16 }
@@ -321,6 +335,15 @@ func capIsLinearSubst(prog: SemaProgram, ty: TyId, subst: TyId[], depth: u32): b
     if n.kind == .Option || n.kind == .Array {
         return capIsLinearSubst(prog, n.inner, subst, depth + 1)
     }
+    if n.kind == .Tuple {
+        const tcL = prog.pool.tupleLen(ty)
+        for tiL in 0..tcL {
+            if capIsLinearSubst(prog, prog.pool.tupleAt(ty, tiL), subst, depth + 1) {
+                return true
+            }
+        }
+        return false
+    }
     if n.kind == .GenericApp {
         const cnt = prog.pool.genericArgCount(ty)
         let args = List<TyId>.withCapacity(cnt)
@@ -350,7 +373,7 @@ func capIsLinearItem(prog: SemaProgram, itemIdx: u32, subst: TyId[], depth: u32)
     }
     for f in it.fieldStart..capFieldEnd(prog, it) {
         const fld = prog.fields.asSlice()[f]
-        if (it.kind == .Enum || it.kind == .SealedStruct) && fld.nameSym != 0 {
+        if fld.fieldRole == FIELD_ROLE_TAG {
             continue
         }
         if fld.tyId == TY_UNKNOWN || fld.tyId == TY_NONE {
@@ -398,6 +421,15 @@ export func capTrivialSubst(
     if n.kind == .Array || n.kind == .Option {
         return capTrivialSubst(prog, interner, n.inner, subst, depth + 1, destroySym)
     }
+    if n.kind == .Tuple {
+        const tcT = prog.pool.tupleLen(ty)
+        for tiT in 0..tcT {
+            if !capTrivialSubst(prog, interner, prog.pool.tupleAt(ty, tiT), subst, depth + 1, destroySym) {
+                return false
+            }
+        }
+        return true
+    }
     if n.kind == .GenericApp {
         if capIsSimdApp(prog, interner, n) {
             return true
@@ -443,7 +475,7 @@ func capTrivialItem(
     }
     for f in it.fieldStart..capFieldEnd(prog, it) {
         const fld = prog.fields.asSlice()[f]
-        if (it.kind == .Enum || it.kind == .SealedStruct) && fld.nameSym != 0 {
+        if fld.fieldRole == FIELD_ROLE_TAG {
             continue
         }
         if fld.tyId == TY_UNKNOWN || fld.tyId == TY_NONE {
@@ -485,6 +517,15 @@ export func capZeroableSubst(
     if n.kind == .Option {
         return capTrivialSubst(prog, interner, n.inner, subst, depth + 1, destroySym)
     }
+    if n.kind == .Tuple {
+        const tcZ = prog.pool.tupleLen(ty)
+        for tiZ in 0..tcZ {
+            if !capZeroableSubst(prog, interner, prog.pool.tupleAt(ty, tiZ), subst, depth + 1, destroySym) {
+                return false
+            }
+        }
+        return true
+    }
     if n.kind == .GenericApp {
         if capIsSimdApp(prog, interner, n) {
             return true
@@ -524,7 +565,7 @@ func capZeroableItem(
         let inZero = false
         for f in it.fieldStart..capFieldEnd(prog, it) {
             const fld = prog.fields.asSlice()[f]
-            if fld.nameSym != 0 {
+            if fld.fieldRole == FIELD_ROLE_TAG {
                 if fld.hasDiscr && fld.discrValue == 0 {
                     foundZero = true
                     inZero = true
@@ -654,6 +695,24 @@ export func capHasPaddingSubst(
     if n.kind == .Array {
         return capHasPaddingSubst(prog, interner, n.inner, subst, depth + 1)
     }
+    if n.kind == .Tuple {
+        const tcH = prog.pool.tupleLen(ty)
+        let offH: u32 = 0
+        let maxAH: u32 = 1
+        let sumH: u32 = 0
+        for tiH in 0..tcH {
+            const flH = capSizeAlign(prog, interner, prog.pool.tupleAt(ty, tiH), subst, depth + 1)
+            offH = capAlignUp(offH, flH.align) + flH.size
+            sumH += flH.size
+            if flH.align > maxAH {
+                maxAH = flH.align
+            }
+            if capHasPaddingSubst(prog, interner, prog.pool.tupleAt(ty, tiH), subst, depth + 1) {
+                return true
+            }
+        }
+        return capAlignUp(offH, maxAH) > sumH || offH > sumH
+    }
     if n.kind == .Option {
         const il = capSizeAlign(prog, interner, n.inner, subst, depth + 1)
         return capAlignUp(1, il.align) + il.size != il.size + 1 || capHasPaddingSubst(prog, interner, n.inner, subst, depth + 1)
@@ -692,7 +751,7 @@ func capItemHasPadding(prog: SemaProgram, interner: Interner, itemIdx: u32, subs
     }
     for f in it.fieldStart..capFieldEnd(prog, it) {
         const fld = prog.fields.asSlice()[f]
-        if (it.kind == .Enum || it.kind == .SealedStruct) && fld.nameSym != 0 {
+        if fld.fieldRole == FIELD_ROLE_TAG {
             continue
         }
         if fld.tyId != TY_UNKNOWN && fld.tyId != TY_NONE && capHasPaddingSubst(prog, interner, fld.tyId, subst, depth + 1) {
@@ -916,7 +975,7 @@ func capAppendTrivialItemFailure(
     if it.kind == .Struct || it.kind == .ViewStruct || it.kind == .SealedStruct || it.kind == .Enum {
         for f in it.fieldStart..capFieldEnd(prog, it) {
             const fld = prog.fields.asSlice()[f]
-            if (it.kind == .Enum || it.kind == .SealedStruct) && fld.nameSym != 0 {
+            if fld.fieldRole == FIELD_ROLE_TAG {
                 continue
             }
             if fld.tyId == TY_UNKNOWN || fld.tyId == TY_NONE {
@@ -1015,7 +1074,7 @@ func capAppendZeroableItemFailure(
         let inZero = false
         for f in it.fieldStart..capFieldEnd(prog, it) {
             const fld = prog.fields.asSlice()[f]
-            if fld.nameSym != 0 {
+            if fld.fieldRole == FIELD_ROLE_TAG {
                 if fld.hasDiscr && fld.discrValue == 0 {
                     foundZero = true
                     inZero = true

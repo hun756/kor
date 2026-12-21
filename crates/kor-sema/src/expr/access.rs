@@ -156,6 +156,38 @@ impl Checker<'_> {
         }
     }
 
+    pub(super) fn check_tuple_field(
+        &mut self,
+        base: HirExprId,
+        index: u32,
+        span: TextSpan,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Ty {
+        let base_ty = self.check_expr(base, None, locals);
+        if base_ty == Ty::Error {
+            return Ty::Error;
+        }
+        if let Ty::Tuple(elements) = base_ty {
+            return match elements.get(index as usize) {
+                Some(ty) => ty.clone(),
+                None => {
+                    self.error(
+                        DiagCode::TypeMismatch,
+                        span,
+                        format!("tuple has no element `{index}`"),
+                    );
+                    Ty::Error
+                }
+            };
+        }
+        self.error(
+            DiagCode::TypeMismatch,
+            span,
+            "tuple field access requires a tuple value",
+        );
+        Ty::Error
+    }
+
     pub(super) fn check_field_access(
         &mut self,
         base: HirExprId,
@@ -184,6 +216,23 @@ impl Checker<'_> {
         let base_ty = self.check_expr(base, None, locals);
         if base_ty == Ty::Error {
             return Ty::Error;
+        }
+        if let Ty::Enum(enum_id) = &base_ty {
+            let common_ty = self
+                .enums
+                .get(*enum_id)
+                .and_then(|info| info.common_field(field).map(|(_, ty)| ty.clone()));
+            return match common_ty {
+                Some(ty) => ty,
+                None => {
+                    self.error(
+                        DiagCode::UndefinedSymbol,
+                        span,
+                        format!("unknown enum common field `{}`", self.resolve(field)),
+                    );
+                    Ty::Error
+                }
+            };
         }
         if let Ty::TypeParam { .. } = &base_ty {
             self.error(

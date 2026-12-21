@@ -13,7 +13,12 @@ import kir.ctx_eval {
     D_VOID,
     enumFieldEnd,
     enumIsTagged,
+    isFieldCommonAt,
+    isFieldPayloadAt,
+    isTupleTy,
     scalarOf,
+    tupleElemAt,
+    tupleElemCount,
     cloEnvTyOf
 }
 import kir.ctx { LCtx, NO_ITEM, NO_TY }
@@ -386,6 +391,38 @@ export func envStructTyOf(inout m: KirModule, inout c: LCtx, cloId: u32): u32 us
     return id
 }
 
+// Anonymous product values lower to an ordinary KTY_STRUCT whose fields are
+// the tuple elements in declaration order (C layout through layoutOf).
+export func tupleStructTyOf(inout m: KirModule, inout c: LCtx, id: TyId): u32 uses { Alloc.Heap } {
+    const sub = applySubst(inout c, id)
+    if !isTupleTy(c, sub) {
+        return NO_TY
+    }
+    // Tuple structs are anonymous (no owner item): memoize under a high-bit
+    // tagged TyId key in aggByItem so every lookup returns the same Kir type.
+    const key = 0x80000000 | sub
+    if const hit = c.itemInfo.aggByItem.get(key) {
+        return hit
+    }
+    const cnt = tupleElemCount(c, sub)
+    let fields = List<u32>.new()
+    defer {
+        (move fields).free()
+    }
+    for i in 0..cnt {
+        const elem = tupleElemAt(c, sub, i)
+        const ft = fieldTyKir(inout m, inout c, elem, 0)
+        fields.push(if ft == NO_TY {
+                u8Of(c)
+            } else {
+                ft
+            })
+    }
+    const st = plainStructTyOf(inout m, 0, fields)
+    const _ts = c.itemInfo.aggByItem.insert(key, st)
+    return st
+}
+
 export func plainStructTyOf(inout m: KirModule, nameSym: u32, fields: List<u32>): u32 uses { Alloc.Heap } {
     let id = pushUnindexedType(inout m, baseRec(KTY_STRUCT, 0, 0, 0, 0, 0, nameSym))
     const fs = m.typeAux.len().toU32()
@@ -445,8 +482,22 @@ export func enumStructTyOf(inout m: KirModule, inout c: LCtx, itemIdx: u32): u32
         (move fields).free()
     }
     fields.push(u8Of(c))
+    // Fixed-offset common fields come first (role 3), then every variant's
+    // payload field in declaration order (role 2, named brace fields included).
     for j in it.fieldStart..enumFieldEnd(c, it) {
-        if c.module.sfields[j].nameSym != 0 {
+        if !isFieldCommonAt(c, j) {
+            continue
+        }
+        const decl = c.module.sfields[j].tyId
+        const ft = fieldTyKir(inout m, inout c, decl, 1)
+        fields.push(if ft == NO_TY {
+                u8Of(c)
+            } else {
+                ft
+            })
+    }
+    for j in it.fieldStart..enumFieldEnd(c, it) {
+        if !isFieldPayloadAt(c, j) {
             continue
         }
         const decl = c.module.sfields[j].tyId
@@ -643,6 +694,9 @@ export func fieldTyKir(inout m: KirModule, inout c: LCtx, id: TyId, depth: u32):
             valueTyKir(inout m, inout c, n.inner, depth + 1)
         )
     }
+    if isTupleTy(c, resolved) {
+        return tupleStructTyOf(inout m, inout c, resolved)
+    }
     if n.kind == .Aggregate {
         if isUnitItem(c, n.data) {
             return unitBackingOf(inout m, inout c, n.data)
@@ -692,6 +746,13 @@ export func valueTyKir(inout m: KirModule, inout c: LCtx, id: TyId, depth: u32):
     const tag = kindToTag(n.kind)
     if tag != NO_TY {
         return scalarOf(c, tag)
+    }
+    if isTupleTy(c, resolved) {
+        const st = tupleStructTyOf(inout m, inout c, resolved)
+        if st == NO_TY {
+            return NO_TY
+        }
+        return internPtr(inout m, st, true)
     }
     if n.kind == .Aggregate {
         if isUnitItem(c, n.data) {
@@ -798,6 +859,9 @@ export func declKind(c: LCtx, id: TyId): u32 uses { Alloc.Heap } {
     }
     if kindToTag(n.kind) != NO_TY {
         return D_SCALAR
+    }
+    if isTupleTy(c, resolved) {
+        return D_AGGREGATE
     }
     return switch n.kind {
         .Aggregate,

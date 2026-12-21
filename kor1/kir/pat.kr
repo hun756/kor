@@ -17,8 +17,11 @@ import kir.ctx_eval {
     bindRestore,
     bindScope,
     boolOf,
+    enumCommonFieldIndex,
     enumIsTagged,
     enumVariantBase,
+    enumVariantFieldCount,
+    enumVariantPayloadIndexByName,
     enumVariantTag
 }
 import kir.ctx_types {
@@ -28,6 +31,7 @@ import kir.ctx_types {
     findTypeItem,
     isAggregateKir,
     isIntTy,
+    itemKindOf,
     pointeeOf,
     structOwner,
     typeTagOf
@@ -93,7 +97,7 @@ import sema.ty { TY_NONE }
 import std.interner { Interner }
 import std.list { List }
 import std.str { Str, strEq }
-import syntax.parser_core { tokIs, tokText }
+import syntax.parser_core { skipTrivia, tokIs, tokText }
 import syntax.kind { NodeKind, NO_NODE }
 import syntax.tree { firstChildOf, nextSiblingOf }
 
@@ -214,7 +218,12 @@ export func patternCond(
                 }
             }
         } else if p.kind == PAT_STRUCT && scrut.v != NO_VAL {
-            one = structPatCond(inout m, inout c, inout interner, scrut, p.lo.toU32(), mv)
+            const en = enumScrutOwner(m, c, scrut)
+            if en != NO_ITEM {
+                one = enumStructPatCond(inout m, inout c, inout interner, scrut, en, p.lo.toU32(), mv)
+            } else {
+                one = structPatCond(inout m, inout c, inout interner, scrut, p.lo.toU32(), mv)
+            }
         } else if p.kind == PAT_STR && scrut.v != NO_VAL && (typeTagOf(m, scrut.ty) == KTY_SLICE || typeTagOf(m, scrut.ty) == KTY_STRUCT) {
             const patS = rodataStringLit(
                 inout m,
@@ -278,6 +287,174 @@ func structFieldOf(
 }
 
 func badEV(): EVal uses { Alloc.Heap } => valE(NO_TY, NO_VAL)
+
+// A brace variant pattern (`Label { textId }`, `UiNode.Button { onClick, .. }`)
+// is parsed with the StructPattern node shape; when the scrutinee is an enum
+// it denotes a variant pattern checked against the tag and bound by payload
+// field name instead of a struct field lookup.
+func enumScrutOwner(m: KirModule, c: LCtx, scrut: EVal): u32 {
+    let aggTy = scrut.ty
+    if aggTy != NO_TY && typeTagOf(m, aggTy) == KTY_PTR {
+        aggTy = pointeeOf(m, aggTy)
+    }
+    if aggTy == NO_TY || typeTagOf(m, aggTy) != KTY_STRUCT {
+        return NO_ITEM
+    }
+    const owner = structOwner(m, c, aggTy)
+    if owner == NO_ITEM || itemKindOf(c, owner) != 2 {
+        return NO_ITEM
+    }
+    return owner
+}
+
+func structPatVariantSym(mv: ModView, patId: u32): u32 {
+    const n = mv.nodes[patId.toUsize()]
+    let stop = n.firstTok + n.tokCount
+    if stop > mv.toks.len {
+        stop = mv.toks.len
+    }
+    let last: u32 = 0
+    let i = n.firstTok
+    while i < stop {
+        if tokIs(mv.src, mv.toks, i, "{") {
+            break
+        }
+        const k = mv.toks[i].kind
+        if k == .Ident || k == .Keyword {
+            last = mv.toks[i].sym
+        }
+        i += 1
+    }
+    return last
+}
+
+func enumPatFieldOf(
+    inout m: KirModule,
+    inout c: LCtx,
+    scrut: EVal,
+    enumItem: u32,
+    variant: u32,
+    nameSym: u32
+): EVal uses { Alloc.Heap } {
+    let aggTy = scrut.ty
+    if aggTy != NO_TY && typeTagOf(m, aggTy) == KTY_PTR {
+        aggTy = pointeeOf(m, aggTy)
+    }
+    if aggTy == NO_TY || scrut.v == NO_VAL {
+        return badEV()
+    }
+    let fIdx: u32 = 0xFFFFFFFF
+    const ord = enumVariantPayloadIndexByName(c, enumItem, variant, nameSym)
+    if ord != 0xFFFFFFFF {
+        fIdx = enumVariantBase(c, enumItem, variant) + ord + 1
+    } else {
+        fIdx = enumCommonFieldIndex(c, enumItem, nameSym)
+    }
+    if fIdx == 0xFFFFFFFF {
+        return badEV()
+    }
+    const fTy = semaFieldTypeAt(m, c, aggTy, fIdx)
+    if fTy == NO_TY {
+        return badEV()
+    }
+    const fp = fieldPtr(inout m, inout c, scrut.v, fIdx, true)
+    if isAggregateKir(m, fTy) || typeTagOf(m, fTy) == KTY_ARRAY {
+        return placeE(fTy, fp, fp, fTy, true)
+    }
+    return placeE(fTy, memLoad(inout m, inout c, fp, fTy), fp, fTy, true)
+}
+
+func enumStructPatCond(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    scrut: EVal,
+    enumItem: u32,
+    patId: u32, mv: ModView): u32 uses { Alloc.Heap } {
+    const vsym = structPatVariantSym(mv, patId)
+    const tag = enumVariantTag(c, enumItem, vsym)
+    if tag == 0xFFFFFFFF {
+        return constBool(inout m, inout c, false)
+    }
+    let aggTy = scrut.ty
+    if aggTy != NO_TY && typeTagOf(m, aggTy) == KTY_PTR {
+        aggTy = pointeeOf(m, aggTy)
+    }
+    const tagTy = fieldTypeAt(m, aggTy, 0)
+    if tagTy == NO_TY {
+        return constBool(inout m, inout c, false)
+    }
+    const tp = fieldPtr(inout m, inout c, scrut.v, 0, true)
+    const tagVal = memLoad(inout m, inout c, tp, tagTy)
+    let result = cmpOp(
+        inout m,
+        inout c,
+        KOP_CMP_EQ,
+        tagVal,
+        constInt(inout m, inout c, tagTy, tag, 0)
+    )
+    const vi = tag.toU32()
+    let fieldId = firstChildOf(mv.nodes, patId)
+    while fieldId != NO_NODE {
+        if mv.nodes[fieldId.toUsize()].kind == NodeKind.StructPatField {
+            const subId = firstChildOf(mv.nodes, fieldId)
+            if subId != NO_NODE {
+                const nt = patSigTok(mv, fieldId, 0)
+                let nameSym: u32 = 0
+                if nt < mv.toks.len {
+                    nameSym = mv.toks[nt].sym
+                }
+                const subE = enumPatFieldOf(inout m, inout c, scrut, enumItem, vi, nameSym)
+                if subE.ty == NO_TY {
+                    return constBool(inout m, inout c, false)
+                }
+                const sc = structSubCond(inout m, inout c, inout interner, subE, subId, mv)
+                result = boolAnd(inout m, inout c, result, sc)
+            }
+        }
+        fieldId = nextSiblingOf(mv.nodes, fieldId)
+    }
+    return result
+}
+
+func bindEnumStructPatFields(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    scrut: EVal,
+    enumItem: u32,
+    patId: u32,
+    swMode: u32, mv: ModView
+) uses { Alloc.Heap } {
+    const vsym = structPatVariantSym(mv, patId)
+    const tag = enumVariantTag(c, enumItem, vsym)
+    if tag == 0xFFFFFFFF {
+        return
+    }
+    const vi = tag.toU32()
+    let fieldId = firstChildOf(mv.nodes, patId)
+    while fieldId != NO_NODE {
+        if mv.nodes[fieldId.toUsize()].kind == NodeKind.StructPatField {
+            const nt = patSigTok(mv, fieldId, 0)
+            let nameSym: u32 = 0
+            if nt < mv.toks.len {
+                nameSym = mv.toks[nt].sym
+            }
+            if nameSym != 0 {
+                const subE = enumPatFieldOf(inout m, inout c, scrut, enumItem, vi, nameSym)
+                if subE.ty != NO_TY {
+                    const subId = firstChildOf(mv.nodes, fieldId)
+                    if subId == NO_NODE {
+                        bindStructFieldValue(inout m, inout c, inout interner, nameSym, subE.ptr, subE.ty, swMode)
+                    } else {
+                        bindStructSub(inout m, inout c, inout interner, subE, subE.ptr, subE.ty, subId, swMode, mv)
+                    }
+                }
+            }
+        }
+        fieldId = nextSiblingOf(mv.nodes, fieldId)
+    }
+}
 
 func structSubCond(
     inout m: KirModule,
@@ -455,6 +632,11 @@ func bindStructPatFields(
     patId: u32,
     swMode: u32, mv: ModView
 ) uses { Alloc.Heap } {
+    const enP = enumScrutOwner(m, c, scrut)
+    if enP != NO_ITEM {
+        bindEnumStructPatFields(inout m, inout c, inout interner, scrut, enP, patId, swMode, mv)
+        return
+    }
     let fieldId = firstChildOf(mv.nodes, patId)
     while fieldId != NO_NODE {
         if mv.nodes[fieldId.toUsize()].kind == NodeKind.StructPatField {
@@ -577,6 +759,9 @@ export func bindVariantPayloads(
                 break
             }
             const sym = bl[at]
+            if sym == 0 {
+                continue
+            }
             const fIdx = fieldBase + i.toU32() + 1
             const fTy = semaFieldTypeAt(m, c, aggTy, fIdx)
             if fTy == NO_TY {
@@ -624,6 +809,9 @@ func patBindsSymBefore(
     upto: u32,
     sym: u32
 ): bool uses { Alloc.Heap } {
+    if sym == 0 {
+        return false
+    }
     const sl = pats.asSlice()
     const bl = binds.asSlice()
     let k: u32 = 0
@@ -705,7 +893,7 @@ func bindOrPayloadSlot(
             let i: u32 = 0
             while i < p.top.toU32() {
                 const at = (p.hi.toU32() + i).toUsize()
-                if at < bl.len && bl[at] == sym && slot == NO_SLOT {
+                if sym != 0 && at < bl.len && bl[at] == sym && slot == NO_SLOT {
                     const fIdx = enumVariantBase(c, enumItem, p.lo.toU32()) + i + 1
                     const fTy = semaFieldTypeAt(m, c, aggTy, fIdx)
                     if fTy != NO_TY {
@@ -735,7 +923,7 @@ func bindOrPayloadSlot(
             let i: u32 = 0
             while i < p.top.toU32() {
                 const at = (p.hi.toU32() + i).toUsize()
-                if at < bl.len && bl[at] == sym {
+                if sym != 0 && at < bl.len && bl[at] == sym {
                     const fIdx = enumVariantBase(c, enumItem, p.lo.toU32()) + i + 1
                     const fTy = semaFieldTypeAt(m, c, aggTy, fIdx)
                     if fTy != NO_TY {
@@ -802,7 +990,7 @@ func bindVariantPayloadsOr(
                 const at = (p.hi.toU32() + i).toUsize()
                 if at < bl.len {
                     const sym = bl[at]
-                    if !patBindsSymBefore(pats, binds, start, k, sym) {
+                    if sym != 0 && !patBindsSymBefore(pats, binds, start, k, sym) {
                         bindOrPayloadSlot(
                             inout m,
                             inout c,
@@ -1321,6 +1509,9 @@ func pushVariantPatNode(
         const bindStart = binds.len().toU32()
         const pn = mv.nodes[patId.toUsize()]
         let stop = pn.firstTok + pn.tokCount
+        if stop > mv.toks.len {
+            stop = mv.toks.len
+        }
         let p2 = nameTok + 1
         while p2 < stop && p2 < mv.toks.len {
             const k = mv.toks[p2].kind
@@ -1346,6 +1537,99 @@ func pushVariantPatNode(
                 }
                 p2 += 1
             }
+            pats.push(Pat {
+                    kind: PAT_VARIANT,
+                    lo: variant,
+                    hi: bindStart.toU64(),
+                    top: (binds.len().toU32() - bindStart).toU64(),
+                    topHi: 0,
+                    incl: false,
+                    bindSym: 0
+                })
+            return
+        }
+        if p2 < stop && p2 < mv.toks.len && tokIs(mv.src, mv.toks, p2, "{") {
+            const v32 = variant.toU32()
+            const payloadCount = enumVariantFieldCount(c, enumItem, v32)
+            for pi in 0..payloadCount {
+                binds.push(0)
+            }
+            let i = p2 + 1
+            while i < stop {
+                skipTrivia(mv.toks, inout i)
+                if i >= stop {
+                    break
+                }
+                const txt = tokText(mv.src, mv.toks[i])
+                if strEq(txt, "}") {
+                    break
+                }
+                if strEq(txt, ",") {
+                    i += 1
+                    continue
+                }
+                if strEq(txt, "..") {
+                    i += 1
+                    continue
+                }
+                const tk = mv.toks[i].kind
+                if tk == .Ident || tk == .Keyword {
+                    const fldSym = mv.toks[i].sym
+                    let bindSym = fldSym
+                    let j = i + 1
+                    skipTrivia(mv.toks, inout j)
+                    if j < stop && tokIs(mv.src, mv.toks, j, ":") {
+                        j += 1
+                        skipTrivia(mv.toks, inout j)
+                        if j < stop && (mv.toks[j].kind == .Ident || mv.toks[j].kind == .Keyword) && !tokIs(mv.src, mv.toks, j, "_") {
+                            bindSym = mv.toks[j].sym
+                            i = j
+                        } else {
+                            bindSym = 0
+                        }
+                    }
+                    const ord = enumVariantPayloadIndexByName(c, enumItem, v32, fldSym)
+                    if ord != 0xFFFFFFFF && ord < payloadCount {
+                        const at = bindStart.toUsize() + ord.toUsize()
+                        if at < binds.len() {
+                            const _ = binds.set(at, bindSym)
+                        }
+                    }
+                    i += 1
+                    let inner: i32 = 0
+                    while i < stop {
+                        const itxt = tokText(mv.src, mv.toks[i])
+                        if strEq(itxt, "(") || strEq(itxt, "[") || strEq(itxt, "{") {
+                            inner += 1
+                        } else if strEq(itxt, ")") || strEq(itxt, "]") {
+                            if inner > 0 {
+                                inner -= 1
+                            }
+                        } else if strEq(itxt, "}") {
+                            if inner > 0 {
+                                inner -= 1
+                            } else {
+                                break
+                            }
+                        } else if inner == 0 && strEq(itxt, ",") {
+                            break
+                        }
+                        i += 1
+                    }
+                    continue
+                }
+                i += 1
+            }
+            pats.push(Pat {
+                    kind: PAT_VARIANT,
+                    lo: variant,
+                    hi: bindStart.toU64(),
+                    top: payloadCount.toU64(),
+                    topHi: 0,
+                    incl: false,
+                    bindSym: 0
+                })
+            return
         }
         pats.push(Pat {
                 kind: PAT_VARIANT,

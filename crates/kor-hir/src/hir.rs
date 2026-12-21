@@ -3,7 +3,8 @@
 use kor_base::{Arena, Idx, SymId, TextSpan};
 
 use crate::item::{
-    HirGenericArg, ParamSig, ProfileSet, ReceiverMode, TypeDeclKind, TypeRefSummary, Visibility,
+    HirGenericArg, ParamSig, ProfileSet, ReceiverMode, TypeDeclKind, TypeRefSummary,
+    VariantFieldSummary, Visibility,
 };
 
 pub type HirExprId = Idx<HirExpr>;
@@ -97,6 +98,11 @@ pub enum HirExprKind {
     Move(HirExprId),
     Inout(HirExprId),
     DotVariant(SymId),
+    Tuple(Vec<HirExprId>),
+    TupleField {
+        base: HirExprId,
+        index: u32,
+    },
     StructLit {
         type_name: SymId,
         type_args: Vec<HirGenericArg>,
@@ -210,6 +216,8 @@ pub enum HirPattern {
         enum_name: Option<SymId>,
         variant: SymId,
         bindings: Vec<Option<SymId>>,
+        named_fields: Vec<(SymId, Option<SymId>)>,
+        has_rest: bool,
         span: TextSpan,
     },
     Ident(SymId, TextSpan),
@@ -361,12 +369,13 @@ pub struct HirFieldDecl {
     pub name: SymId,
     pub ty: TypeRefSummary,
     pub visibility: Visibility,
+    pub forward: Option<Vec<TypeRefSummary>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HirEnumVariant {
     pub name: SymId,
-    pub fields: Vec<TypeRefSummary>,
+    pub fields: Vec<VariantFieldSummary>,
     pub span: TextSpan,
 }
 
@@ -375,6 +384,7 @@ pub struct HirEnumDecl {
     pub name: SymId,
     pub visibility: Visibility,
     pub backing_ty: Option<TypeRefSummary>,
+    pub common_fields: Vec<HirFieldDecl>,
     pub variants: Vec<HirEnumVariant>,
     pub span: TextSpan,
 }

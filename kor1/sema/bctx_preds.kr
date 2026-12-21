@@ -1,7 +1,7 @@
 module sema.bctx_preds
 
 import hir.types { HirItemKind, MOD_PINNED }
-import sema.model { hashPairU32 }
+import sema.model { BUILTIN_STRING_ITEM, FIELD_ROLE_TAG, FIELD_ROLE_PAYLOAD, FIELD_ROLE_COMMON, hashPairU32 }
 import sema.ty {
     TY_ERROR,
     TY_FLOATLIT,
@@ -48,7 +48,7 @@ export func enumVariantTotal(c: BCtx, enumItem: u32): u32 {
     const end = fieldSpan(c, it)
     let n: u32 = 0
     for j in it.fieldStart..end {
-        if c.fields[j].nameSym != 0 {
+        if c.fields[j].fieldRole == FIELD_ROLE_TAG {
             n += 1
         }
     }
@@ -494,44 +494,116 @@ export func isIntKindOf(c: BCtx, ty: TyId): bool => isIntKind(kindOf(c, ty))
 
 export func isLogicOp(op: Str): bool => strEq(op, "&&") || strEq(op, "||") // Checked arithmetic yields Option<T> (a failed operation is `none`).
 
-// A value whose bits cannot simply be duplicated: linear resources, and class
-// values (reference-owning, move-only). Plain structs of copyable fields are not.
+// Lazy copyability (RFC-0002 Rev. 5 / RFC-0004 ?2.1): a value is implicitly
+// copyable iff it is Trivial: primitives/pointers/slices/functions, Option/
+// Array/Tuple of copyable members, and struct/enum items whose value fields
+// are all copyable. Every class (even all-i32) is move-only, and so are
+// String, String?, (String, i32), and enums carrying a class payload.
+func copyableItemSubst(c: BCtx, itemIdx: u32, subst: TyId[], depth: u32): bool uses { Alloc.Heap } {
+    if itemIdx == BUILTIN_STRING_ITEM {
+        return false
+    }
+    const idx = itemIdx.toUsize()
+    if idx >= c.items.len {
+        return true
+    }
+    const it = c.items[idx]
+    if it.kind == HirItemKind.Class || it.kind == HirItemKind.LinearClass || it.kind == HirItemKind.Interface {
+        if it.nameSym == c.simdSym && it.modIdx.toUsize() < c.mods.len && c.mods[it.modIdx.toUsize()].modSym == c.simdModSym {
+            return true
+        }
+        return false
+    }
+    if it.kind != HirItemKind.Struct && it.kind != HirItemKind.ViewStruct && it.kind != HirItemKind.Enum && it.kind != HirItemKind.SealedStruct {
+        return true
+    }
+    const end = fieldSpan(c, it)
+    for f in it.fieldStart..end {
+        const fld = c.fields[f]
+        if it.kind == HirItemKind.Enum || it.kind == HirItemKind.SealedStruct {
+            if fld.fieldRole == FIELD_ROLE_TAG {
+                continue
+            }
+        }
+        if fld.tyId == TY_UNKNOWN || fld.tyId == TY_NONE {
+            continue
+        }
+        if !copyableTySubst(c, fld.tyId, subst, depth + 1) {
+            return false
+        }
+    }
+    return true
+}
+
+func copyableTySubst(c: BCtx, ty: TyId, subst: TyId[], depth: u32): bool uses { Alloc.Heap } {
+    if depth > 16 || ty == TY_NONE || ty == TY_UNKNOWN || ty == TY_ERROR {
+        return true
+    }
+    const n = poolGet(c, ty)
+    if n.kind == .TypeParam {
+        const idx = n.data.toUsize()
+        if idx < subst.len {
+            return copyableTySubst(c, subst[idx], subst, depth + 1)
+        }
+        return true
+    }
+    if n.kind == .Bool || isNumericKind(n.kind) || n.kind == .IntLit || n.kind == .FloatLit || n.kind == .NullLit || n.kind == .Void || n.kind == .Ptr || n.kind == .Slice || n.kind == .Str || n.kind == .FnType || n.kind == .ConstIntArg || n.kind == .Closure {
+        return true
+    }
+    if n.kind == .Option || n.kind == .Array {
+        return copyableTySubst(c, n.inner, subst, depth + 1)
+    }
+    if n.kind == .Tuple {
+        const cnt = appArgCount(c, ty)
+        for i in 0..cnt {
+            if !copyableTySubst(c, appArgAt(c, ty, i), subst, depth + 1) {
+                return false
+            }
+        }
+        return true
+    }
+    if n.kind == .GenericApp {
+        const cnt = appArgCount(c, ty)
+        let args = List<TyId>.withCapacity(cnt)
+        defer {
+            (move args).free()
+        }
+        for i in 0..cnt {
+            args.push(appArgAt(c, ty, i))
+        }
+        return copyableItemSubst(c, n.data, args.asSlice(), depth + 1)
+    }
+    if n.kind == .Aggregate || n.kind == .Enum {
+        return copyableItemSubst(c, n.data, subst, depth + 1)
+    }
+    if n.kind == .Poly {
+        return true
+    }
+    return true
+}
+
+export func isCopyableValueTy(inout c: BCtx, ty: TyId): bool uses { Alloc.Heap } {
+    if ty < 0x20000000 && poolGet(c, ty).kind != .Closure {
+        const key = (ty << 3) | 3
+        if const hit = c.tyMemo.get(key) {
+            return hit == 1
+        }
+        const r = copyableTySubst(c, ty, emptyTyArgs(), 0)
+        const _ins = c.tyMemo.insert(key, if r {
+                1
+            } else {
+                2
+            })
+        return r
+    }
+    return copyableTySubst(c, ty, emptyTyArgs(), 0)
+}
+
 export func isMoveOnlyTy(inout c: BCtx, ty: TyId): bool uses { Alloc.Heap } {
     if isLinearTy(c, ty) {
         return true
     }
-    const n = poolGet(c, ty)
-    if n.kind == .Aggregate || n.kind == .GenericApp {
-        const idx = n.data.toUsize()
-        if idx < c.items.len {
-            const k = c.items[idx].kind
-            if k == HirItemKind.Class || k == HirItemKind.LinearClass {
-                return true
-            }
-            if k == HirItemKind.SealedStruct {
-                const it = c.items[idx]
-                const end = fieldSpan(c, it)
-                for f in it.fieldStart..end {
-                    if c.fields[f].nameSym == 0 && isMoveOnlyTy(inout c, c.fields[f].tyId) {
-                        return true
-                    }
-                }
-            }
-        }
-    }
-    if n.kind == .Enum {
-        const idx = n.data.toUsize()
-        if idx < c.items.len && c.items[idx].kind == HirItemKind.SealedStruct {
-            const it = c.items[idx]
-            const end = fieldSpan(c, it)
-            for f in it.fieldStart..end {
-                if c.fields[f].nameSym == 0 && isMoveOnlyTy(inout c, c.fields[f].tyId) {
-                    return true
-                }
-            }
-        }
-    }
-    return false
+    return !isCopyableValueTy(inout c, ty)
 }
 
 export func isMutexTy(c: BCtx, ty: TyId): bool => syncOwnerIs(c, ownerItemOf(c, ty), c.mutexSym, c.mutexModSym)
@@ -559,6 +631,15 @@ export func isPinnedTySubst(c: BCtx, ty: TyId, subst: TyId[], depth: u32): bool 
     if n.kind == .Option || n.kind == .Array {
         return isPinnedTySubst(c, n.inner, subst, depth + 1)
     }
+    if n.kind == .Tuple {
+        const tcP = appArgCount(c, ty)
+        for tiP in 0..tcP {
+            if isPinnedTySubst(c, appArgAt(c, ty, tiP), subst, depth + 1) {
+                return true
+            }
+        }
+        return false
+    }
     if n.kind == .GenericApp {
         const count = appArgCount(c, ty)
         let sub2 = List<TyId>.withCapacity(count)
@@ -571,7 +652,7 @@ export func isPinnedTySubst(c: BCtx, ty: TyId, subst: TyId[], depth: u32): bool 
         return isPinnedItem(c, n.data, sub2.asSlice(), depth + 1)
     }
     if n.kind == .Enum {
-        if n.data.toUsize() < c.items.len && c.items[n.data.toUsize()].kind == HirItemKind.SealedStruct {
+        if n.data.toUsize() < c.items.len {
             return isPinnedItem(c, n.data, subst, depth + 1)
         }
         return false
@@ -591,7 +672,7 @@ export func isPinnedItem(c: BCtx, itemIdx: u32, subst: TyId[], depth: u32): bool
     if (it.classMods & MOD_PINNED) != 0 {
         return true
     }
-    if it.kind != HirItemKind.Struct && it.kind != HirItemKind.Class && it.kind != HirItemKind.LinearClass && it.kind != HirItemKind.SealedStruct {
+    if it.kind != HirItemKind.Struct && it.kind != HirItemKind.Class && it.kind != HirItemKind.LinearClass && it.kind != HirItemKind.SealedStruct && it.kind != HirItemKind.Enum {
         return false
     }
     const end = fieldSpan(c, it)

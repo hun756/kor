@@ -126,6 +126,12 @@ pub fn substitute_ty(ty: &Ty, args: &[GenericArgVal]) -> Ty {
             elem: Box::new(substitute_ty(elem, args)),
             mutable: *mutable,
         },
+        Ty::Tuple(elements) => Ty::Tuple(
+            elements
+                .iter()
+                .map(|element| substitute_ty(element, args))
+                .collect(),
+        ),
         Ty::Unit { backing, dims } => Ty::Unit {
             backing: Box::new(substitute_ty(backing, args)),
             dims: dims.clone(),
@@ -166,7 +172,16 @@ pub fn substitute_fields(fields: &[(SymId, Ty)], args: &[GenericArgVal]) -> Vec<
 pub struct EnumVariantInfo {
     pub name: SymId,
     pub fields: Vec<Ty>,
+    pub field_names: Vec<Option<SymId>>,
     pub span: TextSpan,
+}
+
+impl EnumVariantInfo {
+    pub fn field_index(&self, name: SymId) -> Option<usize> {
+        self.field_names
+            .iter()
+            .position(|field| *field == Some(name))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +189,10 @@ pub struct EnumInfo {
     pub name: SymId,
     pub visibility: Visibility,
     pub backing: Ty,
+    /// Fixed-offset fields shared by every variant (`common { ... }`).
+    pub common_fields: Vec<(SymId, Ty)>,
+    /// Absolute offsets of `common_fields`, parallel to the field list.
+    pub common_offsets: Vec<u32>,
     pub variants: Vec<EnumVariantInfo>,
     pub span: TextSpan,
     /// Tagged-union payload offset; `None` for scalar enums.
@@ -188,9 +207,11 @@ pub struct EnumInfo {
 
 impl EnumInfo {
     pub fn is_tagged_union(&self) -> bool {
-        self.variants
-            .iter()
-            .any(|variant| !variant.fields.is_empty())
+        !self.common_fields.is_empty()
+            || self
+                .variants
+                .iter()
+                .any(|variant| !variant.fields.is_empty())
     }
 
     pub fn variant(&self, name: SymId) -> Option<(u32, &EnumVariantInfo)> {
@@ -199,6 +220,10 @@ impl EnumInfo {
             .enumerate()
             .find(|(_, variant)| variant.name == name)
             .map(|(index, variant)| (u32::try_from(index).unwrap_or(u32::MAX), variant))
+    }
+
+    pub fn common_field(&self, name: SymId) -> Option<&(SymId, Ty)> {
+        self.common_fields.iter().find(|(field, _)| *field == name)
     }
 }
 
@@ -252,6 +277,7 @@ pub enum Ty {
         elem: Box<Ty>,
         mutable: bool,
     },
+    Tuple(Vec<Ty>),
     Unit {
         backing: Box<Ty>,
         dims: BTreeMap<String, i8>,
@@ -352,6 +378,7 @@ impl Ty {
             Self::Option(_) => "optional",
             Self::Array { .. } => "array",
             Self::Slice { .. } => "slice",
+            Self::Tuple(_) => "tuple",
             Self::Unit { .. } => "unit",
             Self::AffineUnit { .. } => "affine unit",
             Self::TypeParam { .. } => "type parameter",
@@ -433,6 +460,13 @@ pub struct TypedTypeAlias {
     pub span: TextSpan,
 }
 
+/// A method synthesized by a `field: T forward IFace` clause.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardMethodInfo {
+    pub field: SymId,
+    pub field_ty: Ty,
+}
+
 #[derive(Debug, Clone)]
 pub struct TypedModule {
     pub module_path: Option<Vec<SymId>>,
@@ -457,6 +491,7 @@ pub struct TypedModule {
     pub externs: Vec<TypedExtern>,
     pub type_aliases: Vec<TypedTypeAlias>,
     pub module_type_aliases: BTreeMap<(SymId, SymId), Ty>,
+    pub forward_methods: BTreeMap<(SymId, SymId), ForwardMethodInfo>,
 }
 
 impl Default for TypedModule {
@@ -484,6 +519,7 @@ impl Default for TypedModule {
             externs: Vec::new(),
             type_aliases: Vec::new(),
             module_type_aliases: BTreeMap::new(),
+            forward_methods: BTreeMap::new(),
         }
     }
 }

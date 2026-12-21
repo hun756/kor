@@ -122,6 +122,7 @@ impl Parser<'_> {
             | SyntaxKind::Export
             | SyntaxKind::Internal
             | SyntaxKind::Private
+            | SyntaxKind::In
             | SyntaxKind::Inout
             | SyntaxKind::Move
             | SyntaxKind::Raw
@@ -314,7 +315,12 @@ impl Parser<'_> {
         self.expect(SyntaxKind::Affine);
         self.expect(SyntaxKind::Unit);
         self.expect(SyntaxKind::Ident);
-        self.expect(SyntaxKind::Delta);
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Ident && self.current().text == "delta" {
+            self.bump_as(SyntaxKind::Delta);
+        } else {
+            self.expect(SyntaxKind::Delta);
+        }
         self.parse_qual_ident();
         self.expect(SyntaxKind::Colon);
         self.parse_type_ref();
@@ -422,7 +428,11 @@ impl Parser<'_> {
         self.consume_trivia();
         while matches!(
             self.peek(),
-            SyntaxKind::Inout | SyntaxKind::Move | SyntaxKind::Raw | SyntaxKind::Static
+            SyntaxKind::In
+                | SyntaxKind::Inout
+                | SyntaxKind::Move
+                | SyntaxKind::Raw
+                | SyntaxKind::Static
         ) || self.at_soft_pure()
         {
             if self.peek() == SyntaxKind::Inout
@@ -578,14 +588,60 @@ impl Parser<'_> {
 
     fn parse_enum_block(&mut self) {
         self.expect(SyntaxKind::LBrace);
-        while !matches!(self.peek(), SyntaxKind::RBrace | SyntaxKind::Eof) {
+        loop {
+            self.consume_trivia();
+            if matches!(self.peek(), SyntaxKind::RBrace | SyntaxKind::Eof) {
+                break;
+            }
             let before = self.position;
-            self.parse_enum_variant();
+            if self.peek() == SyntaxKind::Common {
+                self.parse_enum_common();
+            } else {
+                self.parse_enum_variant();
+            }
             if self.position == before {
                 self.bump();
             }
         }
         self.expect(SyntaxKind::RBrace);
+    }
+
+    fn parse_enum_common(&mut self) {
+        self.builder.start_node(SyntaxKind::EnumCommon.into());
+        self.expect(SyntaxKind::Common);
+        self.expect(SyntaxKind::LBrace);
+        loop {
+            self.consume_trivia();
+            if matches!(self.peek(), SyntaxKind::RBrace | SyntaxKind::Eof) {
+                break;
+            }
+            let before = self.position;
+            self.parse_field_decl();
+            if self.position == before {
+                self.bump();
+            }
+        }
+        self.expect(SyntaxKind::RBrace);
+        self.builder.finish_node();
+    }
+
+    fn parse_enum_fields(&mut self) {
+        self.builder
+            .start_node(SyntaxKind::EnumVariantFields.into());
+        self.expect(SyntaxKind::LBrace);
+        loop {
+            self.consume_trivia();
+            if matches!(self.peek(), SyntaxKind::RBrace | SyntaxKind::Eof) {
+                break;
+            }
+            let before = self.position;
+            self.parse_field_decl();
+            if self.position == before {
+                self.bump();
+            }
+        }
+        self.expect(SyntaxKind::RBrace);
+        self.builder.finish_node();
     }
 
     fn parse_enum_variant(&mut self) {
@@ -611,6 +667,9 @@ impl Parser<'_> {
             }
             self.expect(SyntaxKind::RParen);
             self.builder.finish_node();
+            self.consume_trivia();
+        } else if self.peek() == SyntaxKind::LBrace {
+            self.parse_enum_fields();
             self.consume_trivia();
         }
         if self.peek() == SyntaxKind::Comma {
@@ -662,7 +721,11 @@ impl Parser<'_> {
                 SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private => {
                     position += 1;
                 }
-                SyntaxKind::Inout | SyntaxKind::Move | SyntaxKind::Raw | SyntaxKind::Static => {
+                SyntaxKind::In
+                | SyntaxKind::Inout
+                | SyntaxKind::Move
+                | SyntaxKind::Raw
+                | SyntaxKind::Static => {
                     position += 1;
                     if token.kind == SyntaxKind::Inout {
                         let mut lookahead = position;
@@ -719,11 +782,45 @@ impl Parser<'_> {
         self.expect(SyntaxKind::Colon);
         self.parse_type_ref();
         self.consume_trivia();
+        if self.peek() == SyntaxKind::Forward {
+            self.parse_forward_clause();
+            self.consume_trivia();
+        }
         if self.peek() == SyntaxKind::Eq {
             self.bump();
             self.expression(0, true);
+            self.consume_trivia();
         }
-        self.finish_statement();
+        if self.peek() == SyntaxKind::Comma {
+            self.bump();
+        } else {
+            self.finish_statement();
+        }
+        self.builder.finish_node();
+    }
+
+    fn parse_forward_clause(&mut self) {
+        self.builder.start_node(SyntaxKind::ForwardClause.into());
+        self.expect(SyntaxKind::Forward);
+        let start_type = self.next_significant().is_some_and(|position| {
+            let token = &self.tokens[position];
+            token.kind == SyntaxKind::Ident && !token.newline_before
+        });
+        if start_type {
+            self.parse_type_ref();
+            loop {
+                self.consume_trivia();
+                if self.peek() != SyntaxKind::Comma {
+                    break;
+                }
+                self.bump();
+                self.consume_trivia();
+                if self.peek() != SyntaxKind::Ident {
+                    break;
+                }
+                self.parse_type_ref();
+            }
+        }
         self.builder.finish_node();
     }
 
@@ -851,7 +948,11 @@ impl Parser<'_> {
         self.consume_trivia();
         while matches!(
             self.peek(),
-            SyntaxKind::Inout | SyntaxKind::Move | SyntaxKind::Raw | SyntaxKind::Static
+            SyntaxKind::In
+                | SyntaxKind::Inout
+                | SyntaxKind::Move
+                | SyntaxKind::Raw
+                | SyntaxKind::Static
         ) || self.at_soft_pure()
         {
             if self.peek() == SyntaxKind::Inout
@@ -1128,8 +1229,30 @@ impl Parser<'_> {
 
     pub(super) fn parse_type_ref(&mut self) {
         self.builder.start_node(SyntaxKind::TypeRef.into());
-        self.parse_qual_ident();
-        self.parse_type_arg_list_opt();
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::LParen {
+            self.builder.start_node(SyntaxKind::TupleType.into());
+            self.expect(SyntaxKind::LParen);
+            while !matches!(self.peek(), SyntaxKind::RParen | SyntaxKind::Eof) {
+                let before = self.position;
+                self.parse_type_ref();
+                if self.position == before {
+                    self.bump();
+                }
+                self.consume_trivia();
+                if self.peek() == SyntaxKind::Comma {
+                    self.bump();
+                    self.consume_trivia();
+                } else {
+                    break;
+                }
+            }
+            self.expect(SyntaxKind::RParen);
+            self.builder.finish_node();
+        } else {
+            self.parse_qual_ident();
+            self.parse_type_arg_list_opt();
+        }
         loop {
             self.consume_trivia();
             match self.peek() {

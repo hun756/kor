@@ -43,6 +43,22 @@ impl HirLowerer<'_> {
         if let Some(binary) = expression.binary_expr() {
             return self.lower_binary(&binary, span);
         }
+        if let Some(tuple) = expression.tuple_expr() {
+            return HirExprKind::Tuple(
+                tuple
+                    .exprs()
+                    .map(|expression| self.lower_expr(&expression))
+                    .collect(),
+            );
+        }
+        if let Some(tuple_field) = expression.tuple_field_expr() {
+            let base = self.expr_or_missing(tuple_field.base(), span);
+            let index = tuple_field
+                .index()
+                .and_then(|token| token.text().parse::<u32>().ok())
+                .unwrap_or(0);
+            return HirExprKind::TupleField { base, index };
+        }
         if let Some(call) = expression.call_expr() {
             return self.lower_call(&call, span);
         }
@@ -127,7 +143,7 @@ impl HirLowerer<'_> {
                 operand,
             },
             Some(SyntaxKind::Move) => HirExprKind::Move(operand),
-            Some(SyntaxKind::Inout) => HirExprKind::Inout(operand),
+            Some(SyntaxKind::Inout) | Some(SyntaxKind::In) => HirExprKind::Inout(operand),
             Some(SyntaxKind::Try) => HirExprKind::Try(operand),
             _ => HirExprKind::Missing,
         }
@@ -380,6 +396,12 @@ impl HirLowerer<'_> {
             }
             return HirPattern::Wildcard(span);
         }
+        if let Some(variant) = pattern.variant_fields_pattern() {
+            if let Some(lowered) = self.lower_variant_fields_pattern(&variant, span) {
+                return lowered;
+            }
+            return HirPattern::Wildcard(span);
+        }
         if let Some(literal_pattern) = pattern.literal_pattern() {
             if let Some(lowered) = self.lower_literal_pattern(&literal_pattern, span) {
                 return lowered;
@@ -435,6 +457,8 @@ impl HirLowerer<'_> {
                 enum_name: None,
                 variant: self.interner.intern(name.text()),
                 bindings,
+                named_fields: Vec::new(),
+                has_rest: false,
                 span,
             });
         }
@@ -448,9 +472,84 @@ impl HirLowerer<'_> {
                     enum_name: Some(self.interner.intern(enum_name.trim())),
                     variant: self.interner.intern(variant.trim()),
                     bindings,
+                    named_fields: Vec::new(),
+                    has_rest: false,
                     span,
                 });
             }
+            return Some(HirPattern::Variant {
+                enum_name: None,
+                variant: self.interner.intern(text.trim()),
+                bindings,
+                named_fields: Vec::new(),
+                has_rest: false,
+                span,
+            });
+        }
+        None
+    }
+
+    fn lower_variant_fields_pattern(
+        &mut self,
+        variant: &ast::VariantFieldsPattern,
+        span: TextSpan,
+    ) -> Option<HirPattern> {
+        let fields = variant.variant_pattern_fields();
+        let mut named_fields = Vec::new();
+        let mut has_rest = false;
+        if let Some(fields) = fields {
+            has_rest = fields.dot_dot().is_some();
+            for field in fields.variant_pattern_fields() {
+                let Some(field_token) = field.field() else {
+                    continue;
+                };
+                let field_sym = self.interner.intern(field_token.text());
+                let binding = match field.binding() {
+                    Some(token) if token.text() == "_" => None,
+                    Some(token) => Some(self.interner.intern(token.text())),
+                    None => Some(field_sym),
+                };
+                named_fields.push((field_sym, binding));
+            }
+        }
+        let path = variant.path();
+        if let Some(dot) = path
+            .as_ref()
+            .and_then(|path| ast::DotVariant::cast(path.clone()))
+            && let Some(name) = dot.name()
+        {
+            return Some(HirPattern::Variant {
+                enum_name: None,
+                variant: self.interner.intern(name.text()),
+                bindings: Vec::new(),
+                named_fields,
+                has_rest,
+                span,
+            });
+        }
+        if let Some(qual) = path
+            .as_ref()
+            .and_then(|path| ast::QualIdent::cast(path.clone()))
+        {
+            let text = qual.syntax().text().to_string();
+            if let Some((enum_name, variant)) = text.split_once('.') {
+                return Some(HirPattern::Variant {
+                    enum_name: Some(self.interner.intern(enum_name.trim())),
+                    variant: self.interner.intern(variant.trim()),
+                    bindings: Vec::new(),
+                    named_fields,
+                    has_rest,
+                    span,
+                });
+            }
+            return Some(HirPattern::Variant {
+                enum_name: None,
+                variant: self.interner.intern(text.trim()),
+                bindings: Vec::new(),
+                named_fields,
+                has_rest,
+                span,
+            });
         }
         None
     }
@@ -512,6 +611,8 @@ impl HirLowerer<'_> {
                 enum_name: Some(self.interner.intern(enum_name)),
                 variant: self.interner.intern(variant),
                 bindings: Vec::new(),
+                named_fields: Vec::new(),
+                has_rest: false,
                 span,
             },
             _ => HirPattern::Wildcard(span),

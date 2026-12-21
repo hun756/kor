@@ -3,6 +3,7 @@ module sema.bctx
 import hir.types { HirItemKind }
 import sema.diag { SemaDiag }
 import sema.model {
+    FIELD_ROLE_TAG,
     ModMeta,
     SemaField,
     SemaImport,
@@ -161,10 +162,6 @@ export linear class BCtx {
     export poolAppArgs: TyId[]
     export poolAppArgStarts: u32[]
     export poolAppArgCounts: u32[]
-    export mixinImplOwner: u32[]
-    export mixinImplMixin: u32[]
-    export mixinImplMethodSym: u32[]
-    export mixinImplItem: u32[]
     export vgOwner: u32[]
     export vgNameSym: u32[]
     export vgEntrySym: u32[]
@@ -245,7 +242,6 @@ export linear class BCtx {
     export initAssignField: u32 // True while walking the base of a FieldExpr, so a
     // bare `this` there is not treated as an escaping use.
     export initFieldBase: bool
-    export initSuperDone: bool // super.init(...) already called in this __init (E0324 when missing).
     export capBarrier: i32
     export capCloId: u32
     export capIsMove: bool
@@ -391,6 +387,15 @@ func isLinearTySub(c: BCtx, ty: TyId, subst: TyId[], depth: u32): bool uses { Al
     if n.kind == .Option || n.kind == .Array {
         return isLinearTySub(c, n.inner, subst, depth + 1)
     }
+    if n.kind == .Tuple {
+        const tcL = appArgCount(c, ty)
+        for tiL in 0..tcL {
+            if isLinearTySub(c, appArgAt(c, ty, tiL), subst, depth + 1) {
+                return true
+            }
+        }
+        return false
+    }
     let itemIdx = n.data
     if n.kind == .GenericApp {
         const count = appArgCount(c, ty)
@@ -404,7 +409,7 @@ func isLinearTySub(c: BCtx, ty: TyId, subst: TyId[], depth: u32): bool uses { Al
         return isLinearItem(c, itemIdx, sub2.asSlice(), depth + 1)
     }
     if n.kind == .Enum {
-        if itemIdx.toUsize() < c.items.len && c.items[itemIdx.toUsize()].kind == HirItemKind.SealedStruct {
+        if itemIdx.toUsize() < c.items.len {
             return isLinearItem(c, itemIdx, subst, depth + 1)
         }
         return false
@@ -431,7 +436,7 @@ func isLinearItem(c: BCtx, itemIdx: u32, subst: TyId[], depth: u32): bool uses {
     if it.kind == HirItemKind.LinearClass {
         return true
     }
-    if it.kind != HirItemKind.Struct && it.kind != HirItemKind.Class && it.kind != HirItemKind.SealedStruct {
+    if it.kind != HirItemKind.Struct && it.kind != HirItemKind.Class && it.kind != HirItemKind.SealedStruct && it.kind != HirItemKind.Enum {
         return false
     }
     const end = fieldSpan(c, it)
@@ -481,6 +486,15 @@ func needsDropTySubst(c: BCtx, ty: TyId, subst: TyId[], depth: u32): bool uses {
     if n.kind == .Option || n.kind == .Array {
         return needsDropTySubst(c, n.inner, subst, depth + 1)
     }
+    if n.kind == .Tuple {
+        const tcD = appArgCount(c, ty)
+        for tiD in 0..tcD {
+            if needsDropTySubst(c, appArgAt(c, ty, tiD), subst, depth + 1) {
+                return true
+            }
+        }
+        return false
+    }
     if n.kind == .Poly && n.inlineCap > 0 {
         return true
     }
@@ -496,7 +510,7 @@ func needsDropTySubst(c: BCtx, ty: TyId, subst: TyId[], depth: u32): bool uses {
         return needsDropItem(c, n.data, sub2.asSlice(), depth + 1)
     }
     if n.kind == .Enum {
-        if n.data.toUsize() < c.items.len && c.items[n.data.toUsize()].kind == HirItemKind.SealedStruct {
+        if n.data.toUsize() < c.items.len {
             return needsDropItem(c, n.data, subst, depth + 1)
         }
         return false
@@ -525,10 +539,10 @@ func needsDropItem(c: BCtx, itemIdx: u32, subst: TyId[], depth: u32): bool uses 
         }
         return false
     }
-    if it.kind == HirItemKind.SealedStruct {
+    if it.kind == HirItemKind.SealedStruct || it.kind == HirItemKind.Enum {
         const end = fieldSpan(c, it)
         for f in it.fieldStart..end {
-            if c.fields[f].nameSym == 0 && needsDropTySubst(c, c.fields[f].tyId, subst, depth + 1) {
+            if c.fields[f].fieldRole != FIELD_ROLE_TAG && needsDropTySubst(c, c.fields[f].tyId, subst, depth + 1) {
                 return true
             }
         }

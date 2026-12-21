@@ -45,6 +45,14 @@ pub(crate) fn format_ty(
         Ty::Option(inner) => format!("{}?", format_ty(engine, module, typed, inner)),
         Ty::Array { elem, .. } => format!("{}[]", format_ty(engine, module, typed, elem)),
         Ty::Slice { elem, .. } => format!("{}[]", format_ty(engine, module, typed, elem)),
+        Ty::Tuple(elements) => format!(
+            "({})",
+            elements
+                .iter()
+                .map(|element| format_ty(engine, module, typed, element))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         Ty::Unit { dims, .. } => {
             let name = typed
                 .units
@@ -141,6 +149,18 @@ pub(crate) fn format_dims(dims: &BTreeMap<String, i8>) -> String {
 }
 
 pub(crate) fn format_type_ref(engine: &WorkspaceEngine, ty: &TypeRefSummary) -> String {
+    if let Some(elements) = &ty.tuple {
+        let inner = elements
+            .iter()
+            .map(|element| format_type_ref(engine, element))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut output = format!("({inner})");
+        if ty.optional {
+            output.push('?');
+        }
+        return output;
+    }
     let mut output = ty.name.clone();
     if !ty.type_args.is_empty() {
         output.push('<');

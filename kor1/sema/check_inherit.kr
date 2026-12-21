@@ -1,8 +1,9 @@
 module sema.check_inherit
 
-import hir.types { HirItemKind }
+import hir.types { FN_SELF_SIG, HirItemKind }
 import sema.diag { DiagKind, SemaDiag }
 import sema.effects { ceilingBit }
+import sema.ty { TY_NONE, TY_UNKNOWN }
 import sema.model {
     buildProgramIndices,
     ModMeta,
@@ -19,7 +20,7 @@ import std.list { List }
 import std.map { SymMap }
 import std.str { Str, StrBuf, strEq }
 import ws.manifest { WsManifest, globMatch }
-import sema.check { sliceHasU32, c3Linearize }
+import sema.check { sliceHasU32 }
 import sema.check_types { viewGroupIndexOf, viewFieldIndexOf }
 
 export func resolveViewGroupMask(
@@ -244,29 +245,6 @@ export func pkgOfName(name: Str): Str {
     return name
 }
 
-export func mixinRelated(prog: SemaProgram, a: u32, b: u32): bool uses { Alloc.Heap } {
-    let dummy = List<SemaDiag>.new()
-    defer {
-        (move dummy).free()
-    }
-    let stack = List<u32>.new()
-    defer {
-        (move stack).free()
-    }
-    let la = c3Linearize(prog, a, inout dummy, inout stack)
-    defer {
-        (move la).free()
-    }
-    if sliceHasU32(la.asSlice(), b) {
-        return true
-    }
-    let lb = c3Linearize(prog, b, inout dummy, inout stack)
-    defer {
-        (move lb).free()
-    }
-    return sliceHasU32(lb.asSlice(), a)
-}
-
 export func diagOnceName(
     prog: SemaProgram,
     ownerIdx: u32,
@@ -339,49 +317,47 @@ export func fieldNameInItem(prog: SemaProgram, itemIdx: u32, nameSym: u32, start
     return false
 }
 
-export func expandMixinsAndExtends(
+func forwardFieldConforms(prog: SemaProgram, itemIdx: u32, ifaceItem: u32): bool {
+    if itemIdx == ifaceItem {
+        return true
+    }
+    if itemIdx == NONE_ITEM || itemIdx.toUsize() >= prog.items.len() {
+        return false
+    }
+    const modIdx = prog.items.asSlice()[itemIdx.toUsize()].modIdx
+    const owners = prog.conformOwner.asSlice()
+    const ifaces = prog.conformIface.asSlice()
+    for i in 0..owners.len {
+        if owners[i] == itemIdx && i < ifaces.len {
+            const tgt = findTypeItem(prog, modIdx, ifaces[i])
+            if tgt == ifaceItem {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+export func expandForwardsAndExtends(
     inout prog: SemaProgram,
     inout interner: Interner,
     inout diags: List<SemaDiag>
 ) uses { Alloc.Heap } {
-    if prog.usesOwner.len() == 0 {
-        let hasMxExt = false
-        let hasDefaultIface = false
-        for i in 0..prog.items.len() {
-            let kit = prog.items.asSlice()[i]
-            if kit.kind == HirItemKind.Mixin || kit.kind == HirItemKind.Extend {
-                hasMxExt = true
-            }
-            if kit.kind == HirItemKind.Func && kit.hasBody && kit.ownerItemIdx != NONE_ITEM && kit.ownerItemIdx.toUsize() < prog.items.len() && prog.items.asSlice()[kit.ownerItemIdx.toUsize()].kind == HirItemKind.Interface {
-                hasDefaultIface = true
-            }
+    const origCount = prog.items.len()
+    let needWork = prog.fwdOwner.len() > 0
+    for i in 0..origCount {
+        const kit = prog.items.asSlice()[i]
+        if kit.kind == HirItemKind.Extend {
+            needWork = true
         }
-        if !hasMxExt && !hasDefaultIface {
-            return
+        if kit.kind == HirItemKind.Func && kit.hasBody && kit.ownerItemIdx != NONE_ITEM && kit.ownerItemIdx.toUsize() < prog.items.len() && prog.items.asSlice()[kit.ownerItemIdx.toUsize()].kind == HirItemKind.Interface {
+            needWork = true
         }
     }
-    let origCount = prog.items.len()
-    let uo = prog.usesOwner.asSlice()
-    let us = prog.usesTargetSym.asSlice()
-    for i in 0..uo.len {
-        if i >= us.len {
-            break
-        }
-        let owner = uo[i]
-        if owner.toUsize() >= prog.items.len() {
-            continue
-        }
-        let oit = prog.items.asSlice()[owner.toUsize()]
-        if findTypeItem(prog, oit.modIdx, us[i]) == NONE_ITEM {
-            diags.push(SemaDiag { msgSym: 0,
-                    kind: .UnresolvedImport,
-                    modSym: modSymOfItem(prog, oit),
-                    subjectSym: us[i],
-                    tokStart: oit.tokStart
-                    tokLen: 0,
-                })
-        }
+    if !needWork {
+        return
     }
+    // 1. `extend T implements I { ... }` keeps its orphan-safe adapter path.
     for ei in 0..origCount {
         let eit = prog.items.asSlice()[ei]
         if eit.kind != HirItemKind.Extend {
@@ -441,7 +417,7 @@ export func expandMixinsAndExtends(
         for j in 0..origCount {
             let jt = prog.items.asSlice()[j]
             if jt.ownerItemIdx == ei.toU32() && jt.kind == HirItemKind.Func {
-                let _ = prog.items.set(j, itemWithOwnerBody(jt, target, tit.modIdx, eit.modIdx))
+                const _ = prog.items.set(j, itemWithOwnerBody(jt, target, tit.modIdx, eit.modIdx))
             }
         }
         for i in 0..itl.len {
@@ -451,237 +427,190 @@ export func expandMixinsAndExtends(
             }
         }
     }
-    let oldStarts = List<u32>.withCapacity(origCount)
-    defer {
-        (move oldStarts).free()
-    }
-    let oldCounts = List<u32>.withCapacity(origCount)
-    defer {
-        (move oldCounts).free()
-    }
-    let oldOwnStarts = List<u32>.withCapacity(origCount)
-    defer {
-        (move oldOwnStarts).free()
-    }
-    for i in 0..origCount {
-        let it2 = prog.items.asSlice()[i]
-        oldStarts.push(it2.fieldStart.toU32())
-        oldCounts.push(it2.fieldCount.toU32())
-        oldOwnStarts.push(it2.ownFieldStart.toU32())
-    }
-    for oi in 0..origCount {
-        let oit2 = prog.items.asSlice()[oi]
-        if oit2.kind != HirItemKind.Class && oit2.kind != HirItemKind.LinearClass && oit2.kind != HirItemKind.Mixin {
-            continue
-        }
-        let dummy = List<SemaDiag>.new()
-        let stack = List<u32>.new()
-        let lin = c3Linearize(prog, oi.toU32(), inout dummy, inout stack)
-        (move dummy).free()
-        (move stack).free()
-        let reported = List<u32>.new()
-        let lsl = lin.asSlice()
-        for ai in 0..lsl.len {
-            let a = lsl[ai]
-            let ast = oldStarts.asSlice()[a.toUsize()].toUsize()
-            let aen = ast + oldCounts.asSlice()[a.toUsize()].toUsize()
-            for bi in ai + 1..lsl.len {
-                let b = lsl[bi]
-                if a == b || mixinRelated(prog, a, b) {
-                    continue
-                }
-                let fl = prog.fields.asSlice()
-                for f in ast..aen {
-                    if f < fl.len && fl[f].nameSym != 0 && fieldNameInItem(prog, b, fl[f].nameSym, oldStarts.asSlice(), oldCounts.asSlice()) {
-                        diagOnceName(prog, oi.toU32(), fl[f].nameSym, inout reported, .MixinMemberConflict, inout diags)
-                    }
-                }
-                for mi in 0..origCount {
-                    let mit = prog.items.asSlice()[mi]
-                    if mit.ownerItemIdx != a || mit.kind != HirItemKind.Func {
-                        continue
-                    }
-                    if hasDirectMethod(prog, b, mit.nameSym, origCount) && !hasDirectMethod(prog, oi.toU32(), mit.nameSym, origCount) {
-                        diagOnceName(prog, oi.toU32(), mit.nameSym, inout reported, .MixinMemberConflict, inout diags)
-                    }
-                }
-            }
-        }
-        (move reported).free()
-        (move lin).free()
-    }
-    // Append every owner's mixin fields (copies of the originals) at the end,
-    // then permute in place. A local List<SemaField> trips an old-compiler
-    // lowering bug (invalid arena index in the emitted KBC), so the rebuild
-    // moves elements with a single struct temporary instead.
-    let appendStart = List<u32>.withCapacity(origCount)
-    defer {
-        (move appendStart).free()
-    }
-    for oi in 0..origCount {
-        appendStart.push(prog.fields.len().toU32())
-        let oit3 = prog.items.asSlice()[oi]
-        if oit3.kind == HirItemKind.Class || oit3.kind == HirItemKind.LinearClass || oit3.kind == HirItemKind.Mixin {
-            let dummy2 = List<SemaDiag>.new()
-            let stack2 = List<u32>.new()
-            let lin2 = c3Linearize(prog, oi.toU32(), inout dummy2, inout stack2)
-            (move dummy2).free()
-            (move stack2).free()
-            let lsl2 = lin2.asSlice()
-            for li in 0..lsl2.len {
-                let m = lsl2[li]
-                if m == oi.toU32() {
-                    continue
-                }
-                let mst = oldStarts.asSlice()[m.toUsize()].toUsize()
-                let men = mst + oldCounts.asSlice()[m.toUsize()].toUsize()
-                for f in mst..men {
-                    if f < prog.fields.len() {
-                        let fv = prog.fields.asSlice()[f]
-                        prog.fields.push(fv)
-                    }
-                }
-            }
-            (move lin2).free()
-        }
-    }
-    let totalFields = prog.fields.len()
-    let srcOf = List<u32>.withCapacity(totalFields)
-    defer {
-        (move srcOf).free()
-    }
-    for i in 0..totalFields {
-        srcOf.push(i.toU32())
-    }
-    let newCursor: usize = 0
-    for oi in 0..origCount {
-        let ost = oldStarts.asSlice()[oi].toUsize()
-        let ocnt = oldCounts.asSlice()[oi].toUsize()
-        let appStart = appendStart.asSlice()[oi].toUsize()
-        let appEnd = if oi + 1 < origCount {
-            appendStart.asSlice()[oi + 1].toUsize()
-        } else {
-            totalFields
-        }
-        let appCount = appEnd - appStart
-        for k in 0..ocnt {
-            let _ = srcOf.set(newCursor + k, (ost + k).toU32())
-        }
-        for k in 0..appCount {
-            let _ = srcOf.set(newCursor + ocnt + k, (appStart + k).toU32())
-        }
-        let cur = prog.items.asSlice()[oi]
-        cur.fieldStart = newCursor
-        cur.fieldCount = ocnt + appCount
-        if cur.superItemIdx != NO_ITEM && oldOwnStarts.asSlice()[oi].toUsize() >= ost {
-            cur.ownFieldStart = (newCursor + (oldOwnStarts.asSlice()[oi].toUsize() - ost)).toU32()
-        }
-        let _ = prog.items.set(oi, cur)
-        newCursor += ocnt + appCount
-    }
-    let visited = List<u8>.withCapacity(totalFields)
-    defer {
-        (move visited).free()
-    }
-    for i in 0..totalFields {
-        visited.push(0)
-    }
-    for i in 0..totalFields {
-        if visited.asSlice()[i] != 0 {
-            continue
-        }
-        let temp = prog.fields.asSlice()[i]
-        let curPos: usize = i
-        loop {
-            let s = srcOf.asSlice()[curPos].toUsize()
-            let _ = visited.set(curPos, 1)
-            if s == i {
-                let _ = prog.fields.set(curPos, temp)
-                break
-            }
-            let nextVal = prog.fields.asSlice()[s]
-            let _ = prog.fields.set(curPos, nextVal)
-            curPos = s
-        }
-    }
-    for oi in 0..origCount {
-        let oit4 = prog.items.asSlice()[oi]
-        if oit4.kind != HirItemKind.Class && oit4.kind != HirItemKind.LinearClass && oit4.kind != HirItemKind.Mixin {
-            continue
-        }
-        let dummy3 = List<SemaDiag>.new()
-        let stack3 = List<u32>.new()
-        let lin3 = c3Linearize(prog, oi.toU32(), inout dummy3, inout stack3)
-        (move dummy3).free()
-        (move stack3).free()
-        let lsl3 = lin3.asSlice()
-        let ro = prog.reqOwner.asSlice()
-        let rs = prog.reqIfaceSym.asSlice()
-        for li in 0..lsl3.len {
-            let m = lsl3[li]
-            for i in 0..ro.len {
-                if ro[i] == m && i < rs.len && !conformPairExists(prog, oi.toU32(), rs[i]) {
-                    prog.conformOwner.push(oi.toU32())
-                    prog.conformIface.push(rs[i])
-                }
-            }
-        }
-        for li in 0..lsl3.len {
-            let m = lsl3[li]
-            let mit2 = prog.items.asSlice()[m.toUsize()]
-            for ji in 0..origCount {
-                let jt2 = prog.items.asSlice()[ji]
-                if jt2.ownerItemIdx != m || jt2.kind != HirItemKind.Func {
-                    continue
-                }
-                let conflicted = false
-                for qi in 0..lsl3.len {
-                    let q = lsl3[qi]
-                    if q != m && !mixinRelated(prog, m, q) && hasDirectMethod(prog, q, jt2.nameSym, origCount) && !hasDirectMethod(prog, oi.toU32(), jt2.nameSym, origCount) {
-                        conflicted = true
-                    }
-                }
-                if !conflicted && !hasMethodNow(prog, oi.toU32(), jt2.nameSym) {
-                    prog.items.push(itemWithOwnerBody(jt2, oi.toU32(), oit4.modIdx, mit2.modIdx))
-                }
-                if jt2.fnFlags == 0 {
-                    let buf = StrBuf.new()
-                    buf.pushStr("__mixin_")
-                    buf.pushStr(interner.resolve(mit2.nameSym))
-                    buf.pushStr("__")
-                    buf.pushStr(interner.resolve(jt2.nameSym))
-                    let synth = itemWithOwnerBody(jt2, oi.toU32(), oit4.modIdx, mit2.modIdx)
-                    synth.nameSym = interner.intern(buf.asStr())
-                    (move buf).free()
-                    let synthIdx = prog.items.len().toU32()
-                    prog.items.push(synth)
-                    prog.mixinImplOwner.push(oi.toU32())
-                    prog.mixinImplMixin.push(m)
-                    prog.mixinImplMethodSym.push(jt2.nameSym)
-                    prog.mixinImplItem.push(synthIdx)
-                }
-            }
-        }
-        (move lin3).free()
-    }
-    let pairCount = prog.conformOwner.len()
-    for pi in 0..pairCount {
-        let owner = prog.conformOwner.asSlice()[pi]
-        let ifaceSym = prog.conformIface.asSlice()[pi]
+    // 2. `field: T forward I1, I2` expansion (RFC-0004 ?4.4(2), rules 1-5).
+    const fwdCount = prog.fwdOwner.len()
+    for fi in 0..fwdCount {
+        const owner = prog.fwdOwner.asSlice()[fi]
+        const fieldSym = prog.fwdFieldNameSym.asSlice()[fi]
+        const ifaceSym = prog.fwdIfaceSym.asSlice()[fi]
+        const tokStart = prog.fwdTokStart.asSlice()[fi]
         if owner.toUsize() >= prog.items.len() {
             continue
         }
-        let oit5 = prog.items.asSlice()[owner.toUsize()]
-        let iface = findTypeItem(prog, oit5.modIdx, ifaceSym)
+        const oit = prog.items.asSlice()[owner.toUsize()]
+        if ifaceSym == 0 {
+            diags.push(SemaDiag { msgSym: 0,
+                    kind: .ForwardWithoutInterface,
+                    modSym: modSymOfItem(prog, oit),
+                    subjectSym: fieldSym,
+                    tokStart,
+                    tokLen: 0,
+                })
+            continue
+        }
+        const ifaceItem = findTypeItem(prog, oit.modIdx, ifaceSym)
+        if ifaceItem == NONE_ITEM {
+            diags.push(SemaDiag { msgSym: 0,
+                    kind: .TypeMismatch,
+                    modSym: modSymOfItem(prog, oit),
+                    subjectSym: fieldSym,
+                    tokStart,
+                    tokLen: 0,
+                })
+            continue
+        }
+        const iit = prog.items.asSlice()[ifaceItem.toUsize()]
+        if iit.kind != HirItemKind.Interface {
+            diags.push(SemaDiag { msgSym: 0,
+                    kind: .TypeMismatch,
+                    modSym: modSymOfItem(prog, oit),
+                    subjectSym: fieldSym,
+                    tokStart,
+                    tokLen: 0,
+                })
+            continue
+        }
+        let fldIdx = NONE_ITEM
+        const fend = if oit.fieldStart + oit.fieldCount > prog.fields.len() {
+            prog.fields.len()
+        } else {
+            oit.fieldStart + oit.fieldCount
+        }
+        for fj in oit.fieldStart..fend {
+            if prog.fields.asSlice()[fj].nameSym == fieldSym {
+                fldIdx = fj.toU32()
+            }
+        }
+        if fldIdx == NONE_ITEM {
+            continue
+        }
+        let hasSelf = false
+        let hasMove = false
+        let hasConflict = false
+        for mi in 0..prog.items.len() {
+            const mit = prog.items.asSlice()[mi]
+            if mit.ownerItemIdx != ifaceItem || mit.kind != HirItemKind.Func {
+                continue
+            }
+            if (mit.fnFlags & FN_SELF_SIG) != 0 {
+                hasSelf = true
+            }
+            if mit.recvMode == ParamMode.Move {
+                hasMove = true
+            }
+            for oi in 0..prog.items.len() {
+                const oitm = prog.items.asSlice()[oi]
+                if oitm.ownerItemIdx == owner && oitm.kind == HirItemKind.Func && oitm.nameSym == mit.nameSym {
+                    hasConflict = true
+                }
+            }
+        }
+        let pairBad = false
+        if hasSelf {
+            diags.push(SemaDiag { msgSym: 0,
+                    kind: .ForwardSelfMethod,
+                    modSym: modSymOfItem(prog, oit),
+                    subjectSym: fieldSym,
+                    tokStart,
+                    tokLen: 0,
+                })
+            pairBad = true
+        }
+        if hasMove {
+            diags.push(SemaDiag { msgSym: 0,
+                    kind: .ForwardMoveThis,
+                    modSym: modSymOfItem(prog, oit),
+                    subjectSym: fieldSym,
+                    tokStart,
+                    tokLen: 0,
+                })
+            pairBad = true
+        }
+        if hasConflict {
+            diags.push(SemaDiag { msgSym: 0,
+                    kind: .ForwardPartialOverride,
+                    modSym: modSymOfItem(prog, oit),
+                    subjectSym: fieldSym,
+                    tokStart,
+                    tokLen: 0,
+                })
+            pairBad = true
+        }
+        if pairBad {
+            continue
+        }
+        const fty = prog.fields.asSlice()[fldIdx.toUsize()].tyId
+        let fItem = NONE_ITEM
+        if fty != TY_NONE && fty != TY_UNKNOWN {
+            const fn0 = prog.pool.get(fty)
+            if fn0.kind == .Aggregate || fn0.kind == .GenericApp || fn0.kind == .Enum {
+                fItem = fn0.data
+            }
+        }
+        if fItem == NONE_ITEM || !forwardFieldConforms(prog, fItem, ifaceItem) {
+            diags.push(SemaDiag { msgSym: 0,
+                    kind: .InterfaceMethodMissing,
+                    modSym: modSymOfItem(prog, oit),
+                    subjectSym: fieldSym,
+                    tokStart,
+                    tokLen: 0,
+                })
+            continue
+        }
+        if !conformPairExists(prog, owner, ifaceSym) {
+            prog.conformOwner.push(owner)
+            prog.conformIface.push(ifaceSym)
+        }
+        const rel = fldIdx - oit.fieldStart
+        const ifaceCount = prog.items.len()
+        for mi in 0..ifaceCount {
+            const mit = prog.items.asSlice()[mi]
+            if mit.ownerItemIdx != ifaceItem || mit.kind != HirItemKind.Func {
+                continue
+            }
+            let synth = itemWithOwnerBody(mit, owner, oit.modIdx, iit.modIdx)
+            synth.nameSym = mit.nameSym
+            synth.vis = oit.vis
+            synth.hasBody = false
+            synth.bodyModIdx = NONE_ITEM
+            let bit: u64 = 0
+            if rel < 64 {
+                bit = 1.toU64() << rel.toU64()
+            }
+            const wm = if mit.recvMode == ParamMode.Inout {
+                bit
+            } else {
+                0
+            }
+            synth = itemWithProj(synth, bit != 0, bit, wm)
+            const synthIdx = prog.items.len().toU32()
+            prog.items.push(synth)
+            prog.fwdImplOwner.push(owner)
+            prog.fwdImplIface.push(ifaceItem)
+            prog.fwdImplMethodSym.push(mit.nameSym)
+            prog.fwdImplFieldIdx.push(fldIdx)
+            prog.fwdImplItem.push(synthIdx)
+        }
+    }
+    // 3. Default interface methods materialize onto conforming owners.
+    const pairCount = prog.conformOwner.len()
+    for pi in 0..pairCount {
+        const owner = prog.conformOwner.asSlice()[pi]
+        const ifaceSym = prog.conformIface.asSlice()[pi]
+        if owner.toUsize() >= prog.items.len() {
+            continue
+        }
+        const oit5 = prog.items.asSlice()[owner.toUsize()]
+        const iface = findTypeItem(prog, oit5.modIdx, ifaceSym)
         if iface == NONE_ITEM {
             continue
         }
-        let iit2 = prog.items.asSlice()[iface.toUsize()]
+        const iit2 = prog.items.asSlice()[iface.toUsize()]
         if iit2.kind != HirItemKind.Interface {
             continue
         }
         for ii in 0..prog.items.len() {
-            let im = prog.items.asSlice()[ii]
+            const im = prog.items.asSlice()[ii]
             if im.ownerItemIdx != iface || im.kind != HirItemKind.Func || !im.hasBody {
                 continue
             }

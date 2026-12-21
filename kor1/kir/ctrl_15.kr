@@ -12,6 +12,7 @@ import kir.ctx {
 }
 import kir.ctx_eval {
     badE,
+    bindFind,
     bindPush,
     bindRestore,
     bindScope,
@@ -22,13 +23,20 @@ import kir.ctx_eval {
     KCH_SPAWN,
     KCH_CLOCK,
     KCH_RAND,
+    enumCommonCount,
+    enumCommonFieldIndex,
+    enumCommonTyIdAt,
     enumVariantBase,
     enumVariantFieldCount,
+    enumVariantPayloadIndexByName,
+    enumVariantPayloadTyId,
     enumVariantTag,
     externSigOf,
+    isTupleTy,
     scalarOf
 }
 import kir.ctx_types {
+    fieldCountOf,
     fieldTypeAt,
     findModuleFunc,
     findTypeItem,
@@ -101,6 +109,7 @@ import kir.emit_inst {
 }
 import kir.emit_mem { boolNot, callExtern, cmpOp }
 import kir.emit_str {
+    slotEVal,
     slotStoreE,
     stackSlot,
     storeSlotIdx,
@@ -108,7 +117,8 @@ import kir.emit_str {
 }
 import kir.mono { NONE_MONO }
 import kir.pat { Arm, Pat, collectPatternsNode }
-import kir.tymap { enumStructTyOf, unitBackingOf }
+import kir.ctrl_13 { zeroInitPlace }
+import kir.tymap { applySubst, enumStructTyOf, unitBackingOf }
 import kir.tymap_types { ensureMonoFreeFunc, ensureMonoType }
 import kir.tymap_generics { enumItemOfTy }
 import kir.tymap_extra { semaTyOfKir, typeKirFromToks }
@@ -142,7 +152,7 @@ import kir.ctrl_06 {
     ensureRetFlagImpl,
     exitCbWithSig
 }
-import kir.ctrl_07 { initCallInfo, labelSymOfNodeKir }
+import kir.ctrl_07 { initCallInfo, kirAggregateSourceImpl, labelSymOfNodeKir }
 import kir.ctrl_08 { loopContinue }
 import kir.ctrl_09 { runLoopBodyNode }
 import kir.ctrl_00 { storePolyFat }
@@ -612,7 +622,7 @@ export func lowerVarNode(
     let init = badE()
     if initId != NO_NODE {
         const savedHint = c.flow.declHint
-        if enumItemOfTy(c, annSema) != NO_ITEM {
+        if enumItemOfTy(c, annSema) != NO_ITEM || isTupleTy(c, annSema) {
             c.flow.declHint = annSema
         }
         init = hook.expr(
@@ -728,6 +738,101 @@ export func lowerVarNode(
     return badE()
 }
 
+export func lowerEnumBraceLitNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32,
+    enumItem: u32,
+    variantSym: u32,
+    mv: ModView, inout hook: poly<LowerHook>): EVal uses { Alloc.Heap, Env } {
+    const variant = enumVariantTag(c, enumItem, variantSym)
+    if variant == 0xFFFFFFFF {
+        return badE()
+    }
+    const vi = variant.toU32()
+    const structTy = enumStructTyOf(inout m, inout c, enumItem)
+    const base = stackSlot(inout m, inout c, structTy)
+    if base == NO_VAL {
+        return badE()
+    }
+    const fc = fieldCountOf(m, structTy)
+    let fi: u32 = 1
+    while fi < fc {
+        const fTyZ = fieldTypeAt(m, structTy, fi)
+        if fTyZ != NO_TY {
+            zeroInitPlace(inout m, inout c, fieldPtr(inout m, inout c, base, fi, true), fTyZ)
+        }
+        fi += 1
+    }
+    const tagPtr = fieldPtr(inout m, inout c, base, 0, true)
+    const tagTy = u8Of(c)
+    memStore(inout m, inout c, tagPtr, constInt(inout m, inout c, tagTy, vi.toU64(), 0))
+    let initId = firstChildOf(mv.nodes, nodeId)
+    while initId != NO_NODE {
+        if mv.nodes[initId.toUsize()].kind == NodeKind.StructFieldInit {
+            const initNode = mv.nodes[initId.toUsize()]
+            let fsym: u32 = 0
+            if initNode.firstTok < mv.toks.len {
+                fsym = mv.toks[initNode.firstTok].sym
+            }
+            let fIdx: u32 = 0xFFFFFFFF
+            let fSema: TyId = TY_NONE
+            const cIdx = enumCommonFieldIndex(c, enumItem, fsym)
+            if cIdx != 0xFFFFFFFF {
+                fIdx = cIdx
+                const rawC = enumCommonTyIdAt(c, enumItem, cIdx)
+                if rawC != TY_NONE {
+                    fSema = applySubst(inout c, rawC)
+                }
+            } else {
+                const ord = enumVariantPayloadIndexByName(c, enumItem, vi, fsym)
+                if ord != 0xFFFFFFFF {
+                    fIdx = enumVariantBase(c, enumItem, vi) + ord + 1
+                    const rawP = enumVariantPayloadTyId(c, enumItem, vi, ord)
+                    if rawP != TY_NONE {
+                        fSema = applySubst(inout c, rawP)
+                    }
+                }
+            }
+            if fIdx != 0xFFFFFFFF && fIdx < fc {
+                const fTy = fieldTypeAt(m, structTy, fIdx)
+                if fTy != NO_TY {
+                    const valId = firstChildOf(mv.nodes, initId)
+                    let fval = badE()
+                    if valId != NO_NODE {
+                        const savedHint = c.flow.declHint
+                        if fSema != TY_NONE {
+                            c.flow.declHint = fSema
+                        }
+                        fval = hook.expr(inout m, inout c, inout interner, valId, fTy, true, mv, inout hook)
+                        c.flow.declHint = savedHint
+                    } else {
+                        const bslot = bindFind(c, fsym)
+                        if bslot != NO_SLOT {
+                            fval = slotEVal(inout m, inout c, bslot, fsym)
+                        }
+                    }
+                    if fval.v != NO_VAL {
+                        const fp = fieldPtr(inout m, inout c, base, fIdx, true)
+                        if isAggregateKir(m, fTy) || typeTagOf(m, fTy) == KTY_ARRAY {
+                            const srcV = kirAggregateSourceImpl(inout m, inout c, inout interner, fval.v, fval.ty, fTy)
+                            if srcV != NO_VAL {
+                                copyAggregate(inout m, inout c, fp, srcV, fTy)
+                            }
+                        } else {
+                            memStore(inout m, inout c, fp, coerce(inout m, inout c, fval, fTy))
+                        }
+                        ownedDisarmSym(inout m, inout c, fval.sym)
+                    }
+                }
+            }
+        }
+        initId = nextSiblingOf(mv.nodes, initId)
+    }
+    return placeE(structTy, base, base, structTy, true)
+}
+
 export func lowerVariantConstructNode(
     inout m: KirModule,
     inout c: LCtx,
@@ -744,6 +849,14 @@ export func lowerVariantConstructNode(
     const base = stackSlot(inout m, inout c, structTy)
     if base == NO_VAL {
         return badE()
+    }
+    const commonCount = enumCommonCount(c, enumItem)
+    for ci in 0..commonCount {
+        const cfIdx = 1 + ci
+        const cfTy = fieldTypeAt(m, structTy, cfIdx)
+        if cfTy != NO_TY {
+            zeroInitPlace(inout m, inout c, fieldPtr(inout m, inout c, base, cfIdx, true), cfTy)
+        }
     }
     const tagPtr = fieldPtr(inout m, inout c, base, 0, true)
     const tagTy = u8Of(c)

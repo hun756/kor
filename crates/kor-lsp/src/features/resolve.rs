@@ -280,7 +280,7 @@ fn variant_target(
             fields: found
                 .fields
                 .iter()
-                .map(|field| format_type_ref(engine, field))
+                .map(|field| format_type_ref(engine, &field.ty))
                 .collect(),
         },
     })

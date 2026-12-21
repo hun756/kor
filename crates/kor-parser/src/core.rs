@@ -40,6 +40,7 @@ impl Parser<'_> {
                 self.extern_decl();
             }
             SyntaxKind::Func
+            | SyntaxKind::In
             | SyntaxKind::Inout
             | SyntaxKind::Move
             | SyntaxKind::Raw

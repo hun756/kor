@@ -27,14 +27,19 @@ import kir.ctx_eval {
     deferPop,
     deferPushNode,
     deferPushNodeBind,
+    enumCommonFieldIndex,
+    enumCommonTyIdAt,
     enumIsTagged,
     enumVariantTag,
     f32BitsFromF64,
-    f32Of
+    f32Of,
+    isTupleTy,
+    tupleElemAt
 }
 import kir.ctx_types {
     f64Bits,
     f64Of,
+    fieldCountOf,
     fieldTypeAt,
     findTypeItem,
     i32Of,
@@ -98,6 +103,7 @@ import kir.emit_inst {
     beginStateRegion,
     castPtr,
     constInt,
+    copyAggregate,
     endRegion,
     floatConst,
     gammaVoid,
@@ -116,7 +122,7 @@ import kir.emit_mem {
     callRet,
     cmpOp
 }
-import kir.emit_ops { coerce }
+import kir.emit_ops { coerce, memStore }
 import kir.emit_flow {
     emitTrap,
     ensureErrSlots,
@@ -134,10 +140,11 @@ import kir.emit_str {
     simdUnary,
     slotEVal,
     slotStoreE,
+    stackSlot,
     storeSlotIdx
 }
 import kir.mono { NONE_MONO }
-import kir.tymap { fieldTyKir, structTyOf }
+import kir.tymap { applySubst, fieldTyKir, structTyOf }
 import kir.tymap_generics { enumItemOfTy }
 import kir.tymap_mono { semaFieldTyOf }
 import kir.types {
@@ -180,6 +187,7 @@ import kir.ctrl_01 {
     binaryOpOf
 }
 import kir.ctrl_02 { catchBindSymOf }
+import kir.ctrl_03 { isSigTok }
 import kir.ctrl_05 { dotVariantResolve, emitDefers, emitIntLit }
 import kir.ctrl_06 {
     ensureRetFlagImpl,
@@ -190,6 +198,7 @@ import kir.ctrl_06 {
     exitCbWithSig,
     retFlag,
     retVal,
+    fieldMemberTok,
     fieldNameSym,
     findPropYieldItemKir
 }
@@ -227,8 +236,9 @@ import kir.ctrl_13 {
     lowerReturnStmtNode,
     lowerLogicNode
 }
-import kir.ctrl_14 { lowerStructLitNode, lowerUninitMethodNode }
+import kir.ctrl_14 { isTupleExprSpan, lowerStructLitNode, lowerTupleExprNode, lowerUninitMethodNode }
 import kir.ctrl_15 {
+    lowerEnumBraceLitNode,
     lowerVarNode,
     lowerVariantConstructNode,
     lowerWhileNode,
@@ -724,6 +734,43 @@ export func lowerExprNodeImpl(
             baseId,
             want,
             exprPos, mv, hook)
+        const mTok = fieldMemberTok(mv, nodeId, baseId)
+        const mIsInt = mTok != NO_VAL && mTok.toUsize() < mv.toks.len && mv.toks[mTok.toUsize()].kind == TokKind.IntLit
+        if mIsInt {
+            let aggTyT = cur.ty
+            if aggTyT != NO_TY && typeTagOf(m, aggTyT) == KTY_PTR {
+                aggTyT = pointeeOf(m, aggTyT)
+            }
+            if aggTyT != NO_TY && typeTagOf(m, aggTyT) == KTY_STRUCT {
+                const idxT = tokMagnitude(c, mTok.toUsize(), mv).toU32()
+                if idxT < fieldCountOf(m, aggTyT) {
+                    const basePtrT = if cur.ptr != NO_VAL {
+                        cur.ptr
+                    } else {
+                        cur.v
+                    }
+                    if basePtrT != NO_VAL {
+                        const fTyT = fieldTypeAt(m, aggTyT, idxT)
+                        let fsemaT: TyId = TY_NONE
+                        if cur.placeId != TY_NONE && cur.placeId.toUsize() < c.types.pool.nodes.len() {
+                            const subT = applySubst(inout c, cur.placeId)
+                            if isTupleTy(c, subT) {
+                                fsemaT = tupleElemAt(c, subT, idxT.toUsize())
+                            }
+                        }
+                        const fpT = fieldPtr(inout m, inout c, basePtrT, idxT, cur.placeMut)
+                        if fpT != NO_VAL && fTyT != NO_TY {
+                            if isAggregateKir(m, fTyT) || typeTagOf(m, fTyT) == KTY_ARRAY {
+                                return placeEId(fTyT, fpT, fpT, fTyT, cur.placeMut, fsemaT)
+                            }
+                            const loadedT = memLoad(inout m, inout c, fpT, fTyT)
+                            return placeEId(fTyT, loadedT, fpT, fTyT, cur.placeMut, fsemaT)
+                        }
+                    }
+                }
+            }
+            return badE()
+        }
         const mSym = fieldNameSym(mv, nodeId, baseId)
         if mSym != 0 && cur.v == NO_VAL && cur.sym != 0 {
             const ti = findTypeItem(c, cur.sym)
@@ -813,6 +860,27 @@ export func lowerExprNodeImpl(
                 cur.ptr
             } else {
                 cur.v
+            }
+            if pOwner0 != NO_ITEM && itemKindOf(c, pOwner0) == 2 {
+                const cIdx = enumCommonFieldIndex(c, pOwner0, mSym)
+                if cIdx != 0xFFFFFFFF && basePtr != NO_VAL {
+                    const fTyC = fieldTypeAt(m, aggTyM, cIdx)
+                    if fTyC != NO_TY {
+                        const fsemaRaw = enumCommonTyIdAt(c, pOwner0, cIdx)
+                        const fsemaC = if fsemaRaw != TY_NONE {
+                            applySubst(inout c, fsemaRaw)
+                        } else {
+                            TY_NONE
+                        }
+                        const fpC = fieldPtr(inout m, inout c, basePtr, cIdx, cur.placeMut)
+                        if isAggregateKir(m, fTyC) || typeTagOf(m, fTyC) == KTY_ARRAY {
+                            return placeEId(fTyC, fpC, fpC, fTyC, cur.placeMut, fsemaC)
+                        }
+                        const loadedC = memLoad(inout m, inout c, fpC, fTyC)
+                        return placeEId(fTyC, loadedC, fpC, fTyC, cur.placeMut, fsemaC)
+                    }
+                }
+                return withMember(cur, mSym)
             }
             const fIdx = fieldIndexOfStructTy(inout m, inout c, aggTyM, mSym, inout interner)
             if fIdx != 0xFFFFFFFF && basePtr != NO_VAL {
@@ -1263,6 +1331,39 @@ export func lowerExprNodeImpl(
             exprPos, mv, hook)
     }
     if kind == NodeKind.StructLitExpr {
+        const nLit = mv.nodes[nodeId.toUsize()]
+        if nLit.firstTok < mv.toks.len {
+            const litSym = mv.toks[nLit.firstTok].sym
+            const litEnum = findTypeItem(c, litSym)
+            if litEnum != NO_ITEM && itemKindOf(c, litEnum) == 2 {
+                let vsymLit: u32 = 0
+                let tj = nLit.firstTok + 1
+                const tstop = nLit.firstTok + nLit.tokCount
+                while tj < tstop && tj < mv.toks.len {
+                    if tokIs(mv.src, mv.toks, tj, ".") {
+                        let nk = tj + 1
+                        skipTrivia(mv.toks, inout nk)
+                        if nk < tstop && nk < mv.toks.len {
+                            vsymLit = mv.toks[nk].sym
+                        }
+                        break
+                    }
+                    if tokIs(mv.src, mv.toks, tj, "{") {
+                        break
+                    }
+                    tj += 1
+                }
+                if vsymLit != 0 && enumVariantTag(c, litEnum, vsymLit) != 0xFFFFFFFF {
+                    return lowerEnumBraceLitNode(
+                        inout m,
+                        inout c,
+                        inout interner,
+                        nodeId,
+                        litEnum,
+                        vsymLit, mv, hook)
+                }
+            }
+        }
         return lowerStructLitNode(
             inout m,
             inout c,
@@ -1536,6 +1637,9 @@ export func lowerExprNodeImpl(
             nodeId,
             want,
             exprPos, mv, hook)
+    }
+    if isTupleExprSpan(mv, nodeId) {
+        return lowerTupleExprNode(inout m, inout c, inout interner, nodeId, want, mv, hook)
     }
     return badE()
 }

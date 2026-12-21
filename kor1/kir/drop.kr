@@ -13,11 +13,18 @@ import kir.ctx_eval {
     bindRestore,
     bindScope,
     boolOf,
+    enumCommonCount,
+    enumCommonTyIdAt,
     enumVariantBase,
     enumVariantFieldCount,
+    enumVariantPayloadTyId,
     externSigOf,
+    isFieldTagAt,
+    isTupleTy,
     listPut,
-    scalarOf
+    scalarOf,
+    tupleElemAt,
+    tupleElemCount
 }
 import kir.ctx_types {
     fieldIndexByName,
@@ -184,19 +191,6 @@ func needsDropTyIdCore(inout m: KirModule, inout c: LCtx, inout interner: Intern
             }
             return false
         }
-        if it.kind == HirItemKind.SealedStruct {
-            const fend = if it.fieldStart + it.fieldCount > c.module.sfields.len {
-                c.module.sfields.len
-            } else {
-                it.fieldStart + it.fieldCount
-            }
-            for f in it.fieldStart..fend {
-                if c.module.sfields[f].nameSym == 0 && needsDropTyId(inout m, inout c, inout interner, c.module.sfields[f].tyId, depth + 1) {
-                    return true
-                }
-            }
-            return false
-        }
         return false
     }
     if n.kind == .Enum {
@@ -205,7 +199,7 @@ func needsDropTyIdCore(inout m: KirModule, inout c: LCtx, inout interner: Intern
             return false
         }
         const it = c.module.items[idx]
-        if it.kind != HirItemKind.SealedStruct {
+        if it.kind != HirItemKind.Enum {
             return false
         }
         const fend = if it.fieldStart + it.fieldCount > c.module.sfields.len {
@@ -214,7 +208,7 @@ func needsDropTyIdCore(inout m: KirModule, inout c: LCtx, inout interner: Intern
             it.fieldStart + it.fieldCount
         }
         for f in it.fieldStart..fend {
-            if c.module.sfields[f].nameSym == 0 && needsDropTyId(inout m, inout c, inout interner, c.module.sfields[f].tyId, depth + 1) {
+            if !isFieldTagAt(c, f) && needsDropTyId(inout m, inout c, inout interner, c.module.sfields[f].tyId, depth + 1) {
                 return true
             }
         }
@@ -222,6 +216,15 @@ func needsDropTyIdCore(inout m: KirModule, inout c: LCtx, inout interner: Intern
     }
     if n.kind == .Option || n.kind == .Array {
         return needsDropTyId(inout m, inout c, inout interner, n.inner, depth + 1)
+    }
+    if isTupleTy(c, sub) {
+        const cnt = tupleElemCount(c, sub)
+        for i in 0..cnt {
+            if needsDropTyId(inout m, inout c, inout interner, tupleElemAt(c, sub, i), depth + 1) {
+                return true
+            }
+        }
+        return false
     }
     if n.kind == .Poly && n.inlineCap > 0 {
         return true
@@ -274,6 +277,15 @@ func isPinnedTyIdCore(inout m: KirModule, inout c: LCtx, inout interner: Interne
     if n.kind == .Option || n.kind == .Array || n.kind == .Slice || n.kind == .Ptr {
         return isPinnedTyId(inout m, inout c, inout interner, n.inner, depth + 1)
     }
+    if isTupleTy(c, sub) {
+        const cnt = tupleElemCount(c, sub)
+        for i in 0..cnt {
+            if isPinnedTyId(inout m, inout c, inout interner, tupleElemAt(c, sub, i), depth + 1) {
+                return true
+            }
+        }
+        return false
+    }
     if n.kind == .Poly {
         return isPinnedTyId(inout m, inout c, inout interner, n.inner, depth + 1)
     }
@@ -316,7 +328,7 @@ func isPinnedTyIdCore(inout m: KirModule, inout c: LCtx, inout interner: Interne
             it.fieldStart + it.fieldCount
         }
         for f in it.fieldStart..fend {
-            if n.kind == .Enum && c.module.sfields[f].nameSym != 0 {
+            if n.kind == .Enum && isFieldTagAt(c, f) {
                 continue
             }
             const fty = dropFieldTy(inout c, c.module.sfields[f].tyId, gargs.asSlice())
@@ -355,6 +367,15 @@ func isLinearTyIdCore(inout m: KirModule, inout c: LCtx, inout interner: Interne
     }
     if n.kind == .Option || n.kind == .Array || n.kind == .Slice || n.kind == .Ptr {
         return isLinearTyId(inout m, inout c, inout interner, n.inner, depth + 1)
+    }
+    if isTupleTy(c, sub) {
+        const cnt = tupleElemCount(c, sub)
+        for i in 0..cnt {
+            if isLinearTyId(inout m, inout c, inout interner, tupleElemAt(c, sub, i), depth + 1) {
+                return true
+            }
+        }
+        return false
     }
     if n.kind == .Poly {
         return isLinearTyId(inout m, inout c, inout interner, n.inner, depth + 1)
@@ -398,7 +419,7 @@ func isLinearTyIdCore(inout m: KirModule, inout c: LCtx, inout interner: Interne
             it.fieldStart + it.fieldCount
         }
         for f in it.fieldStart..fend {
-            if n.kind == .Enum && c.module.sfields[f].nameSym != 0 {
+            if n.kind == .Enum && isFieldTagAt(c, f) {
                 continue
             }
             const fty = dropFieldTy(inout c, c.module.sfields[f].tyId, gargs.asSlice())
@@ -606,7 +627,7 @@ export func emitInlinePolyDropFrom(
     let i = startIdx.toUsize()
     while i < c.module.items.len {
         const it = c.module.items[i]
-        if (it.kind == HirItemKind.Class || it.kind == HirItemKind.SealedStruct) && inlinePolyImplMatches(c, i.toU32(), ifaceItem) {
+        if (it.kind == HirItemKind.Class || it.kind == HirItemKind.Enum) && inlinePolyImplMatches(c, i.toU32(), ifaceItem) {
             const cty = c.types.pool.intern(namedTy(.Aggregate, i.toU32()))
             if needsDropTyId(inout m, inout c, inout interner, cty, depth + 1) {
                 cand = i.toU32()
@@ -833,6 +854,19 @@ export func emitDropValue(
         )
         return
     }
+    if isTupleTy(c, sub) {
+        const cnt = tupleElemCount(c, sub)
+        let i = cnt
+        while i > 0 {
+            i -= 1
+            const elem = tupleElemAt(c, sub, i)
+            if isOwnedTyId(inout m, inout c, inout interner, elem) {
+                const fp = fieldPtr(inout m, inout c, ptr, i.toU32(), true)
+                emitDropValue(inout m, inout c, inout interner, fp, elem, depth + 1, true)
+            }
+        }
+        return
+    }
     if n.kind == .Aggregate || n.kind == .GenericApp {
         const item = n.data
         if item.toUsize() >= c.module.items.len {
@@ -860,50 +894,16 @@ export func emitDropValue(
             )
         }
         const itemKind = c.module.items[item.toUsize()].kind
-        if itemKind == HirItemKind.SealedStruct {
-            emitSealedDrop(
+        if itemKind == HirItemKind.Class {
+            emitDropMethod(
                 inout m,
                 inout c,
                 inout interner,
-                ptr,
                 item,
                 ownerMono,
                 gargs.asSlice(),
-                depth
+                ptr
             )
-            return
-        }
-        if itemKind == HirItemKind.Class {
-            let dItem: u32 = item
-            let dHops: usize = 0
-            while dItem != NO_ITEM && dItem.toUsize() < c.module.items.len && dHops < 64 {
-                let dMono = if dItem == item {
-                    ownerMono
-                } else {
-                    NONE_MONO
-                }
-                let curPtr = ptr
-                if dItem != item {
-                    let mitD = methodItemOf(c, dItem, interner.intern("__destroy"))
-                    if mitD != NO_ITEM {
-                        let dThisTy = thisOf(c, mitD)
-                        if dThisTy != NO_TY {
-                            curPtr = castPtr(inout m, inout c, ptr, dThisTy)
-                        }
-                    }
-                }
-                emitDropMethod(
-                    inout m,
-                    inout c,
-                    inout interner,
-                    dItem,
-                    dMono,
-                    gargs.asSlice(),
-                    curPtr
-                )
-                dItem = c.module.items[dItem.toUsize()].superItemIdx
-                dHops += 1
-            }
         }
         // Sprint 41: free the hidden actor mutex of an isolated class
         // after the user destroy chain, before field drops.
@@ -951,7 +951,7 @@ export func emitDropValue(
     }
     if n.kind == .Enum {
         const item = n.data
-        if item.toUsize() < c.module.items.len && c.module.items[item.toUsize()].kind == HirItemKind.SealedStruct {
+        if item.toUsize() < c.module.items.len && c.module.items[item.toUsize()].kind == HirItemKind.Enum {
             let emptyArgs = List<TyId>.new()
             defer {
                 (move emptyArgs).free()
@@ -1057,6 +1057,18 @@ func emitSealedDrop(
         args,
         depth
     )
+    // Common fields are variant-independent: drop them once, LIFO after the
+    // active variant's payload.
+    const commonCount = enumCommonCount(c, item)
+    let ci = commonCount
+    while ci > 0 {
+        ci -= 1
+        const fty = dropFieldTy(inout c, enumCommonTyIdAt(c, item, 1 + ci), args)
+        if isOwnedTyId(inout m, inout c, inout interner, fty) {
+            const fp = fieldPtr(inout m, inout c, ptr, 1 + ci, true)
+            emitDropValue(inout m, inout c, inout interner, fp, fty, depth + 1, true)
+        }
+    }
 }
 // Drops only the active variant's RAII payloads: a chain of gammaVoid
 // branches on the tag, one per variant that carries a needs-drop payload.
@@ -1077,7 +1089,7 @@ func emitSealedFrom(
     let seen: u32 = 0
     let found = false
     for f in it.fieldStart..fieldSpanEnd(c, item) {
-        if c.module.sfields[f].nameSym != 0 {
+        if isFieldTagAt(c, f) {
             if seen == vi {
                 found = true
                 break
@@ -1174,30 +1186,7 @@ func fieldSpanEnd(c: LCtx, itemIdx: u32): usize {
     }
 }
 func payloadSemaTy(c: LCtx, itemIdx: u32, vi: u32, pi: u32): TyId {
-    const it = c.module.items[itemIdx.toUsize()]
-    let seen: u32 = 0
-    let inVar = false
-    let unnamed: u32 = 0
-    for f in it.fieldStart..fieldSpanEnd(c, itemIdx) {
-        const fld = c.module.sfields[f]
-        if fld.nameSym != 0 {
-            if inVar {
-                break
-            }
-            if seen == vi {
-                inVar = true
-            }
-            seen += 1
-            continue
-        }
-        if inVar {
-            if unnamed == pi {
-                return fld.tyId
-            }
-            unnamed += 1
-        }
-    }
-    return TY_NONE
+    return enumVariantPayloadTyId(c, itemIdx, vi, pi)
 }
 export func emitConditionalDrop(
     inout m: KirModule,

@@ -2,6 +2,14 @@ module kir.capability
 
 import hir.types { HirItemKind, MOD_PINNED }
 import kir.ctx { LCtx, NO_ITEM }
+import kir.ctx_eval {
+    isFieldCommonAt,
+    isFieldPayloadAt,
+    isFieldTagAt,
+    isTupleTy,
+    tupleElemAt,
+    tupleElemCount
+}
 import kir.ctx_lookup { methodItemOf }
 import kir.mono { substTy }
 import kir.tymap { applySubst }
@@ -19,16 +27,10 @@ import std.interner { Interner }
 import std.list { List }
 
 export func hasDropLikeKir(c: LCtx, itemIdx: u32, destroySym: u32): bool {
-    let cur: u32 = itemIdx
-    let hops: usize = 0
-    while cur != NO_ITEM && cur.toUsize() < c.module.items.len && hops < 64 {
-        if methodItemOf(c, cur, destroySym) != NO_ITEM {
-            return true
-        }
-        cur = c.module.items[cur.toUsize()].superItemIdx
-        hops += 1
+    if itemIdx == NO_ITEM || itemIdx.toUsize() >= c.module.items.len {
+        return false
     }
-    return false
+    return methodItemOf(c, itemIdx, destroySym) != NO_ITEM
 }
 
 export func dropFieldTy(inout c: LCtx, declTy: TyId, subst: TyId[]): TyId uses { Alloc.Heap } {
@@ -131,6 +133,19 @@ func kcapSizeAlign(inout c: LCtx, id: TyId, subst: TyId[], depth: u32): KCapLayo
         }
         return KCapLayout { size: il.size * len, align: align }
     }
+    if isTupleTy(c, sub) {
+        const cnt = tupleElemCount(c, sub)
+        let offset: u32 = 0
+        let maxAlign: u32 = 1
+        for i in 0..cnt {
+            const fl = kcapSizeAlign(inout c, tupleElemAt(c, sub, i), subst, depth + 1)
+            offset = kcapAlignUp(offset, fl.align) + fl.size
+            if fl.align > maxAlign {
+                maxAlign = fl.align
+            }
+        }
+        return KCapLayout { size: kcapAlignUp(offset, maxAlign), align: maxAlign }
+    }
     if n.kind == .GenericApp {
         if kcapIsSimdApp(c, n) {
             return KCapLayout { size: 16, align: 16 }
@@ -155,28 +170,35 @@ func kcapItemLayout(inout c: LCtx, itemIdx: u32, subst: TyId[], depth: u32): KCa
         return KCapLayout { size: 0, align: 1 }
     }
     const it = c.module.items[itemIdx.toUsize()]
-    if it.kind == .Enum || it.kind == .SealedStruct {
-        let hasPayload = false
+    if it.kind == .Enum {
+        let hasFields = false
         for f in it.fieldStart..kcapFieldEnd(c, it) {
-            if c.module.sfields[f].nameSym == 0 {
-                hasPayload = true
+            if isFieldPayloadAt(c, f) || isFieldCommonAt(c, f) {
+                hasFields = true
             }
         }
-        if !hasPayload {
+        if !hasFields {
             return KCapLayout { size: 1, align: 1 }
         }
         let offset: u32 = 1
         let maxAlign: u32 = 1
-        for f in it.fieldStart..kcapFieldEnd(c, it) {
-            const fld = c.module.sfields[f]
-            if fld.nameSym != 0 {
-                continue
-            }
-            const fty = dropFieldTy(inout c, fld.tyId, subst)
-            const fl = kcapSizeAlign(inout c, fty, subst, depth + 1)
-            offset = kcapAlignUp(offset, fl.align) + fl.size
-            if fl.align > maxAlign {
-                maxAlign = fl.align
+        for phase in 0..2 {
+            for f in it.fieldStart..kcapFieldEnd(c, it) {
+                const isPhase = if phase == 0 {
+                    isFieldCommonAt(c, f)
+                } else {
+                    isFieldPayloadAt(c, f)
+                }
+                if !isPhase {
+                    continue
+                }
+                const fld = c.module.sfields[f]
+                const fty = dropFieldTy(inout c, fld.tyId, subst)
+                const fl = kcapSizeAlign(inout c, fty, subst, depth + 1)
+                offset = kcapAlignUp(offset, fl.align) + fl.size
+                if fl.align > maxAlign {
+                    maxAlign = fl.align
+                }
             }
         }
         return KCapLayout { size: kcapAlignUp(offset, maxAlign), align: maxAlign }
@@ -263,7 +285,7 @@ func kcapStructPadding(inout c: LCtx, itemIdx: u32, subst: TyId[]): u32 uses { A
         return 0
     }
     const it = c.module.items[itemIdx.toUsize()]
-    if it.kind == .Enum || it.kind == .SealedStruct || it.layoutKind == LAYOUT_BITFIELD {
+    if it.kind == .Enum || it.layoutKind == LAYOUT_BITFIELD {
         return 0
     }
     const lay = kcapItemLayout(inout c, itemIdx, subst, 0)
@@ -303,6 +325,15 @@ func kcapTrivialSub(inout c: LCtx, inout interner: Interner, id: TyId, subst: Ty
     if n.kind == .Array || n.kind == .Option {
         return kcapTrivialSub(inout c, inout interner, n.inner, subst, depth + 1)
     }
+    if isTupleTy(c, sub) {
+        const cnt = tupleElemCount(c, sub)
+        for i in 0..cnt {
+            if !kcapTrivialSub(inout c, inout interner, tupleElemAt(c, sub, i), subst, depth + 1) {
+                return false
+            }
+        }
+        return true
+    }
     if n.kind == .GenericApp {
         if kcapIsSimdApp(c, n) {
             return true
@@ -333,7 +364,7 @@ func kcapTrivialItem(inout c: LCtx, inout interner: Interner, itemIdx: u32, subs
     if (it.classMods & MOD_PINNED) != 0 {
         return false
     }
-    if it.kind != .Struct && it.kind != .ViewStruct && it.kind != .SealedStruct && it.kind != .Enum {
+    if it.kind != .Struct && it.kind != .ViewStruct && it.kind != .Enum {
         return false
     }
     if hasDropLikeKir(c, itemIdx, interner.intern("__destroy")) {
@@ -341,7 +372,7 @@ func kcapTrivialItem(inout c: LCtx, inout interner: Interner, itemIdx: u32, subs
     }
     for f in it.fieldStart..kcapFieldEnd(c, it) {
         const fld = c.module.sfields[f]
-        if (it.kind == .Enum || it.kind == .SealedStruct) && fld.nameSym != 0 {
+        if it.kind == .Enum && isFieldTagAt(c, f) {
             continue
         }
         if fld.tyId == TY_UNKNOWN || fld.tyId == TY_NONE {
@@ -382,6 +413,15 @@ func kcapZeroableSub(inout c: LCtx, inout interner: Interner, id: TyId, subst: T
     if n.kind == .Option {
         return kcapTrivialSub(inout c, inout interner, n.inner, subst, depth + 1)
     }
+    if isTupleTy(c, sub) {
+        const cnt = tupleElemCount(c, sub)
+        for i in 0..cnt {
+            if !kcapZeroableSub(inout c, inout interner, tupleElemAt(c, sub, i), subst, depth + 1) {
+                return false
+            }
+        }
+        return true
+    }
     if n.kind == .GenericApp {
         if kcapIsSimdApp(c, n) {
             return true
@@ -406,22 +446,27 @@ func kcapZeroableItem(inout c: LCtx, inout interner: Interner, itemIdx: u32, sub
         return false
     }
     const it = c.module.items[itemIdx.toUsize()]
-    if it.kind == .Class || it.kind == .LinearClass || it.kind == .Interface || it.kind == .Mixin {
+    if it.kind == .Class || it.kind == .LinearClass || it.kind == .Interface {
         return false
     }
-    if it.kind == .Enum || it.kind == .SealedStruct {
+    if it.kind == .Enum {
         let foundZero = false
-        let inZero = false
+        let zeroVar: i32 = -1
+        let curVar: i32 = -1
         for f in it.fieldStart..kcapFieldEnd(c, it) {
             const fld = c.module.sfields[f]
-            if fld.nameSym != 0 {
+            if isFieldTagAt(c, f) {
+                curVar += 1
                 if fld.hasDiscr && fld.discrValue == 0 {
                     foundZero = true
-                    inZero = true
-                } else {
-                    inZero = false
+                    zeroVar = curVar
                 }
-            } else if inZero && fld.tyId != TY_UNKNOWN && fld.tyId != TY_NONE {
+                continue
+            }
+            if fld.tyId == TY_UNKNOWN || fld.tyId == TY_NONE {
+                continue
+            }
+            if isFieldCommonAt(c, f) || (isFieldPayloadAt(c, f) && foundZero && curVar == zeroVar) {
                 const fty = dropFieldTy(inout c, fld.tyId, subst)
                 if !kcapZeroableSub(inout c, inout interner, fty, subst, depth + 1) {
                     return false
@@ -472,6 +517,15 @@ func kcapPodSub(inout c: LCtx, inout interner: Interner, id: TyId, subst: TyId[]
     }
     if n.kind == .Array {
         return kcapPodSub(inout c, inout interner, n.inner, subst, depth + 1)
+    }
+    if isTupleTy(c, sub) {
+        const cnt = tupleElemCount(c, sub)
+        for i in 0..cnt {
+            if !kcapPodSub(inout c, inout interner, tupleElemAt(c, sub, i), subst, depth + 1) {
+                return false
+            }
+        }
+        return true
     }
     if n.kind == .GenericApp {
         if kcapIsSimdApp(c, n) {
@@ -543,6 +597,15 @@ func kcapHasPaddingSub(inout c: LCtx, id: TyId, subst: TyId[], depth: u32): bool
         const il = kcapSizeAlign(inout c, n.inner, subst, depth + 1)
         return kcapAlignUp(1, il.align) + il.size != il.size + 1 || kcapHasPaddingSub(inout c, n.inner, subst, depth + 1)
     }
+    if isTupleTy(c, sub) {
+        const cnt = tupleElemCount(c, sub)
+        for i in 0..cnt {
+            if kcapHasPaddingSub(inout c, tupleElemAt(c, sub, i), subst, depth + 1) {
+                return true
+            }
+        }
+        return false
+    }
     if n.kind == .GenericApp {
         if kcapIsSimdApp(c, n) {
             return false
@@ -567,7 +630,7 @@ func kcapItemHasPadding(inout c: LCtx, itemIdx: u32, subst: TyId[], depth: u32):
         return false
     }
     const it = c.module.items[itemIdx.toUsize()]
-    if it.kind != .Struct && it.kind != .ViewStruct && it.kind != .Enum && it.kind != .SealedStruct {
+    if it.kind != .Struct && it.kind != .ViewStruct && it.kind != .Enum {
         return false
     }
     if it.kind == .Struct || it.kind == .ViewStruct {
@@ -577,7 +640,7 @@ func kcapItemHasPadding(inout c: LCtx, itemIdx: u32, subst: TyId[], depth: u32):
     }
     for f in it.fieldStart..kcapFieldEnd(c, it) {
         const fld = c.module.sfields[f]
-        if (it.kind == .Enum || it.kind == .SealedStruct) && fld.nameSym != 0 {
+        if it.kind == .Enum && isFieldTagAt(c, f) {
             continue
         }
         if fld.tyId != TY_UNKNOWN && fld.tyId != TY_NONE {

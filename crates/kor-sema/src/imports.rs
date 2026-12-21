@@ -446,6 +446,12 @@ impl Checker<'_> {
                 elem: Box::new(self.import_ty(remap, module, elem)),
                 mutable: *mutable,
             },
+            Ty::Tuple(elements) => Ty::Tuple(
+                elements
+                    .iter()
+                    .map(|element| self.import_ty(remap, module, element))
+                    .collect(),
+            ),
             Ty::Unit { backing, dims } => Ty::Unit {
                 backing: Box::new(self.import_ty(remap, module, backing)),
                 dims: dims.clone(),
@@ -652,6 +658,8 @@ impl Checker<'_> {
                 name: alias.unwrap_or_else(|| self.interner.intern("<error>")),
                 visibility: Visibility::Private,
                 backing: Ty::U8,
+                common_fields: Vec::new(),
+                common_offsets: Vec::new(),
                 variants: Vec::new(),
                 span: kor_base::TextSpan::new(0, 0),
                 payload_offset: None,
@@ -671,6 +679,11 @@ impl Checker<'_> {
             remap.enums.insert(target, existing);
             return existing;
         }
+        let common_fields = info
+            .common_fields
+            .iter()
+            .map(|(name, ty)| (*name, self.import_ty(remap, module, ty)))
+            .collect();
         let variants = info
             .variants
             .iter()
@@ -681,6 +694,7 @@ impl Checker<'_> {
                     .iter()
                     .map(|ty| self.import_ty(remap, module, ty))
                     .collect(),
+                field_names: variant.field_names.clone(),
                 span: variant.span,
             })
             .collect();
@@ -688,6 +702,8 @@ impl Checker<'_> {
             name: alias.unwrap_or(info.name),
             visibility: info.visibility,
             backing: Ty::U8,
+            common_fields,
+            common_offsets: info.common_offsets.clone(),
             variants,
             span: info.span,
             payload_offset: info.payload_offset,

@@ -18,6 +18,8 @@ import kir.ctx_types {
     typeTagOf
 }
 import kir.ctx_lookup {
+    fwdFieldLocalIdx,
+    fwdImplRowOf,
     methodItemOf,
     poolKind,
     sliceElemOf,
@@ -57,7 +59,7 @@ import std.list { List }
 import std.str { Str, StrBuf, strEq }
 import syntax.kind { TokKind }
 import syntax.parser_core { skipTrivia, tokIs, tokText }
-import kir.tymap_types { polyOkWrapLambda }
+import kir.tymap_types { forwardWrapLambda, polyOkWrapLambda }
 import kir.tymap {
     enumStructTyOf,
     applySubst,
@@ -130,17 +132,14 @@ export func ifaceMethodAt(c: LCtx, ifaceItem: u32, slotIdx: u32): u32 {
 }
 
 export func findDestroyChain(c: LCtx, classItem: u32, destroySym: u32): u32 {
-    let cur: u32 = classItem
-    let hops: usize = 0
-    while cur != NO_ITEM && cur.toUsize() < c.module.items.len && hops < 64 {
-        for i in 0..c.module.items.len {
-            let it = c.module.items[i]
-            if it.ownerItemIdx == cur && it.kind == HirItemKind.Func && it.nameSym == destroySym {
-                return i.toU32()
-            }
+    if classItem == NO_ITEM || classItem.toUsize() >= c.module.items.len {
+        return NO_ITEM
+    }
+    for i in 0..c.module.items.len {
+        let it = c.module.items[i]
+        if it.ownerItemIdx == classItem && it.kind == HirItemKind.Func && it.nameSym == destroySym {
+            return i.toU32()
         }
-        cur = c.module.items[cur.toUsize()].superItemIdx
-        hops += 1
     }
     return NO_ITEM
 }
@@ -198,12 +197,25 @@ export func ensurePolyVTable(inout m: KirModule, inout c: LCtx, inout interner: 
         if dm != NO_ITEM {
             let cm = methodItemOf(c, concreteItem, c.module.items[dm.toUsize()].nameSym)
             if cm != NO_ITEM {
-                let cmErr = applySubst(inout c, c.module.items[cm.toUsize()].errTy)
-                if polySlotCanonErr(c, dm) && (cmErr == TY_NONE || cmErr == TY_VOID) {
-                    lam = polyOkWrapLambda(inout m, inout c, inout interner, concreteItem, ifaceItem, dm, cm)
-                }
-                if lam == NO_VAL {
-                    lam = lambdaOf(c, cm)
+                const fwdRow = fwdImplRowOf(c, cm)
+                if fwdRow != NO_ITEM && fwdRow.toUsize() < c.itemInfo.fwdImplFieldIdx.len {
+                    lam = forwardWrapLambda(
+                        inout m,
+                        inout c,
+                        inout interner,
+                        concreteItem,
+                        ifaceItem,
+                        dm,
+                        cm,
+                        fwdFieldLocalIdx(c, concreteItem, cm, c.itemInfo.fwdImplFieldIdx[fwdRow.toUsize()]))
+                } else {
+                    let cmErr = applySubst(inout c, c.module.items[cm.toUsize()].errTy)
+                    if polySlotCanonErr(c, dm) && (cmErr == TY_NONE || cmErr == TY_VOID) {
+                        lam = polyOkWrapLambda(inout m, inout c, inout interner, concreteItem, ifaceItem, dm, cm)
+                    }
+                    if lam == NO_VAL {
+                        lam = lambdaOf(c, cm)
+                    }
                 }
             }
         }
@@ -217,20 +229,17 @@ export func ensurePolyVTable(inout m: KirModule, inout c: LCtx, inout interner: 
     return m.rodataInternAligned(vName, bytes.asSlice(), 8, offs.asSlice(), lams.asSlice())
 }
 
-// The most-derived implementation registered under `slotIdx` in the
-// hierarchy of `classItem` (own override first, then ancestors).
+// The implementation registered under `slotIdx` on `classItem` itself
+// (class inheritance is retired, so there is no ancestor chain).
 export func findSlotMethod(c: LCtx, classItem: u32, slotIdx: u32): u32 {
-    let cur: u32 = classItem
-    let hops: usize = 0
-    while cur != NO_ITEM && cur.toUsize() < c.module.items.len && hops < 64 {
-        for i in 0..c.module.items.len {
-            let it = c.module.items[i]
-            if it.ownerItemIdx == cur && it.kind == HirItemKind.Func && it.vtableSlotIdx == slotIdx {
-                return i.toU32()
-            }
+    if classItem == NO_ITEM || classItem.toUsize() >= c.module.items.len {
+        return NO_ITEM
+    }
+    for i in 0..c.module.items.len {
+        let it = c.module.items[i]
+        if it.ownerItemIdx == classItem && it.kind == HirItemKind.Func && it.vtableSlotIdx == slotIdx {
+            return i.toU32()
         }
-        cur = c.module.items[cur.toUsize()].superItemIdx
-        hops += 1
     }
     return NO_ITEM
 }
@@ -374,7 +383,7 @@ export func itemTyKir(inout m: KirModule, inout c: LCtx, itemIdx: u32): u32 uses
     if it.kind == HirItemKind.Struct || it.kind == HirItemKind.Class || it.kind == HirItemKind.LinearClass || it.kind == HirItemKind.ViewStruct {
         return structTyOf(inout m, inout c, itemIdx)
     }
-    if it.kind == HirItemKind.Enum || it.kind == HirItemKind.SealedStruct {
+    if it.kind == HirItemKind.Enum {
         if enumIsTagged(c, itemIdx) {
             return enumStructTyOf(inout m, inout c, itemIdx)
         }

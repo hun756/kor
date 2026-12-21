@@ -3,7 +3,7 @@
 pub(super) use self::aggregate::lower_struct_into_sret;
 use self::aggregate::{
     lower_catch_value, lower_deref, lower_dot_variant, lower_field_access_expr, lower_local_ref,
-    lower_struct_lit,
+    lower_struct_lit, lower_tuple_field, lower_tuple_lit,
 };
 use self::binary::{lower_binary, lower_unary, try_lower_scalar_lift};
 pub(super) use self::calls::resolve_value_method_plan;
@@ -146,6 +146,8 @@ pub(super) fn lower_expr(
         HirExprKind::Move(inner) => lower_expr(lowerer, inner),
         HirExprKind::Inout(inner) => lower_expr(lowerer, inner),
         HirExprKind::DotVariant(_) => lower_dot_variant(lowerer, expr),
+        HirExprKind::Tuple(elems) => lower_tuple_lit(lowerer, expr, &elems),
+        HirExprKind::TupleField { base, index } => lower_tuple_field(lowerer, base, index),
         HirExprKind::StructLit {
             type_name, fields, ..
         } => lower_struct_lit(lowerer, expr, type_name, &fields),

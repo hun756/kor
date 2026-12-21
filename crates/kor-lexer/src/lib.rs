@@ -135,10 +135,11 @@ fn offset_u32(offset: usize) -> u32 {
 
 fn classify_word(text: &str) -> SyntaxKind {
     match SyntaxKind::from_token_text(text) {
-        // `destroy` and `pure` are contextual: they keep working as ordinary
-        // identifiers (e.g. an explicit `move func destroy()`) and are only
-        // treated as modifiers by the parser in the matching positions.
-        Some(SyntaxKind::Destroy | SyntaxKind::Pure) => SyntaxKind::Ident,
+        // `destroy`, `pure` and `delta` are contextual: they keep working as
+        // ordinary identifiers (e.g. an explicit `move func destroy()` or a
+        // parameter named `delta`) and are only treated as keywords by the
+        // parser in the matching positions.
+        Some(SyntaxKind::Destroy | SyntaxKind::Pure | SyntaxKind::Delta) => SyntaxKind::Ident,
         Some(kind) => kind,
         None => SyntaxKind::Ident,
     }

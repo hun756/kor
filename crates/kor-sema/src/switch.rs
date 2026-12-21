@@ -30,6 +30,13 @@ struct PatternScan {
     wildcard_at: Option<usize>,
 }
 
+/// How a variant pattern binds its payload fields.
+struct VariantBindings<'a> {
+    positional: Option<&'a [Option<SymId>]>,
+    named_fields: &'a [(SymId, Option<SymId>)],
+    has_rest: bool,
+}
+
 /// The mutable state threaded through a single pattern's validation.
 struct PatternPass<'a> {
     scrutinee_ty: &'a Ty,
@@ -115,7 +122,14 @@ impl Checker<'_> {
     fn reject_payloads_in_multi_pattern_arm(&mut self, arm: &HirSwitchArm) {
         if arm.patterns.len() > 1
             && arm.patterns.iter().any(|pattern| {
-                matches!(pattern, HirPattern::Variant { bindings, .. } if !bindings.is_empty())
+                matches!(
+                    pattern,
+                    HirPattern::Variant {
+                        bindings,
+                        named_fields,
+                        ..
+                    } if !bindings.is_empty() || !named_fields.is_empty()
+                )
             })
         {
             self.error(
@@ -213,6 +227,8 @@ impl Checker<'_> {
                 enum_name,
                 variant,
                 bindings: pattern_bindings,
+                named_fields,
+                has_rest,
                 ..
             } => {
                 if let Some(enum_name) = enum_name
@@ -231,7 +247,11 @@ impl Checker<'_> {
                         pass,
                         *enum_name,
                         *variant,
-                        Some(pattern_bindings.as_slice()),
+                        &VariantBindings {
+                            positional: Some(pattern_bindings.as_slice()),
+                            named_fields,
+                            has_rest: *has_rest,
+                        },
                         span,
                     );
                     *pass.bindings = bound;
@@ -239,7 +259,17 @@ impl Checker<'_> {
                 false
             }
             HirPattern::Ident(name, _) => {
-                let bound = self.check_variant_pattern(pass, None, *name, Some(&[]), span);
+                let bound = self.check_variant_pattern(
+                    pass,
+                    None,
+                    *name,
+                    &VariantBindings {
+                        positional: Some(&[]),
+                        named_fields: &[],
+                        has_rest: false,
+                    },
+                    span,
+                );
                 *pass.bindings = bound;
                 false
             }
@@ -514,9 +544,12 @@ impl Checker<'_> {
         pass: &mut PatternPass<'_>,
         enum_name: Option<SymId>,
         variant: SymId,
-        pattern_bindings: Option<&[Option<SymId>]>,
+        bindings: &VariantBindings<'_>,
         span: TextSpan,
     ) -> Vec<(SymId, Ty)> {
+        let pattern_bindings = bindings.positional;
+        let named_fields = bindings.named_fields;
+        let has_rest = bindings.has_rest;
         let Ty::Enum(id) = pass.scrutinee_ty else {
             if *pass.scrutinee_ty != Ty::Error {
                 self.error(
@@ -553,6 +586,99 @@ impl Checker<'_> {
             );
         }
         let arity = variant_info.fields.len();
+        let explicit_move = pass.explicit_move;
+        if !named_fields.is_empty() || has_rest {
+            let mut bound = Vec::new();
+            let mut covered = BTreeSet::new();
+            for (field_name, binding) in named_fields {
+                let Some(index) = variant_info.field_index(*field_name) else {
+                    self.error(
+                        DiagCode::UndefinedSymbol,
+                        span,
+                        format!(
+                            "variant `{}` has no field `{}`",
+                            self.resolve(variant),
+                            self.resolve(*field_name)
+                        ),
+                    );
+                    continue;
+                };
+                if !covered.insert(index) {
+                    self.error(
+                        DiagCode::PatternArityMismatch,
+                        span,
+                        format!(
+                            "variant field `{}` is bound more than once",
+                            self.resolve(*field_name)
+                        ),
+                    );
+                    continue;
+                }
+                let field_ty = variant_info.fields[index].clone();
+                match binding {
+                    Some(name) => {
+                        if !explicit_move && self.is_move_only_ty(&field_ty) {
+                            self.error(
+                                DiagCode::ImplicitCopyOfMoveOnly,
+                                span,
+                                "switching without `move` would copy a move-only payload",
+                            );
+                        }
+                        pass.arm_locals.insert(
+                            *name,
+                            LocalInfo {
+                                ty: field_ty.clone(),
+                                mutable: false,
+                                state: OwnershipState::Live,
+                                provenance: None,
+                                moved_fields: BTreeSet::new(),
+                            },
+                        );
+                        bound.push((*name, field_ty));
+                    }
+                    None => {
+                        if self.is_linear_ty(&field_ty) {
+                            self.error(
+                                DiagCode::UnconsumedLinearResource,
+                                span,
+                                format!(
+                                    "linear payload field {} of `{}` is discarded",
+                                    index,
+                                    self.resolve(variant)
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            if !has_rest && covered.len() != arity {
+                self.error(
+                    DiagCode::PatternArityMismatch,
+                    span,
+                    format!(
+                        "variant `{}` expects {} field(s), found {}",
+                        self.resolve(variant),
+                        arity,
+                        covered.len()
+                    ),
+                );
+            } else if has_rest {
+                for (index, field_ty) in variant_info.fields.iter().enumerate() {
+                    if !covered.contains(&index) && self.is_linear_ty(field_ty) {
+                        self.error(
+                            DiagCode::UnconsumedLinearResource,
+                            span,
+                            format!(
+                                "linear payload field {} of `{}` is discarded",
+                                index,
+                                self.resolve(variant)
+                            ),
+                        );
+                    }
+                }
+            }
+            return bound;
+        }
         let binding_count = pattern_bindings.map(<[Option<SymId>]>::len);
         let arity_ok = match binding_count {
             Some(count) => count == arity,
@@ -570,7 +696,6 @@ impl Checker<'_> {
                 ),
             );
         }
-        let explicit_move = pass.explicit_move;
         let mut bound = Vec::new();
         for (index, field_ty) in variant_info.fields.iter().enumerate() {
             let binding = pattern_bindings
