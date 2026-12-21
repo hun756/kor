@@ -91,6 +91,7 @@ pub enum TypeDeclKind {
     Struct,
     Class,
     LinearClass,
+    Distinct,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

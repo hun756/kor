@@ -42,12 +42,14 @@ pub enum HirExprKind {
         callee: SymId,
         type_args: Vec<HirGenericArg>,
         args: Vec<HirExprId>,
+        arg_names: Vec<Option<SymId>>,
     },
     MethodCall {
         receiver: HirExprId,
         method: SymId,
         type_args: Vec<HirGenericArg>,
         args: Vec<HirExprId>,
+        arg_names: Vec<Option<SymId>>,
     },
     This,
     Switch {

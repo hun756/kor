@@ -13,6 +13,8 @@ import sema.bctx {
     EInfo,
     NO_ITEM,
     Provenance,
+    appArgAt,
+    appArgCount,
     bindLocal,
     fieldSpan,
     findMethodOf,
@@ -58,6 +60,7 @@ import sema.bctx_preds {
     localCopy
 }
 import sema.diag { SemaDiag }
+import sema.assoc { forbidsOfTypeItem }
 import sema.model { SemaProgram }
 import sema.ty {
     ARRAY_LEN_PARAM,
@@ -420,34 +423,39 @@ export func checkPolyCoerceAt(
     if inner == TY_NONE || kindOf(c, inner) != .GenericApp {
         return
     }
-    const cnt = prog.pool.genericArgCount(inner)
-    if cnt < 2 {
-        return
+    const tgtErr = polyAssocSlotTy(prog, c, inner, ifaceItem, 0)
+    const tgtFx = polyAssocSlotTy(prog, c, inner, ifaceItem, 1)
+    const tgtHasFx = tgtFx != TY_NONE && kindOf(c, tgtFx) == .ConstIntArg
+    const tgtMask = if tgtHasFx {
+        fxArgMaskOf(c, tgtFx)
+    } else {
+        0
     }
-    const tgtErr = prog.pool.genericArgAt(inner, 0)
-    const tgtFx = prog.pool.genericArgAt(inner, 1)
-    const tgtHasFx = kindOf(c, tgtFx) == .ConstIntArg
-    const tgtMask = fxArgMaskOf(c, tgtFx)
     const ak = kindOf(c, actualTy)
     if ak == .Poly {
-        const actInner = poolGet(c, actualTy).inner
+        const actPoly = poolGet(c, actualTy)
+        if actPoly.data != ifaceItem || actPoly.inlineCap != tgt.inlineCap {
+            emitTok(inout c, .TypeMismatch, 0, at)
+            return
+        }
+        const actInner = actPoly.inner
         if actInner == TY_NONE || kindOf(c, actInner) != .GenericApp {
             return
         }
-        const acnt = prog.pool.genericArgCount(actInner)
-        if acnt < 2 {
-            return
-        }
-        const actErr = prog.pool.genericArgAt(actInner, 0)
-        if !errKindSubset(c, actErr, tgtErr) {
+        const actErr = polyAssocSlotTy(prog, c, actInner, ifaceItem, 0)
+        if tgtErr != TY_NONE && !errKindSubset(c, actErr, tgtErr) {
             emitTok(inout c, .TypeMismatch, 0, at)
             return
         }
         if tgtHasFx {
-            const actFx = prog.pool.genericArgAt(actInner, 1)
-            const actMask = fxArgMaskOf(c, actFx)
+            const actFx = polyAssocSlotTy(prog, c, actInner, ifaceItem, 1)
+            const actMask = if actFx != TY_NONE && kindOf(c, actFx) == .ConstIntArg {
+                fxArgMaskOf(c, actFx)
+            } else {
+                0
+            }
             if (actMask & ~tgtMask) != 0 {
-                emitTok(inout c, .TypeMismatch, 0, at)
+                emitTok(inout c, .EffectPropertyForbidden, 0, at)
             }
         }
         return
@@ -473,7 +481,7 @@ export func checkPolyCoerceAt(
             continue
         }
         const cm = prog.items.asSlice()[cmIdx.toUsize()]
-        if !errKindSubset(c, cm.errTy, tgtErr) {
+        if tgtErr != TY_NONE && !errKindSubset(c, cm.errTy, tgtErr) {
             emitTok(inout c, .TypeMismatch, cm.nameSym, at)
             return
         }
@@ -483,12 +491,113 @@ export func checkPolyCoerceAt(
                 bits = bits | inferred.asSlice()[cmIdx.toUsize()]
             }
             if (bits & ~tgtMask) != 0 {
-                emitTok(inout c, .TypeMismatch, cm.nameSym, at)
+                emitTok(inout c, .EffectPropertyForbidden, cm.nameSym, at)
                 return
             }
         }
     }
 }
+
+func polyAssocSlotTy(prog: SemaProgram, c: BCtx, innerTy: TyId, ifaceItem: u32, slot: u32): TyId {
+    if ifaceItem.toUsize() >= prog.items.len() || kindOf(c, innerTy) != .GenericApp {
+        return TY_NONE
+    }
+    const it = prog.items.asSlice()[ifaceItem.toUsize()]
+    const idx = it.genericCount + slot.toUsize()
+    if idx >= appArgCount(c, innerTy) {
+        return TY_NONE
+    }
+    return appArgAt(c, innerTy, idx)
+}
+
+// `inout poly<I>` is invariant: every variance component (iface, inline
+// capacity, Err, Effects, Forbids) must match exactly; any difference is
+// E0201 TypeMismatch (never E0274).
+export func checkPolyInoutAt(
+    inout prog: SemaProgram,
+    inout c: BCtx,
+    targetTy: TyId,
+    actualTy: TyId,
+    at: usize
+) uses { Alloc.Heap } {
+    if targetTy == TY_NONE || actualTy == TY_NONE || kindOf(c, targetTy) != TyKind.Poly {
+        return
+    }
+    const tgt = poolGet(c, targetTy)
+    const ifaceItem = tgt.data
+    if kindOf(c, actualTy) != .Poly {
+        emitTok(inout c, .TypeMismatch, 0, at)
+        return
+    }
+    const act = poolGet(c, actualTy)
+    if act.data != ifaceItem || act.inlineCap != tgt.inlineCap {
+        emitTok(inout c, .TypeMismatch, 0, at)
+        return
+    }
+    const tgtInner = tgt.inner
+    const actInner = act.inner
+    if tgtInner == TY_NONE || actInner == TY_NONE || kindOf(c, tgtInner) != .GenericApp || kindOf(c, actInner) != .GenericApp {
+        return
+    }
+    for slot in 0..3 {
+        const t = polyAssocSlotTy(prog, c, tgtInner, ifaceItem, slot.toU32())
+        const a = polyAssocSlotTy(prog, c, actInner, ifaceItem, slot.toU32())
+        if slot == 0 {
+            if t != TY_NONE || a != TY_NONE {
+                if !errKindSubset(c, a, t) || !errKindSubset(c, t, a) {
+                    emitTok(inout c, .TypeMismatch, 0, at)
+                    return
+                }
+            }
+        } else if slot == 1 {
+            if t == TY_NONE && a == TY_NONE {
+                continue
+            }
+            let te: u64 = 0
+            let tp: u32 = 0
+            let ae: u64 = 0
+            let ap: u32 = 0
+            if t != TY_NONE && kindOf(c, t) == .ConstIntArg {
+                te = fxArgMaskOf(c, t)
+                tp = fxArgPropOf(c, t)
+            }
+            if a != TY_NONE && kindOf(c, a) == .ConstIntArg {
+                ae = fxArgMaskOf(c, a)
+                ap = fxArgPropOf(c, a)
+            }
+            if te != ae || tp != ap {
+                emitTok(inout c, .TypeMismatch, 0, at)
+                return
+            }
+        } else {
+            // Forbids: a contravariance violation is routed to E0274 by
+            // checkPolyForbidAt; only an otherwise-superset-but-unequal
+            // set violates strict inout invariance (E0201).
+            if t == TY_NONE && a == TY_NONE {
+                continue
+            }
+            let te2: u64 = 0
+            let tp2: u32 = 0
+            let ae2: u64 = 0
+            let ap2: u32 = 0
+            if t != TY_NONE && kindOf(c, t) == .ConstIntArg {
+                te2 = fxArgMaskOf(c, t)
+                tp2 = fxArgPropOf(c, t)
+            }
+            if a != TY_NONE && kindOf(c, a) == .ConstIntArg {
+                ae2 = fxArgMaskOf(c, a)
+                ap2 = fxArgPropOf(c, a)
+            }
+            if te2 != ae2 || tp2 != ap2 {
+                if (te2 & ~ae2) == 0 && (tp2 & ~ap2) == 0 {
+                    emitTok(inout c, .TypeMismatch, 0, at)
+                    return
+                }
+            }
+        }
+    }
+}
+
 export func checkPolyForbidAt(
     inout prog: SemaProgram,
     inout interner: Interner,
@@ -500,55 +609,94 @@ export func checkPolyForbidAt(
     if targetTy == TY_NONE || actualTy == TY_NONE || kindOf(c, targetTy) != TyKind.Poly {
         return
     }
+    const tgt = poolGet(c, targetTy)
+    const ifaceItem = tgt.data
     const ak = kindOf(c, actualTy)
-    if ak != TyKind.Aggregate && ak != TyKind.GenericApp {
-        return
-    }
+    // Existential `poly<I forbids { ... }>` predicate over a concrete impl.
     const forbProp = prog.polyForbidsPropOf(targetTy)
     const forbMask = prog.polyForbidsMaskOf(targetTy)
-    if forbProp == 0 && forbMask == 0 {
+    if (forbProp != 0 || forbMask != 0) && (ak == TyKind.Aggregate || ak == TyKind.GenericApp) {
+        if compat(inout prog, c, targetTy, actualTy) {
+            const concreteItem = poolGet(c, actualTy).data
+            const msg = fxPolyImplForbidMessage(
+                inout prog,
+                concreteItem,
+                ifaceItem,
+                forbMask,
+                forbProp,
+                inout interner
+            )
+            if msg != 0 {
+                const tokAt = if at < c.toks.len {
+                    c.toks[at].start
+                } else {
+                    0
+                }
+                const tokLen = if at < c.toks.len {
+                    c.toks[at].len.toU32()
+                } else {
+                    0
+                }
+                const d = SemaDiag {
+                    msgSym: msg,
+                    kind: .EffectPropertyForbidden,
+                    modSym: modSym(c),
+                    subjectSym: 0,
+                    tokStart: tokAt,
+                    tokLen: tokLen
+                }
+                if c.diagTop == c.diags.len() {
+                    c.diags.push(d)
+                } else {
+                    const _ = c.diags.set(c.diagTop, d)
+                }
+                c.diagTop += 1
+            }
+        }
+    }
+    // Associated `Forbids` type argument is contravariant: actual ? target.
+    const tgtInner = tgt.inner
+    if tgtInner == TY_NONE || kindOf(c, tgtInner) != .GenericApp {
         return
     }
-    if !compat(inout prog, c, targetTy, actualTy) {
+    const tgtForbTy = polyAssocSlotTy(prog, c, tgtInner, ifaceItem, 2)
+    if tgtForbTy == TY_NONE || kindOf(c, tgtForbTy) != .ConstIntArg {
         return
     }
-    const ifaceItem = poolGet(c, targetTy).data
-    const concreteItem = poolGet(c, actualTy).data
-    const msg = fxPolyImplForbidMessage(
-        inout prog,
-        concreteItem,
-        ifaceItem,
-        forbMask,
-        forbProp,
-        inout interner
-    )
-    if msg == 0 {
+    const tgtFbMask = fxArgMaskOf(c, tgtForbTy)
+    const tgtFbProp = fxArgPropOf(c, tgtForbTy)
+    if tgtFbMask == 0 && tgtFbProp == 0 {
         return
     }
-    const tokAt = if at < c.toks.len {
-        c.toks[at].start
+    let actFbMask: u64 = 0
+    let actFbProp: u32 = 0
+    if ak == .Poly {
+        const actPoly = poolGet(c, actualTy)
+        const actIface = actPoly.data
+        const actInner = actPoly.inner
+        if actInner != TY_NONE && kindOf(c, actInner) == .GenericApp {
+            const actForbTy = polyAssocSlotTy(prog, c, actInner, actIface, 2)
+            if actForbTy != TY_NONE && kindOf(c, actForbTy) == .ConstIntArg {
+                actFbMask = fxArgMaskOf(c, actForbTy)
+                actFbProp = fxArgPropOf(c, actForbTy)
+            }
+        }
+    } else if ak == TyKind.Aggregate || ak == TyKind.GenericApp {
+        const concreteItem = poolGet(c, actualTy).data
+        if concreteItem.toUsize() >= prog.items.len() {
+            return
+        }
+        const am = forbidsOfTypeItem(inout interner, prog, concreteItem)
+        if am.found {
+            actFbMask = am.eff
+            actFbProp = am.propBits
+        }
     } else {
-        0
+        return
     }
-    const tokLen = if at < c.toks.len {
-        c.toks[at].len.toU32()
-    } else {
-        0
+    if (tgtFbMask & ~actFbMask) != 0 || (tgtFbProp & ~actFbProp) != 0 {
+        emitTok(inout c, .EffectPropertyForbidden, 0, at)
     }
-    const d = SemaDiag {
-        msgSym: msg,
-        kind: .EffectPropertyForbidden,
-        modSym: modSym(c),
-        subjectSym: 0,
-        tokStart: tokAt,
-        tokLen: tokLen
-    }
-    if c.diagTop == c.diags.len() {
-        c.diags.push(d)
-    } else {
-        const _ = c.diags.set(c.diagTop, d)
-    }
-    c.diagTop += 1
 }
 
 export func emitPolyInlineCapDiag(
@@ -603,17 +751,50 @@ export func emitPolyInlineCapDiag(
     c.diagTop += 1
 }
 
-export func errKindSubset(c: BCtx, actual: TyId, target: TyId): bool {
+func errKindSubsetCtx(c: BCtx, actual: TyId, target: TyId, depth: u32): bool {
+    if depth > 16 {
+        return false
+    }
     if actual == TY_NONE || actual == TY_VOID {
         return true
     }
     if target == TY_NONE || target == TY_VOID {
         return false
     }
-    if kindOf(c, target) == .TypeParam || kindOf(c, target) == .Unknown || kindOf(c, actual) == .TypeParam {
+    const ak = kindOf(c, actual)
+    const tk = kindOf(c, target)
+    if ak == .TypeParam || ak == .Unknown || tk == .TypeParam || tk == .Unknown {
         return true
     }
+    if actual == target {
+        return true
+    }
+    if ak == .Error || tk == .Error {
+        return true
+    }
+    if ak == .ErrorUnion {
+        const n = appArgCount(c, actual)
+        for i in 0..n {
+            if !errKindSubsetCtx(c, appArgAt(c, actual, i), target, depth + 1) {
+                return false
+            }
+        }
+        return true
+    }
+    if tk == .ErrorUnion {
+        const n = appArgCount(c, target)
+        for i in 0..n {
+            if errKindSubsetCtx(c, actual, appArgAt(c, target, i), depth + 1) {
+                return true
+            }
+        }
+        return false
+    }
     return actual == target
+}
+
+export func errKindSubset(c: BCtx, actual: TyId, target: TyId): bool {
+    return errKindSubsetCtx(c, actual, target, 0)
 }
 
 export func findPropItem(c: BCtx, owner: u32, nameSym: u32, flag: u8): u32 {
@@ -633,7 +814,15 @@ export func fxArgMaskOf(c: BCtx, ty: TyId): u64 {
         return 0
     }
     const n = poolGet(c, ty)
-    return (n.data & 0x7FFFFFFF).toU64()
+    return (n.data & 0xFFFF).toU64()
+}
+
+export func fxArgPropOf(c: BCtx, ty: TyId): u32 {
+    if kindOf(c, ty) != .ConstIntArg {
+        return 0
+    }
+    const n = poolGet(c, ty)
+    return ((n.data >> 16) & 0x7FFF).toU32()
 }
 // zero-copy cross equality with `str`.
 export func isStringClassTy(c: BCtx, ty: TyId, inout interner: Interner): bool uses { Alloc.Heap } {

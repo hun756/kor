@@ -335,6 +335,7 @@ fn destroy_contract_info(interner: &Interner) -> FunctionInfo {
         is_extern: false,
         params: Vec::new(),
         param_modes: Vec::new(),
+        param_names: Vec::new(),
         ret: Ty::Void,
         allowed: BTreeSet::new(),
         forbidden,
@@ -475,7 +476,9 @@ impl Checker<'_> {
                 let Some(info) = self.types.get(*id) else {
                     return false;
                 };
-                if info.kind != kor_hir::TypeDeclKind::Struct {
+                if info.kind != kor_hir::TypeDeclKind::Struct
+                    && info.kind != kor_hir::TypeDeclKind::Distinct
+                {
                     return true;
                 }
                 if !visited.insert(*id) {
@@ -489,7 +492,9 @@ impl Checker<'_> {
                 let Some(info) = self.types.get(*base) else {
                     return false;
                 };
-                if info.kind != kor_hir::TypeDeclKind::Struct {
+                if info.kind != kor_hir::TypeDeclKind::Struct
+                    && info.kind != kor_hir::TypeDeclKind::Distinct
+                {
                     return true;
                 }
                 let fields = ty::substitute_fields(&info.fields, args);
@@ -556,6 +561,7 @@ impl Checker<'_> {
         let signature = FunctionSignature {
             params: params.clone(),
             param_modes: param_modes.clone(),
+            param_names: item.params.iter().map(|param| param.name).collect(),
             ret: ret.clone(),
             allowed_effects: item.effects.allowed.clone(),
             forbidden_effects: item.effects.forbidden.clone(),
@@ -568,6 +574,7 @@ impl Checker<'_> {
                 is_extern: true,
                 params,
                 param_modes,
+                param_names: item.params.iter().map(|param| param.name).collect(),
                 ret,
                 allowed: item.effects.allowed.clone(),
                 forbidden: item.effects.forbidden.clone(),
@@ -647,10 +654,12 @@ impl Checker<'_> {
         if function.is_destroy
             && let Some(owner) = function.owner_type
             && let Some(type_id) = self.type_ids.get(&owner).copied()
-            && self
-                .types
-                .get(type_id)
-                .is_some_and(|type_info| type_info.kind == kor_hir::TypeDeclKind::Struct)
+            && self.types.get(type_id).is_some_and(|type_info| {
+                matches!(
+                    type_info.kind,
+                    kor_hir::TypeDeclKind::Struct | kor_hir::TypeDeclKind::Distinct
+                )
+            })
         {
             self.error(
                 DiagCode::DestroyOnValueStruct,
@@ -770,6 +779,7 @@ impl Checker<'_> {
             signature: FunctionSignature {
                 params: info.params,
                 param_modes: info.param_modes,
+                param_names: info.param_names,
                 ret: info.ret,
                 allowed_effects: info.allowed,
                 forbidden_effects: info.forbidden,
@@ -1074,6 +1084,7 @@ fn function_info(
         is_extern: false,
         params,
         param_modes: function.params.iter().map(|param| param.mode).collect(),
+        param_names: function.params.iter().map(|param| param.name).collect(),
         ret: function
             .ret_ty
             .as_ref()
@@ -1108,6 +1119,7 @@ fn build_interface_table(
                         .map(|param| ctx.resolve(Some(&param.ty)))
                         .collect(),
                     param_modes: method.params.iter().map(|param| param.mode).collect(),
+                    param_names: method.params.iter().map(|param| param.name).collect(),
                     ret: method
                         .ret_ty
                         .as_ref()

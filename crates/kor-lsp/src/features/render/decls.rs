@@ -141,6 +141,7 @@ pub(crate) fn format_type_decl(
         TypeDeclKind::Struct => "struct",
         TypeDeclKind::Class => "class",
         TypeDeclKind::LinearClass => "linear class",
+        TypeDeclKind::Distinct => "distinct struct",
     };
     let mut output = format!(
         "{}{keyword} {}",

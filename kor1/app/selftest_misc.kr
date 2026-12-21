@@ -36,7 +36,7 @@ import syntax.ast {
     binaryOpTok,
     isGhostField
 }
-import hir.types { HirItem, HirModule }
+import hir.types { HirItem, HirItemKind, HirModule }
 import hir.lower { lowerToHir }
 import ws.manifest { parseWorkspace }
 import ws.pkg {
@@ -90,6 +90,11 @@ import app.selftest_core {
     checkKirEmit,
     checkSealedDevirtAndVTable,
     checkOptAndKbc3
+}
+import app.doc {
+    docIsTypeKind,
+    docTypeKindName,
+    docTyName
 }
 
 // ---- Self-Test Suite ----
@@ -1237,6 +1242,80 @@ export func checkJson(): i32 uses { Alloc.Heap } {
     return 0
 }
 
+// S78 audit: doc/lsp rendering covers `poly<IAny>` through the existing Poly
+// type node. Add a distinct-struct case after WT-B appends the unmerged
+// HirItemKind variant; no ordinal is guessed here.
+export func checkDocRender(inout interner: Interner): i32 uses { Alloc.Heap } {
+    const src = "module docself\nexport interface IAny {\n    pure in func label(): str\n}\nexport func takeAny(in p: poly<IAny>): void {\n}\n"
+    const tree = parseFile(src, inout interner)
+    if !verifyLossless(src, tree) {
+        return 1
+    }
+    if tree.errorCount > 0 {
+        return 2
+    }
+    const hir = lowerToHir(src, tree.tokens.asSlice(), tree.nodes.asSlice(), inout interner)
+    defer {
+        (move hir).free()
+    }
+    let prog = SemaProgram.new()
+    defer {
+        (move prog).free()
+    }
+    ingestModule(inout prog, src, tree.tokens.asSlice(), tree.nodes.asSlice(), hir)
+    const ws = parseWorkspace("", inout interner)
+    defer {
+        (move ws).free()
+    }
+    let diags = checkWorkspace(inout prog, ws, false, true, inout interner)
+    defer {
+        (move diags).free()
+    }
+    if diags.len() != 0 {
+        return 3
+    }
+    checkModuleBodies(
+        src,
+        tree.tokens.asSlice(),
+        tree.nodes.asSlice(),
+        inout prog,
+        0,
+        inout interner,
+        inout diags)
+    if diags.len() != 0 {
+        return 4
+    }
+    if !docIsTypeKind(HirItemKind.Interface) {
+        return 5
+    }
+    if !strEq(docTypeKindName(HirItemKind.Interface), "interface") {
+        return 6
+    }
+    const items = prog.items.asSlice()
+    const params = prog.params.asSlice()
+    for i in 0..items.len() {
+        const it = items[i]
+        if it.kind != .Func {
+            continue
+        }
+        if !strEq(interner.resolve(it.nameSym), "takeAny") {
+            continue
+        }
+        if it.paramCount == 0 {
+            return 7
+        }
+        const pty = params[it.paramStart].tyId
+        const shown = docTyName(prog, interner, pty)
+        if !strEq(shown.asStr(), "poly<IAny>") {
+            (move shown).free()
+            return 8
+        }
+        (move shown).free()
+        return 0
+    }
+    return 9
+}
+
 export func selftest(): i32 uses { Alloc.Heap, Fs.Read, Fs.Write, Io.Console, Spawn, Suspend, Env, Clock } {
     let interner = Interner.new()
     defer {
@@ -1303,6 +1382,9 @@ export func selftest(): i32 uses { Alloc.Heap, Fs.Read, Fs.Write, Io.Console, Sp
     }
     if checkJson() != 0 {
         return 91
+    }
+    if checkDocRender(inout interner) != 0 {
+        return 78
     }
     const hcResult = checkHierarchicalCst(inout interner)
     if hcResult != 0 {

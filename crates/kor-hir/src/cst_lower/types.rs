@@ -123,11 +123,12 @@ impl HirLowerer<'_> {
                 .map(|inner| self.type_ref(Some(&inner)))
                 .collect::<Vec<_>>()
         });
+        let poly = ty.poly_type_ref().is_some() || ty.thin_type_ref().is_some();
         let name = ty
             .qual_ident()
             .map(|path| path.syntax().text().to_string())
             .unwrap_or_else(|| {
-                if tuple.is_some() {
+                if tuple.is_some() || poly {
                     String::new()
                 } else {
                     "i32".into()

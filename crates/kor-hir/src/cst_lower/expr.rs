@@ -167,14 +167,14 @@ impl HirLowerer<'_> {
     }
 
     fn lower_call(&mut self, call: &ast::CallExpr, span: TextSpan) -> HirExprKind {
-        let args = call
-            .arg_list()
-            .map(|list| {
-                list.exprs()
-                    .map(|expression| self.lower_expr(&expression))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let mut args = Vec::new();
+        let mut arg_names = Vec::new();
+        if let Some(list) = call.arg_list() {
+            for arg in list.args() {
+                arg_names.push(arg.name().map(|token| self.interner.intern(token.text())));
+                args.push(self.expr_or_missing(arg.value(), span));
+            }
+        }
         let (callee, type_args) = self.split_type_inst(call.callee());
         let simple = callee
             .as_ref()
@@ -186,6 +186,7 @@ impl HirLowerer<'_> {
                 callee,
                 type_args,
                 args,
+                arg_names,
             };
         }
         if let Some(field) = callee.as_ref().and_then(|callee| callee.field_expr()) {
@@ -196,6 +197,7 @@ impl HirLowerer<'_> {
                 method,
                 type_args,
                 args,
+                arg_names,
             };
         }
         HirExprKind::Missing

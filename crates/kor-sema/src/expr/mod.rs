@@ -111,9 +111,10 @@ impl Checker<'_> {
                 callee,
                 type_args,
                 args,
+                arg_names,
             } => self.check_call(
                 *callee,
-                &CallSite::new(expr_id, span, args, type_args),
+                &CallSite::new(expr_id, span, args, arg_names, type_args),
                 locals,
             ),
             HirExprKind::MethodCall {
@@ -121,10 +122,11 @@ impl Checker<'_> {
                 method,
                 type_args,
                 args,
+                arg_names,
             } => self.check_method_call(
                 *receiver,
                 *method,
-                &CallSite::new(expr_id, span, args, type_args),
+                &CallSite::new(expr_id, span, args, arg_names, type_args),
                 locals,
             ),
             HirExprKind::This => self.check_this(span, locals),

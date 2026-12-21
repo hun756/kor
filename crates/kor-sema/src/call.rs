@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kor_base::{SymId, TextSpan};
 use kor_diag::DiagCode;
-use kor_hir::{HirExprId, HirExprKind, HirGenericArg, PROFILE_GPU, ParamMode, ReceiverMode};
+use kor_hir::{
+    HirExprId, HirExprKind, HirGenericArg, PROFILE_GPU, ParamMode, ReceiverMode, TypeDeclKind,
+};
 
 use crate::Checker;
 use crate::ownership::{LocalInfo, OwnershipState, PlaceSegment};
@@ -16,6 +18,7 @@ pub(crate) struct CallSite<'a> {
     pub(crate) expr_id: HirExprId,
     pub(crate) span: TextSpan,
     pub(crate) args: &'a [HirExprId],
+    pub(crate) arg_names: &'a [Option<SymId>],
     pub(crate) type_args: &'a [HirGenericArg],
 }
 
@@ -24,14 +27,51 @@ impl<'a> CallSite<'a> {
         expr_id: HirExprId,
         span: TextSpan,
         args: &'a [HirExprId],
+        arg_names: &'a [Option<SymId>],
         type_args: &'a [HirGenericArg],
     ) -> CallSite<'a> {
         CallSite {
             expr_id,
             span,
             args,
+            arg_names,
             type_args,
         }
+    }
+
+    pub(crate) fn arg_name(&self, index: usize) -> Option<SymId> {
+        self.arg_names.get(index).copied().flatten()
+    }
+
+    /// Maps source-order arguments to parameter positions, honoring named
+    /// arguments. Invalid shapes are diagnosed separately by the checker.
+    pub(crate) fn map_to_params(&self, param_names: &[SymId]) -> Vec<Option<HirExprId>> {
+        let mut mapped = vec![None; param_names.len()];
+        let mut next_positional = 0usize;
+        let mut seen_named = false;
+        for (index, arg) in self.args.iter().enumerate() {
+            match self.arg_name(index) {
+                None => {
+                    if seen_named {
+                        continue;
+                    }
+                    if let Some(slot) = mapped.get_mut(next_positional) {
+                        *slot = Some(*arg);
+                    }
+                    next_positional += 1;
+                }
+                Some(name) => {
+                    seen_named = true;
+                    if let Some(position) =
+                        param_names.iter().position(|candidate| *candidate == name)
+                        && mapped[position].is_none()
+                    {
+                        mapped[position] = Some(*arg);
+                    }
+                }
+            }
+        }
+        mapped
     }
 }
 
@@ -89,6 +129,40 @@ impl Checker<'_> {
             return unit_ty;
         }
         let Some(info) = self.functions.get(&callee).cloned() else {
+            if let Some(type_id) = self.type_ids.get(&callee).copied()
+                && let Some(type_info) = self.types.get(type_id).cloned()
+                && type_info.kind == TypeDeclKind::Distinct
+            {
+                if type_info.fields.len() != 1 || self.resolve(type_info.fields[0].0) != "value" {
+                    self.error(
+                        DiagCode::TypeMismatch,
+                        site.span,
+                        format!(
+                            "distinct struct `{}` has no tuple constructor; use a struct literal",
+                            self.resolve(callee)
+                        ),
+                    );
+                    return Ty::Aggregate(type_id);
+                }
+                if site.args.len() != 1 || site.arg_name(0).is_some() {
+                    self.error(
+                        DiagCode::TypeMismatch,
+                        site.span,
+                        format!(
+                            "distinct struct constructor `{}` expects one positional base value",
+                            self.resolve(callee)
+                        ),
+                    );
+                    for arg in site.args {
+                        let _ = self.check_expr(*arg, None, locals);
+                    }
+                    return Ty::Aggregate(type_id);
+                }
+                let base_ty = type_info.fields[0].1.clone();
+                let actual = self.check_expr(site.args[0], Some(base_ty.clone()), locals);
+                self.require_type(actual, base_ty, site.args[0]);
+                return Ty::Aggregate(type_id);
+            }
             self.error(
                 DiagCode::UndefinedSymbol,
                 site.span,
@@ -485,6 +559,7 @@ impl Checker<'_> {
                         is_extern: false,
                         params: required.signature.params.clone(),
                         param_modes: required.signature.param_modes.clone(),
+                        param_names: required.signature.param_names.clone(),
                         ret: required.signature.ret.clone(),
                         allowed: required.signature.allowed_effects.clone(),
                         forbidden: required.signature.forbidden_effects.clone(),
@@ -1109,13 +1184,88 @@ impl Checker<'_> {
         info.ret
     }
 
+    fn validate_call_args(
+        &mut self,
+        info: &FunctionInfo,
+        site: &CallSite<'_>,
+    ) -> Vec<Option<HirExprId>> {
+        let args = site.args;
+        let span = site.span;
+        if args.len() != info.params.len() {
+            self.error(
+                DiagCode::TypeMismatch,
+                span,
+                "call argument count does not match the callee",
+            );
+        }
+        let mut mapped = vec![None; info.params.len()];
+        let mut next_positional = 0usize;
+        let mut seen_named = false;
+        let mut bad_named = false;
+        for (index, arg) in args.iter().enumerate() {
+            match site.arg_name(index) {
+                None => {
+                    if seen_named {
+                        self.error(
+                            DiagCode::TypeMismatch,
+                            span,
+                            "positional argument cannot follow a named argument",
+                        );
+                        bad_named = true;
+                        continue;
+                    }
+                    if let Some(slot) = mapped.get_mut(next_positional) {
+                        *slot = Some(*arg);
+                    }
+                    next_positional += 1;
+                }
+                Some(name) => {
+                    seen_named = true;
+                    if let Some(position) = info
+                        .param_names
+                        .iter()
+                        .position(|candidate| *candidate == name)
+                    {
+                        if mapped[position].is_some() {
+                            self.error(
+                                DiagCode::TypeMismatch,
+                                span,
+                                format!(
+                                    "duplicate argument for parameter `{}`",
+                                    self.resolve(name)
+                                ),
+                            );
+                            bad_named = true;
+                        } else {
+                            mapped[position] = Some(*arg);
+                        }
+                    } else {
+                        self.error(
+                            DiagCode::UndefinedSymbol,
+                            span,
+                            format!("unknown named argument `{}`", self.resolve(name)),
+                        );
+                        bad_named = true;
+                    }
+                }
+            }
+        }
+        if !bad_named && args.len() == info.params.len() && mapped.iter().any(Option::is_none) {
+            self.error(
+                DiagCode::TypeMismatch,
+                span,
+                "call is missing a required argument",
+            );
+        }
+        mapped
+    }
+
     fn check_signature(
         &mut self,
         info: &FunctionInfo,
         site: &CallSite<'_>,
         locals: &mut BTreeMap<SymId, LocalInfo>,
     ) {
-        let args = site.args;
         let span = site.span;
         if !info.error_effects.is_empty() {
             self.observed_errors
@@ -1183,28 +1333,25 @@ impl Checker<'_> {
                 );
             }
         }
-        if args.len() != info.params.len() {
-            self.error(
-                DiagCode::TypeMismatch,
-                span,
-                "call argument count does not match the callee",
-            );
-        }
+        let mapped_args = self.validate_call_args(info, site);
 
         let mut arg_paths = Vec::new();
-        for (index, arg) in args.iter().enumerate() {
+        for (index, arg) in mapped_args.iter().enumerate() {
+            let Some(arg) = *arg else {
+                continue;
+            };
             let mode = info
                 .param_modes
                 .get(index)
                 .copied()
                 .unwrap_or(ParamMode::In);
-            if let Some(path) = self.place_path(*arg) {
+            if let Some(path) = self.place_path(arg) {
                 if self.this_projection_violation(&path) {
                     self.error(
                         DiagCode::FieldProjectionViolation,
                         self.hir
                             .exprs
-                            .get(*arg)
+                            .get(arg)
                             .map(|expr| expr.span)
                             .unwrap_or(span),
                         "`this` or a projected field is passed outside the inout(...) list",
@@ -1218,7 +1365,7 @@ impl Checker<'_> {
                         DiagCode::AssignToImmutable,
                         self.hir
                             .exprs
-                            .get(*arg)
+                            .get(arg)
                             .map(|expr| expr.span)
                             .unwrap_or(span),
                         "cannot pass an immutable place by inout/out",
@@ -1243,7 +1390,13 @@ impl Checker<'_> {
             }
         }
 
-        for (index, (arg, expected)) in args.iter().zip(&info.params).enumerate() {
+        for (index, arg) in mapped_args.iter().enumerate() {
+            let Some(arg) = *arg else {
+                continue;
+            };
+            let Some(expected) = info.params.get(index) else {
+                continue;
+            };
             let mode = info
                 .param_modes
                 .get(index)
@@ -1252,7 +1405,7 @@ impl Checker<'_> {
             let is_move = self
                 .hir
                 .exprs
-                .get(*arg)
+                .get(arg)
                 .is_some_and(|expr| matches!(expr.kind, HirExprKind::Move(_)));
             if mode == ParamMode::Move && self.is_move_only_ty(expected) && !is_move {
                 self.error(
@@ -1261,14 +1414,14 @@ impl Checker<'_> {
                     "move-only argument requires an explicit move",
                 );
             }
-            let actual = self.check_expr(*arg, Some(expected.clone()), locals);
+            let actual = self.check_expr(arg, Some(expected.clone()), locals);
             let inout_read_only_slice = matches!(mode, ParamMode::Inout)
                 && matches!(actual, Ty::Slice { mutable: false, .. })
                 && matches!(expected, Ty::Slice { mutable: true, .. });
             if inout_read_only_slice {
                 continue;
             }
-            self.require_type(actual, expected.clone(), *arg);
+            self.require_type(actual, expected.clone(), arg);
         }
     }
 }

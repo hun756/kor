@@ -32,6 +32,7 @@ import sema.bctx_types {
     boolE,
     compat,
     condOk,
+    conformsToItem,
     constIndexValue,
     countTypeArgs,
     elemTy,
@@ -63,6 +64,7 @@ import sema.bctx_preds {
     literalAssignOk,
     nodeEnd,
     noteConsume,
+    ownerItemOf,
     syncOwnerIs
 }
 import sema.bctx_walk {
@@ -83,10 +85,12 @@ import sema.model {
     GEN_NO_DEFAULT,
     SemaProgram,
     findTypeItem,
+    isAnyIface,
     ownerSpanOf
 }
 import sema.scan_spec { pushTypeSpec }
 import sema.check_extra { resolveTypeRefSpec }
+import sema.check_top { resolveTypeRefNode }
 import sema.ty {
     ARRAY_LEN_PARAM,
     TY_BOOL,
@@ -101,6 +105,7 @@ import sema.ty {
     TY_VOID,
     TyId,
     TyKind,
+    isNumericKind,
     namedTy,
     plainTy,
     wrappedTy
@@ -583,6 +588,54 @@ func walkExprNode(
         }
         lhs = applyBinary(inout prog, inout interner, inout c, lhs, op, opIdx, rhs)
         return lhs
+    }
+    if kind == NodeKind.CastExpr {
+        const lhsId = firstChildOf(c.nodes, exprId)
+        let lhs = blankE()
+        if lhsId != NO_NODE {
+            lhs = hook.walk(inout prog, inout interner, inout c, lhsId, inout hook)
+        }
+        const trId = findChildKind(c.nodes, exprId, NodeKind.TypeRef)
+        let tgtTy: TyId = TY_UNKNOWN
+        if trId != NO_NODE {
+            tgtTy = resolveTypeRefNode(
+                inout prog,
+                c.src,
+                c.toks,
+                c.nodes,
+                trId.toUsize(),
+                c.itemIdx,
+                inout interner
+            )
+            refreshPool(inout prog, inout c)
+        }
+        const tgtK = kindOf(c, tgtTy)
+        if tgtK == .Poly {
+            const pnCast = poolGet(c, tgtTy)
+            const ifaceCast = pnCast.data
+            if isAnyIface(prog, ifaceCast) {
+                if nodeMentionsCbRegion(c, lhsId, 0) || cbRegionTy(c, lhs.ty) {
+                    emitTok(inout c, .SliceEscape, lhs.sym, node.firstTok)
+                }
+                return litE(tgtTy)
+            }
+            const aItemCast = ownerItemOf(c, lhs.ty)
+            if aItemCast != NO_ITEM && conformsToItem(prog, aItemCast, ifaceCast) {
+                return litE(tgtTy)
+            }
+            emitTok(inout c, .TypeMismatch, lhs.sym, node.firstTok)
+            return litE(tgtTy)
+        }
+        if isNumericKind(tgtK) && (isNumericKind(kindOf(c, lhs.ty)) || lhs.ty == TY_INTLIT || lhs.ty == TY_FLOATLIT) {
+            return litE(tgtTy)
+        }
+        if tgtTy != TY_UNKNOWN && tgtTy != TY_NONE && compat(inout prog, c, tgtTy, lhs.ty) {
+            return litE(tgtTy)
+        }
+        if tgtTy != TY_UNKNOWN && tgtTy != TY_NONE {
+            emitTok(inout c, .TypeMismatch, lhs.sym, node.firstTok)
+        }
+        return litE(tgtTy)
     }
     if kind == NodeKind.UnaryExpr {
         const opIdx = node.firstTok
@@ -1363,6 +1416,8 @@ export func checkModuleBodies(
         mutPtrSym: interner.intern("mutPtr"),
         listSym: interner.intern("List"),
         listModSym: interner.intern("std.list"),
+        arenaAllocSym: interner.intern("ArenaAlloc"),
+        anyFrameAllocSym: interner.intern("AnyFrameAlloc"),
         mutexSym: interner.intern("Mutex"),
         mutexModSym: interner.intern("sys.sync"),
         atomicSym: interner.intern("Atomic"),

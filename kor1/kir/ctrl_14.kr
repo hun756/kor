@@ -101,6 +101,7 @@ import kir.pat {
     patternCond
 }
 import kir.tymap { applySubst, fieldTyKir, plainStructTyOf, simdAppKir, isSimdAppTy, isUninitAppTy, tupleStructTyOf, uninitAppKir }
+import kir.tymap_extra { typeKirFromToks }
 import kir.tymap_types { ensureMonoType }
 import kir.tymap_generics {
     enumItemOfTy,
@@ -111,14 +112,16 @@ import kir.tymap_generics {
 }
 import kir.tymap_mono { parseTypeArgsFromToks, semaFieldTyOf, semaTyFromToks, typeArgFromToks }
 import syntax.parser_core { skipTrivia, tokIs, tokText }
-import kir.types { KOP_ADD_WRAP, KTY_ARRAY, KirModule }
-import sema.ty { TY_NONE, TyId }
+import syntax.ast { argValueOf }
+import kir.types { KOP_ADD_WRAP, KTY_ARRAY, KTY_PTR, KirModule }
+import sema.ty { TY_NONE, TyId, TyKind, namedTy }
 import std.interner { Interner }
 import std.list { List }
 import std.str { strEq }
 import syntax.kind { NodeKind, NO_NODE }
 import syntax.tree { firstChildOf, nextSiblingOf }
 import hir.types { ISO_LOCK_SYM, LAYOUT_BITFIELD, LAYOUT_PACKED }
+import kir.ctrl_00 { storePolyFat }
 import kir.ctrl_01 {
     armBodyNode,
     bindAtSymbols,
@@ -593,6 +596,182 @@ export func lowerTupleExprNode(
         return placeEId(st, slot, slot, st, true, tupleSema)
     }
     return placeE(st, slot, slot, st, true)
+}
+
+export func lowerAsCastNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32,
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal uses { Alloc.Heap } {
+    const node = mv.nodes[nodeId.toUsize()]
+    const start = node.firstTok
+    const stop = node.firstTok + node.tokCount
+    if stop > mv.toks.len {
+        return badE()
+    }
+    let asPos = stop
+    let depth: i32 = 0
+    let i = start
+    while i < stop {
+        if tokIs(mv.src, mv.toks, i, "(") || tokIs(mv.src, mv.toks, i, "[") || tokIs(
+            mv.src,
+            mv.toks,
+            i,
+            "{"
+        ) || tokIs(mv.src, mv.toks, i, "<") {
+            depth += 1
+        } else if tokIs(mv.src, mv.toks, i, ")") || tokIs(mv.src, mv.toks, i, "]") || tokIs(
+            mv.src,
+            mv.toks,
+            i,
+            "}"
+        ) || tokIs(mv.src, mv.toks, i, ">") {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if depth == 0 && tokIs(mv.src, mv.toks, i, "as") {
+            asPos = i
+            break
+        }
+        i += 1
+    }
+    if asPos >= stop || asPos <= start || asPos + 1 >= stop {
+        return badE()
+    }
+    let tfrom = asPos + 1
+    skipTrivia(mv.toks, inout tfrom)
+    if tfrom >= stop {
+        return badE()
+    }
+    const targetSema = semaTyFromToks(inout m, inout c, tfrom, stop, inout interner, mv)
+    if targetSema == TY_NONE {
+        return badE()
+    }
+    const targetNode = c.types.pool.get(targetSema)
+    const leftId = firstChildOf(mv.nodes, nodeId)
+    if leftId == NO_NODE || mv.nodes[leftId.toUsize()].firstTok >= asPos {
+        return badE()
+    }
+    if targetNode.kind == .Poly {
+        const src = hook.expr(
+            inout m,
+            inout c,
+            inout interner,
+            leftId,
+            NO_TY,
+            true, mv, inout hook)
+        const fatTy = typeKirFromToks(inout m, inout c, tfrom, stop, inout interner, mv)
+        if fatTy == NO_TY {
+            return badE()
+        }
+        const fatSlot = stackSlot(inout m, inout c, fatTy)
+        if fatSlot == NO_VAL {
+            return badE()
+        }
+        const dstPlace = placeEId(fatTy, fatSlot, fatSlot, fatTy, true, targetSema)
+        storePolyFat(inout m, inout c, inout interner, dstPlace, src)
+        return placeEId(fatTy, fatSlot, fatSlot, fatTy, true, targetSema)
+    }
+    const targetKir = typeKirFromToks(inout m, inout c, tfrom, stop, inout interner, mv)
+    if targetKir == NO_TY {
+        return badE()
+    }
+    const src = hook.expr(
+        inout m,
+        inout c,
+        inout interner,
+        leftId,
+        targetKir,
+        true, mv, inout hook)
+    let out = valE(targetKir, coerce(inout m, inout c, src, targetKir))
+    out.placeId = targetSema
+    return out
+}
+
+// Sprint 78: positional `Name(base)` constructor for a single-field value
+// aggregate (distinct struct tuple form). Materializes the base value in the
+// synthesized `value` field at offset 0: layout size/align equal the base type
+// (zero extra bytes), and `.value` reads lower as a direct base load.
+export func lowerAggregateCtorNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    item: u32,
+    argListId: u32,
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal uses { Alloc.Heap } {
+    if item == NO_ITEM || item.toUsize() >= c.module.items.len {
+        return badE()
+    }
+    const it = c.module.items[item.toUsize()]
+    if it.fieldCount != 1 || it.genericCount != 0 {
+        return badE()
+    }
+    const structTy = itemTyKir(inout m, inout c, item)
+    if structTy == NO_TY {
+        return badE()
+    }
+    const fieldTy = fieldTypeAt(m, structTy, 0)
+    if fieldTy == NO_TY {
+        return badE()
+    }
+    const argId = firstChildOf(mv.nodes, argListId)
+    if argId == NO_NODE {
+        return badE()
+    }
+    const valId = argValueOf(mv.nodes, argId)
+    if valId == NO_NODE {
+        return badE()
+    }
+    const nextArg = nextSiblingOf(mv.nodes, argId)
+    if nextArg != NO_NODE {
+        return badE()
+    }
+    const fval = hook.expr(
+        inout m,
+        inout c,
+        inout interner,
+        valId,
+        fieldTy,
+        true, mv, inout hook)
+    if fval.v == NO_VAL && fval.ptr == NO_VAL {
+        return badE()
+    }
+    const slotPtr = stackSlot(inout m, inout c, structTy)
+    if slotPtr == NO_VAL {
+        return badE()
+    }
+    const fp = fieldPtr(inout m, inout c, slotPtr, 0, true)
+    if fp == NO_VAL {
+        return badE()
+    }
+    let fsrc = fval.v
+    if fsrc == NO_VAL {
+        fsrc = fval.ptr
+    }
+    if isAggregateKir(m, fieldTy) || typeTagOf(m, fieldTy) == KTY_ARRAY {
+        const srcV = kirAggregateSourceImpl(
+            inout m,
+            inout c,
+            inout interner,
+            fsrc,
+            fval.ty,
+            fieldTy)
+        if srcV != NO_VAL {
+            copyAggregate(inout m, inout c, fp, srcV, fieldTy)
+        }
+    } else {
+        memStore(
+            inout m,
+            inout c,
+            fp,
+            coerce(inout m, inout c, valE(fval.ty, fsrc), fieldTy)
+        )
+    }
+    ownedDisarmSym(inout m, inout c, fval.sym)
+    let outV = placeE(structTy, slotPtr, slotPtr, structTy, true)
+    outV.placeId = c.types.pool.intern(namedTy(TyKind.Aggregate, item))
+    return outV
 }
 
 export func lowerStructLitNode(

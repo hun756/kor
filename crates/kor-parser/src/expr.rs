@@ -751,10 +751,36 @@ impl Parser<'_> {
         let saved = self.stop_at_newline;
         self.stop_at_newline = false;
         if self.peek() != SyntaxKind::RParen {
-            self.parse_comma_separated(SyntaxKind::RParen, true);
+            while !matches!(self.peek(), SyntaxKind::RParen | SyntaxKind::Eof) {
+                let before = self.position;
+                self.parse_arg();
+                if self.position == before {
+                    self.bump();
+                }
+                self.consume_trivia();
+                if self.peek() == SyntaxKind::Comma {
+                    self.bump();
+                    self.consume_trivia();
+                } else {
+                    break;
+                }
+            }
         }
         self.stop_at_newline = saved;
         self.expect(SyntaxKind::RParen);
+        self.builder.finish_node();
+    }
+
+    fn parse_arg(&mut self) {
+        self.builder.start_node(SyntaxKind::Arg.into());
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Ident && self.peek_significant(1) == Some(SyntaxKind::Colon) {
+            self.bump();
+            self.consume_trivia();
+            self.expect(SyntaxKind::Colon);
+            self.consume_trivia();
+        }
+        self.expression(0, true);
         self.builder.finish_node();
     }
 }

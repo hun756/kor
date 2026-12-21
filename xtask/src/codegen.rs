@@ -297,6 +297,14 @@ summary = "BiDi controls are forbidden."
                 .any(|entry| entry.name == "InvalidToken")
         );
         assert!(registry.diag.iter().all(|entry| entry.code != "E0005"));
+        for code in [
+            "E0274", "E0201", "E0320", "E0250", "E0101", "E0410", "E0302", "E0289",
+        ] {
+            assert!(
+                registry.diag.iter().any(|entry| entry.code == code),
+                "missing sprint 78 diagnostic code {code}"
+            );
+        }
     }
 
     #[test]
@@ -475,6 +483,9 @@ const KOR_TOKENS: &[(&str, &str)] = &[
     ("]", "RBracket"),
     ("common", "Common"),
     ("forward", "Forward"),
+    ("distinct", "Distinct"),
+    ("poly", "Poly"),
+    ("thin", "Thin"),
 ];
 
 fn token_variant(text: &str) -> String {

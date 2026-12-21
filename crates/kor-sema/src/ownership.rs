@@ -446,7 +446,10 @@ impl Checker<'_> {
                 if linear && info.kind == TypeDeclKind::LinearClass {
                     return true;
                 }
-                if !linear && info.kind != TypeDeclKind::Struct {
+                if !linear
+                    && info.kind != TypeDeclKind::Struct
+                    && info.kind != TypeDeclKind::Distinct
+                {
                     return true;
                 }
                 let fields = crate::ty::substitute_fields(&info.fields, args);
@@ -465,7 +468,7 @@ impl Checker<'_> {
         if linear && info.kind == TypeDeclKind::LinearClass {
             return true;
         }
-        if !linear && info.kind != TypeDeclKind::Struct {
+        if !linear && info.kind != TypeDeclKind::Struct && info.kind != TypeDeclKind::Distinct {
             return true;
         }
         info.fields

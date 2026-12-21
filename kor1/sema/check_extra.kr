@@ -46,7 +46,18 @@ import std.str { Str, strEq, startsWith }
 import std.list { List }
 import ws.manifest { WsManifest }
 import sema.check_impl { genOwnerModOf, substGenDefaultTy, resolveFxSymMask }
-import sema.assoc { AssocMask, resolveProjection }
+import sema.assoc {
+    ASSOC_KIND_EFFECTS,
+    ASSOC_KIND_ERROR,
+    ASSOC_KIND_FORBIDS,
+    AssocMask,
+    assocCanonicalSlot,
+    assocDirectValue,
+    assocErrorSymOf,
+    assocKindDeclared,
+    assocKindFromName,
+    resolveProjection
+}
 
 func findFxGenericContext(
     prog: SemaProgram,
@@ -145,8 +156,57 @@ export func resolveTypeRefSpec(
     itemGenericCount: usize,
     inout interner: Interner
 ): TyId uses { Alloc.Heap } {
+    return resolveTypeRefSpecCtx(
+        inout prog,
+        modIdx,
+        spec,
+        ownerGenericStart,
+        ownerGenericCount,
+        itemGenericStart,
+        itemGenericCount,
+        NONE_ITEM,
+        inout interner
+    )
+}
+
+export func resolveTypeRefSpecForItem(
+    inout prog: SemaProgram,
+    modIdx: u32,
+    spec: TypeRefSpec,
+    ownerGenericStart: usize,
+    ownerGenericCount: usize,
+    itemGenericStart: usize,
+    itemGenericCount: usize,
+    ctxItem: u32,
+    inout interner: Interner
+): TyId uses { Alloc.Heap } {
+    return resolveTypeRefSpecCtx(
+        inout prog,
+        modIdx,
+        spec,
+        ownerGenericStart,
+        ownerGenericCount,
+        itemGenericStart,
+        itemGenericCount,
+        ctxItem,
+        inout interner
+    )
+}
+
+func resolveTypeRefSpecCtx(
+    inout prog: SemaProgram,
+    modIdx: u32,
+    spec: TypeRefSpec,
+    ownerGenericStart: usize,
+    ownerGenericCount: usize,
+    itemGenericStart: usize,
+    itemGenericCount: usize,
+    ctxItem: u32,
+    inout interner: Interner
+): TyId uses { Alloc.Heap } {
     if spec.isFxArg {
-        return prog.pool.intern(constArg(0x80000000 | (spec.fxArgMask & 0xFFFFFFFF).toU32()))
+        const packedFx: u32 = 0x80000000 | ((spec.fxArgMask & 0xFFFF).toU32() | ((spec.fxArgProp & 0x7FFF) << 16))
+        return prog.pool.intern(constArg(packedFx))
     }
     if spec.isNeverArg {
         return TY_VOID
@@ -168,7 +228,7 @@ export func resolveTypeRefSpec(
                 continue
             }
             const childSpecT = prog.typeSpecs.asSlice()[childIdxT]
-            tmembers.push(resolveTypeRefSpec(
+            tmembers.push(resolveTypeRefSpecCtx(
                 inout prog,
                 modIdx,
                 childSpecT,
@@ -176,7 +236,7 @@ export func resolveTypeRefSpec(
                 ownerGenericCount,
                 itemGenericStart,
                 itemGenericCount,
-                inout interner
+                ctxItem, inout interner
                 ))
         }
         if tmembers.len() == 0 {
@@ -185,15 +245,21 @@ export func resolveTypeRefSpec(
         return prog.pool.internTuple(tmembers.asSlice())
     }
     if spec.baseSym == ERR_UNION_SYM {
-        let concreteErr: TyId = TY_NONE
-        let genericErr: TyId = TY_NONE
+        let members = List<TyId>.withCapacity(spec.argCount)
+        defer {
+            (move members).free()
+        }
+        let genMembers = List<TyId>.withCapacity(spec.argCount)
+        defer {
+            (move genMembers).free()
+        }
         for aiU in 0..spec.argCount {
             const childIdxU = prog.typeArgSpecs.asSlice()[spec.argStart + aiU].toUsize()
             if childIdxU >= prog.typeSpecs.len() {
                 continue
             }
             const childSpecU = prog.typeSpecs.asSlice()[childIdxU]
-            const termU = resolveTypeRefSpec(
+            const termU = resolveTypeRefSpecCtx(
                 inout prog,
                 modIdx,
                 childSpecU,
@@ -201,24 +267,25 @@ export func resolveTypeRefSpec(
                 ownerGenericCount,
                 itemGenericStart,
                 itemGenericCount,
-                inout interner
+                ctxItem, inout interner
             )
             if termU == TY_NONE || termU == TY_UNKNOWN || termU == TY_VOID {
                 continue
             }
             const kindU = prog.pool.get(termU).kind
             if kindU == .TypeParam {
-                if genericErr == TY_NONE {
-                    genericErr = termU
-                }
-            } else if concreteErr == TY_NONE {
-                concreteErr = termU
+                genMembers.push(termU)
+            } else {
+                members.push(termU)
             }
         }
-        if concreteErr != TY_NONE {
-            return concreteErr
+        if members.len() > 0 {
+            return prog.pool.internErrorUnion(members.asSlice())
         }
-        return genericErr
+        if genMembers.len() > 0 {
+            return prog.pool.internErrorUnion(genMembers.asSlice())
+        }
+        return TY_NONE
     }
     if spec.isFn {
         let fargs = List<TyId>.withCapacity(spec.argCount)
@@ -228,7 +295,7 @@ export func resolveTypeRefSpec(
         for ai in 0..spec.argCount {
             let childIdx = prog.typeArgSpecs.asSlice()[spec.argStart + ai].toUsize()
             let childSpec = prog.typeSpecs.asSlice()[childIdx]
-            fargs.push(resolveTypeRefSpec(
+            fargs.push(resolveTypeRefSpecCtx(
                 inout prog,
                 modIdx,
                 childSpec,
@@ -236,13 +303,13 @@ export func resolveTypeRefSpec(
                 ownerGenericCount,
                 itemGenericStart,
                 itemGenericCount,
-                inout interner
+                ctxItem, inout interner
                 ))
         }
         let fret: TyId = TY_VOID
         if spec.fnRetSpec != 0xFFFFFFFF && spec.fnRetSpec.toUsize() < prog.typeSpecs.len() {
             let retSpec = prog.typeSpecs.asSlice()[spec.fnRetSpec.toUsize()]
-            fret = resolveTypeRefSpec(
+            fret = resolveTypeRefSpecCtx(
                 inout prog,
                 modIdx,
                 retSpec,
@@ -250,13 +317,13 @@ export func resolveTypeRefSpec(
                 ownerGenericCount,
                 itemGenericStart,
                 itemGenericCount,
-                inout interner
+                ctxItem, inout interner
             )
         }
         let ferr: TyId = TY_NONE
         if spec.fnErrSpec != 0xFFFFFFFF && spec.fnErrSpec.toUsize() < prog.typeSpecs.len() {
             let errSpec = prog.typeSpecs.asSlice()[spec.fnErrSpec.toUsize()]
-            const ety = resolveTypeRefSpec(
+            const ety = resolveTypeRefSpecCtx(
                 inout prog,
                 modIdx,
                 errSpec,
@@ -264,7 +331,7 @@ export func resolveTypeRefSpec(
                 ownerGenericCount,
                 itemGenericStart,
                 itemGenericCount,
-                inout interner
+                ctxItem, inout interner
             )
             if ety != TY_NONE && ety != TY_UNKNOWN {
                 ferr = ety
@@ -326,7 +393,7 @@ export func resolveTypeRefSpec(
             return TY_UNKNOWN
         }
         let innerSpec = prog.typeSpecs.asSlice()[innerIdx]
-        let innerTy = resolveTypeRefSpec(
+        let innerTy = resolveTypeRefSpecCtx(
             inout prog,
             modIdx,
             innerSpec,
@@ -334,7 +401,7 @@ export func resolveTypeRefSpec(
             ownerGenericCount,
             itemGenericStart,
             itemGenericCount,
-            inout interner
+            ctxItem, inout interner
         )
         if innerTy == TY_NONE || innerTy == TY_UNKNOWN {
             return TY_UNKNOWN
@@ -370,7 +437,7 @@ export func resolveTypeRefSpec(
             return TY_UNKNOWN
         }
         const innerSpecP = prog.typeSpecs.asSlice()[innerIdxP]
-        const innerTyP = resolveTypeRefSpec(
+        const innerTyP = resolveTypeRefSpecCtx(
             inout prog,
             modIdx,
             innerSpecP,
@@ -378,7 +445,7 @@ export func resolveTypeRefSpec(
             ownerGenericCount,
             itemGenericStart,
             itemGenericCount,
-            inout interner
+            ctxItem, inout interner
         )
         if innerTyP == TY_NONE || innerTyP == TY_UNKNOWN {
             return TY_UNKNOWN
@@ -431,7 +498,7 @@ export func resolveTypeRefSpec(
             return TY_UNKNOWN
         }
         let innerSpec2 = prog.typeSpecs.asSlice()[innerIdx2]
-        let innerTy2 = resolveTypeRefSpec(
+        let innerTy2 = resolveTypeRefSpecCtx(
             inout prog,
             modIdx,
             innerSpec2,
@@ -439,7 +506,7 @@ export func resolveTypeRefSpec(
             ownerGenericCount,
             itemGenericStart,
             itemGenericCount,
-            inout interner
+            ctxItem, inout interner
         )
         if innerTy2 == TY_NONE || innerTy2 == TY_UNKNOWN {
             return TY_UNKNOWN
@@ -476,7 +543,7 @@ export func resolveTypeRefSpec(
             return TY_UNKNOWN
         }
         let leafSpec = prog.typeSpecs.asSlice()[prog.typeArgSpecs.asSlice()[spec.argStart + 1].toUsize()]
-        let leafTy = resolveTypeRefSpec(
+        let leafTy = resolveTypeRefSpecCtx(
             inout prog,
             modIdx,
             leafSpec,
@@ -484,7 +551,7 @@ export func resolveTypeRefSpec(
             ownerGenericCount,
             itemGenericStart,
             itemGenericCount,
-            inout interner
+            ctxItem, inout interner
         )
         if leafTy == TY_NONE || leafTy == TY_UNKNOWN {
             return TY_UNKNOWN
@@ -499,7 +566,7 @@ export func resolveTypeRefSpec(
             return TY_UNKNOWN
         }
         let innerSpec = prog.typeSpecs.asSlice()[prog.typeArgSpecs.asSlice()[spec.argStart].toUsize()]
-        let innerTy = resolveTypeRefSpec(
+        let innerTy = resolveTypeRefSpecCtx(
             inout prog,
             modIdx,
             innerSpec,
@@ -507,7 +574,7 @@ export func resolveTypeRefSpec(
             ownerGenericCount,
             itemGenericStart,
             itemGenericCount,
-            inout interner
+            ctxItem, inout interner
         )
         if innerTy == TY_NONE || innerTy == TY_UNKNOWN {
             return TY_UNKNOWN
@@ -518,12 +585,19 @@ export func resolveTypeRefSpec(
         if itemIdx == NONE_ITEM {
             base = TY_UNKNOWN
         } else {
-            let args = List<TyId>.withCapacity(spec.argCount)
-            defer (move args).free()
+            const targetIt = prog.items.asSlice()[itemIdx.toUsize()]
+            let posArgs = List<TyId>.withCapacity(spec.argCount)
+            defer (move posArgs).free()
+            let assocVals = List<TyId>.withCapacity(3)
+            defer (move assocVals).free()
+            assocVals.push(TY_NONE)
+            assocVals.push(TY_NONE)
+            assocVals.push(TY_NONE)
+            let hasNamedAssoc = false
             for ai in 0..spec.argCount {
                 const childIdx = prog.typeArgSpecs.asSlice()[spec.argStart + ai].toUsize()
                 const childSpec = prog.typeSpecs.asSlice()[childIdx]
-                args.push(resolveTypeRefSpec(
+                const val = resolveTypeRefSpecCtx(
                     inout prog,
                     modIdx,
                     childSpec,
@@ -531,18 +605,27 @@ export func resolveTypeRefSpec(
                     ownerGenericCount,
                     itemGenericStart,
                     itemGenericCount,
-                    inout interner
-                    ))
+                    ctxItem, inout interner
+                )
+                if childSpec.isAssocArg {
+                    const kindA = assocKindFromName(inout interner, childSpec.assocNameSym)
+                    const slotA = assocCanonicalSlot(kindA)
+                    if slotA >= 0 && slotA.toUsize() < assocVals.len() {
+                        const _ = assocVals.set(slotA.toUsize(), val)
+                        hasNamedAssoc = true
+                    }
+                } else {
+                    posArgs.push(val)
+                }
             }
-            const targetIt = prog.items.asSlice()[itemIdx.toUsize()]
-            while args.len() < targetIt.genericCount {
-                const flat = targetIt.genericStart + args.len()
+            while posArgs.len() < targetIt.genericCount {
+                const flat = targetIt.genericStart + posArgs.len()
                 if flat >= prog.genKind.len() {
                     break
                 }
                 const gk = prog.genKind.asSlice()[flat]
                 if gk == GENK_EFFECTS {
-                    args.push(TY_NONE)
+                    posArgs.push(TY_NONE)
                     continue
                 }
                 if flat >= prog.genDefaultSpec.len() || prog.genDefaultSpec.asSlice()[flat] == GEN_NO_DEFAULT {
@@ -555,10 +638,41 @@ export func resolveTypeRefSpec(
                 if rawDefault == 0 {
                     break
                 }
-                const dv = substGenDefaultTy(inout prog, rawDefault, args.asSlice(), 0)
-                args.push(dv)
+                const dv = substGenDefaultTy(inout prog, rawDefault, posArgs.asSlice(), 0)
+                posArgs.push(dv)
             }
-            base = prog.pool.internGenericApp(itemIdx, args.asSlice())
+            if targetIt.kind == .Interface && (hasNamedAssoc || assocKindDeclared(prog, itemIdx, ASSOC_KIND_ERROR) || assocKindDeclared(prog, itemIdx, ASSOC_KIND_EFFECTS) || assocKindDeclared(prog, itemIdx, ASSOC_KIND_FORBIDS)) {
+                if assocVals.asSlice()[0] == TY_NONE {
+                    const errName = interner.intern("Err")
+                    const errDefSym = assocErrorSymOf(prog, itemIdx, errName)
+                    if errDefSym != 0 {
+                        const errTy = resolveBaseTy(inout prog, modIdx, errDefSym, inout interner)
+                        if errTy != TY_UNKNOWN {
+                            const _ = assocVals.set(0, errTy)
+                        }
+                    }
+                }
+                if assocVals.asSlice()[1] == TY_NONE {
+                    const mFx = assocDirectValue(prog, itemIdx, ASSOC_KIND_EFFECTS)
+                    if mFx.found {
+                        const packedE: u32 = 0x80000000 | ((mFx.eff & 0xFFFF).toU32() | ((mFx.propBits & 0x7FFF) << 16))
+                        const tE = prog.pool.intern(constArg(packedE))
+                        const _ = assocVals.set(1, tE)
+                    }
+                }
+                if assocVals.asSlice()[2] == TY_NONE {
+                    const mFb = assocDirectValue(prog, itemIdx, ASSOC_KIND_FORBIDS)
+                    if mFb.found {
+                        const packedF: u32 = 0x80000000 | ((mFb.eff & 0xFFFF).toU32() | ((mFb.propBits & 0x7FFF) << 16))
+                        const tF = prog.pool.intern(constArg(packedF))
+                        const _ = assocVals.set(2, tF)
+                    }
+                }
+                posArgs.push(assocVals.asSlice()[0])
+                posArgs.push(assocVals.asSlice()[1])
+                posArgs.push(assocVals.asSlice()[2])
+            }
+            base = prog.pool.internGenericApp(itemIdx, posArgs.asSlice())
             // Sprint 59: record concrete instantiations for the
             // staticAssert post-pass (constructor asserts of the
             // owner item are evaluated against these arguments).
@@ -574,16 +688,26 @@ export func resolveTypeRefSpec(
                     prog.instOwners.push(itemIdx)
                     prog.instKinds.push(0)
                     prog.instArgStart.push(prog.instArgs.len())
-                    prog.instArgCount.push(args.len())
-                    for giR in 0..args.len() {
-                        prog.instArgs.push(args.asSlice()[giR])
+                    prog.instArgCount.push(posArgs.len())
+                    for giR in 0..posArgs.len() {
+                        prog.instArgs.push(posArgs.asSlice()[giR])
                     }
                 }
             }
         }
     } else {
         // Named types are keyed by item index, which stays unique across modules.
-        base = resolveBaseTy(inout prog, modIdx, spec.baseSym, inout interner)
+        let resolvedBase: TyId = TY_UNKNOWN
+        if ctxItem != NONE_ITEM {
+            const aSym = assocErrorSymOf(prog, ctxItem, spec.baseSym)
+            if aSym != 0 {
+                resolvedBase = resolveBaseTy(inout prog, modIdx, aSym, inout interner)
+            }
+        }
+        if resolvedBase == TY_UNKNOWN || resolvedBase == TY_NONE {
+            resolvedBase = resolveBaseTy(inout prog, modIdx, spec.baseSym, inout interner)
+        }
+        base = resolvedBase
     }
     if base == TY_NONE {
         return TY_NONE
@@ -676,6 +800,7 @@ export func resolveGenDefaults(inout prog: SemaProgram, inout interner: Interner
 export func resolveParamsOf(
     inout prog: SemaProgram,
     it: SemaItem,
+    itemIdx: u32,
     owner: ArenaSpan,
     inout interner: Interner
 ) uses { Alloc.Heap } {
@@ -692,7 +817,7 @@ export func resolveParamsOf(
         }
         let tyId = TY_UNKNOWN
         if p.specIdx.toUsize() < prog.typeSpecs.len() {
-            tyId = resolveTypeRefSpec(
+            tyId = resolveTypeRefSpecForItem(
                 inout prog,
                 it.modIdx,
                 specAt(prog, p.specIdx),
@@ -700,6 +825,7 @@ export func resolveParamsOf(
                 owner.count,
                 it.genericStart,
                 it.genericCount,
+                itemIdx,
                 inout interner
             )
         }
@@ -713,6 +839,7 @@ export func resolveParamsOf(
 export func resolveFieldsOf(
     inout prog: SemaProgram,
     it: SemaItem,
+    itemIdx: u32,
     owner: ArenaSpan,
     inout interner: Interner
 ) uses { Alloc.Heap } {
@@ -729,7 +856,7 @@ export func resolveFieldsOf(
         }
         let tyId = TY_UNKNOWN
         if f.specIdx.toUsize() < prog.typeSpecs.len() {
-            tyId = resolveTypeRefSpec(
+            tyId = resolveTypeRefSpecForItem(
                 inout prog,
                 it.modIdx,
                 specAt(prog, f.specIdx),
@@ -737,6 +864,7 @@ export func resolveFieldsOf(
                 owner.count,
                 it.genericStart,
                 it.genericCount,
+                itemIdx,
                 inout interner
             )
         }
@@ -754,11 +882,11 @@ export func resolveItemSignatures(
 ) uses { Alloc.Heap } {
     const it = prog.items.asSlice()[idx]
     const owner = ownerSpanOf(prog, it)
-    resolveParamsOf(inout prog, it, owner, inout interner)
-    resolveFieldsOf(inout prog, it, owner, inout interner)
+    resolveParamsOf(inout prog, it, idx.toU32(), owner, inout interner)
+    resolveFieldsOf(inout prog, it, idx.toU32(), owner, inout interner)
     if it.kind == .Unit && it.aliasSpecIdx != NO_SPEC && it.aliasSpecIdx.toUsize() < prog.typeSpecs.len() {
         const cur = prog.items.asSlice()[idx]
-        const bty = resolveTypeRefSpec(
+        const bty = resolveTypeRefSpecForItem(
             inout prog,
             cur.modIdx,
             specAt(prog, cur.aliasSpecIdx),
@@ -766,6 +894,7 @@ export func resolveItemSignatures(
             owner.count,
             cur.genericStart,
             cur.genericCount,
+            idx.toU32(),
             inout interner
         )
         const _ = prog.items.set(
@@ -778,7 +907,7 @@ export func resolveItemSignatures(
         )
     }
     if it.retSpecIdx != NO_SPEC && it.retSpecIdx.toUsize() < prog.typeSpecs.len() {
-        const retTy = resolveTypeRefSpec(
+        const retTy = resolveTypeRefSpecForItem(
             inout prog,
             it.modIdx,
             specAt(prog, it.retSpecIdx),
@@ -786,6 +915,7 @@ export func resolveItemSignatures(
             owner.count,
             it.genericStart,
             it.genericCount,
+            idx.toU32(),
             inout interner
         )
         const _ = prog.items.set(
@@ -799,7 +929,7 @@ export func resolveItemSignatures(
     }
     if it.errSpecIdx != NO_SPEC && it.errSpecIdx.toUsize() < prog.typeSpecs.len() {
         const cur = prog.items.asSlice()[idx]
-        const ety = resolveTypeRefSpec(
+        const ety = resolveTypeRefSpecForItem(
             inout prog,
             cur.modIdx,
             specAt(prog, cur.errSpecIdx),
@@ -807,6 +937,7 @@ export func resolveItemSignatures(
             owner.count,
             cur.genericStart,
             cur.genericCount,
+            idx.toU32(),
             inout interner
         )
         if ety != TY_NONE && ety != TY_UNKNOWN {

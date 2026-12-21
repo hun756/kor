@@ -65,15 +65,39 @@ impl HirLowerer<'_> {
         let (generic_params, hir_generic_params) = self.generic_params(decl.generic_param_list());
         let conforms_to = self.conformance(decl.conformance_list());
         let conform_flat = conforms_to.iter().flatten().copied().collect::<Vec<_>>();
-        let fields = decl
+        let distinct = decl.distinct().is_some();
+        let mut fields = decl
             .field_decls()
             .map(|field| self.lower_field_decl(&field))
             .collect::<Vec<_>>();
+        if distinct && let Some(base) = decl.base() {
+            let ty = self.type_ref(Some(&base));
+            let value_name = self.interner.intern("value");
+            fields.push((
+                FieldDeclSummary {
+                    visibility: Visibility::Export,
+                    name: value_name,
+                    ty: ty.clone(),
+                    forward: None,
+                },
+                HirFieldDecl {
+                    name: value_name,
+                    ty,
+                    visibility: Visibility::Export,
+                    forward: None,
+                },
+            ));
+        }
         let methods = self.lower_methods(decl.func_decls(), name, module_profiles);
         let destroy = self.lower_destroy_decl(decl.destroy_decls().next(), name, module_profiles);
+        let kind = if distinct {
+            TypeDeclKind::Distinct
+        } else {
+            TypeDeclKind::Struct
+        };
         let summary = TypeDeclSummary {
             name,
-            kind: TypeDeclKind::Struct,
+            kind,
             visibility,
             generic_params,
             conforms_to: conform_flat,
@@ -83,7 +107,7 @@ impl HirLowerer<'_> {
         };
         self.module.types.alloc(HirTypeDecl {
             name,
-            kind: TypeDeclKind::Struct,
+            kind,
             visibility,
             generic_params: hir_generic_params,
             conforms_to,

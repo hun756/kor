@@ -2,11 +2,11 @@ module kir.tymap_mono
 
 import hir.types { HirItemKind }
 import kir.ctx { LCtx, ModView, NO_ITEM }
-import kir.ctx_eval { findTupleTy }
+import kir.ctx_eval { findTupleTy, scalarOf }
 import kir.ctx_types { findTypeItem, structOwner }
 import kir.ctx_lookup { usizeOf, tokMagnitude }
 import kir.mono { NONE_MONO, substTy }
-import kir.types { KTY_STRUCT, KirModule }
+import kir.types { KTY_STRUCT, KTY_U64, KirModule }
 import sema.ty {
     POLY_LIST_DEFAULT_INLINE,
     TY_NONE,
@@ -28,6 +28,7 @@ import kir.tymap_generics {
     fnPtrTyOf,
     kirFxArgMaskOf,
     ifaceMethodCount,
+    isAnyInterface,
     kirScanInlineCap
 }
 import kir.tymap { applySubst, resolveTyId, plainStructTyOf }
@@ -773,9 +774,17 @@ export func parseTypeArgsFromToks(
 
 // The iface-keyed vtable layout type for poly dispatch: [size, align,
 // destroyFn, one fn slot per interface method in declaration order].
+// IAny-derived interfaces append two u64 words holding the 16-byte BLAKE3
+// type_hash; non-IAny interfaces pay zero extra bytes.
 export func polyVTableStructTyOf(inout m: KirModule, inout c: LCtx, inout interner: Interner, ifaceItem: u32): u32 uses { Alloc.Heap } {
     let iit = c.module.items[ifaceItem.toUsize()]
     let slotCount = ifaceMethodCount(c, ifaceItem)
+    const anyIface = isAnyInterface(c, inout interner, ifaceItem)
+    const fieldCount = 3 + slotCount + (if anyIface {
+            2
+        } else {
+            0
+        })
     let nb = StrBuf.new()
     defer {
         (move nb).free()
@@ -786,7 +795,7 @@ export func polyVTableStructTyOf(inout m: KirModule, inout c: LCtx, inout intern
     let vName = interner.intern(nb.asStr())
     for ti in 0..m.types.len() {
         let tr = m.types.asSlice()[ti]
-        if tr.tag == KTY_STRUCT && tr.nameSym == vName && tr.listACount == 3 + slotCount {
+        if tr.tag == KTY_STRUCT && tr.nameSym == vName && tr.listACount == fieldCount {
             return ti.toU32()
         }
     }
@@ -802,6 +811,11 @@ export func polyVTableStructTyOf(inout m: KirModule, inout c: LCtx, inout intern
         let mItem = ifaceMethodAt(c, ifaceItem, si)
         fields.push(fnPtrTyOf(inout m, c, mItem))
         si += 1
+    }
+    if anyIface {
+        const u64ty = scalarOf(c, KTY_U64)
+        fields.push(u64ty)
+        fields.push(u64ty)
     }
     return plainStructTyOf(inout m, vName, fields)
 }
