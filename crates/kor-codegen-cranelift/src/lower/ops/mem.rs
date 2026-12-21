@@ -387,6 +387,11 @@ impl FunctionLowerer<'_, '_, '_> {
     //   rmw/cas -> CLIF atomic_rmw/atomic_cas (SC, stronger than asked)
     //   fence Relaxed -> nothing; else fence
     // Ordering codes: 0 Relaxed, 1 Acquire, 2 Release, 3 AcqRel, 4 SeqCst.
+    // Sprint 79 (core.atomic contract): load/store realize their exact
+    // ordering, while rmw/cas deliberately ignore the requested ordering and
+    // always emit sequentially consistent CLIF atomics. That is stronger than
+    // requested (never unsound), so alpha.1 documents it instead of weakening
+    // the backend.
     fn atomic_clif_ty(&mut self, ptr: KirValId, result: KirValId) -> Result<Type, CodegenError> {
         let _ = ptr;
         self.value_type_clif(result)?.ok_or_else(|| {
@@ -481,6 +486,8 @@ impl FunctionLowerer<'_, '_, '_> {
                 "AtomicRmw must produce a value and a state".into(),
             ));
         }
+        // Sprint 79: ordering is intentionally not weakened; CLIF atomic_rmw
+        // is sequentially consistent, which satisfies every legal ordering.
         let _ = ordering;
         let _ = self.value(state)?;
         let pointer = self.eval_operand(ptr)?;
@@ -518,6 +525,8 @@ impl FunctionLowerer<'_, '_, '_> {
                 "AtomicCas must produce a value and a state".into(),
             ));
         }
+        // Sprint 79: ordering is intentionally not weakened; CLIF atomic_cas
+        // is sequentially consistent, which satisfies every legal ordering.
         let _ = ordering;
         let _ = self.value(state)?;
         let pointer = self.eval_operand(ptr)?;
