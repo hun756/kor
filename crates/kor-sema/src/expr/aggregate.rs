@@ -106,6 +106,10 @@ impl Checker<'_> {
         locals: &mut BTreeMap<SymId, LocalInfo>,
     ) -> Ty {
         let Some(type_id) = self.type_ids.get(&type_name).copied() else {
+            if let Some(ty) = self.check_enum_variant_lit(type_name, fields, expr_id, span, locals)
+            {
+                return ty;
+            }
             self.error(
                 DiagCode::UndefinedSymbol,
                 span,
@@ -201,6 +205,140 @@ impl Checker<'_> {
             },
             None => Ty::Aggregate(type_id),
         }
+    }
+
+    fn check_enum_variant_lit(
+        &mut self,
+        type_name: SymId,
+        fields: &[(SymId, HirExprId)],
+        expr_id: HirExprId,
+        span: TextSpan,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Option<Ty> {
+        let text = self.resolve(type_name);
+        let (enum_text, variant_text) = text.rsplit_once('.')?;
+        let enum_sym = self.interner.intern(enum_text.trim());
+        let variant_sym = self.interner.intern(variant_text.trim());
+        let enum_id = self.enum_ids.get(&enum_sym).copied()?;
+        let info = self.enums.get(enum_id)?.clone();
+        let (variant_index, variant) = match info.variant(variant_sym) {
+            Some((index, variant)) => (index, variant.clone()),
+            None => {
+                self.error(
+                    DiagCode::UndefinedSymbol,
+                    span,
+                    format!(
+                        "enum `{}` has no variant `{}`",
+                        self.resolve(info.name),
+                        self.resolve(variant_sym)
+                    ),
+                );
+                return Some(Ty::Error);
+            }
+        };
+        let mut expected_fields = info.common_fields.clone();
+        let mut has_unnamed = false;
+        for (index, field_ty) in variant.fields.iter().enumerate() {
+            match variant.field_names.get(index).copied().flatten() {
+                Some(name) => expected_fields.push((name, field_ty.clone())),
+                None => has_unnamed = true,
+            }
+        }
+        if has_unnamed {
+            self.error(
+                DiagCode::TypeMismatch,
+                span,
+                format!(
+                    "variant `{}` has positional fields and cannot use brace construction",
+                    self.resolve(variant.name)
+                ),
+            );
+            return Some(Ty::Error);
+        }
+        let mut seen = BTreeSet::new();
+        for (name, value) in fields {
+            if !seen.insert(*name) {
+                self.error(
+                    DiagCode::TypeMismatch,
+                    span,
+                    format!("duplicate field `{}`", self.resolve(*name)),
+                );
+                continue;
+            }
+            let Some((_, field_ty)) = expected_fields
+                .iter()
+                .find(|(field_name, _)| field_name == name)
+            else {
+                self.error(
+                    DiagCode::UndefinedSymbol,
+                    span,
+                    format!("unknown field `{}`", self.resolve(*name)),
+                );
+                continue;
+            };
+            let actual = self.check_expr(*value, Some(field_ty.clone()), locals);
+            self.require_type(actual, field_ty.clone(), *value);
+        }
+        for (field_name, _) in &expected_fields {
+            if !seen.contains(field_name) {
+                self.error(
+                    DiagCode::TypeMismatch,
+                    span,
+                    format!("missing field `{}`", self.resolve(*field_name)),
+                );
+            }
+        }
+        self.variant_calls.insert(expr_id, (enum_id, variant_index));
+        Some(Ty::Enum(enum_id))
+    }
+
+    pub(super) fn check_tuple_lit(
+        &mut self,
+        elems: &[HirExprId],
+        expected: &Option<Ty>,
+        span: TextSpan,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Ty {
+        let expected_elems = match expected {
+            Some(Ty::Tuple(items)) => Some(items.clone()),
+            _ => None,
+        };
+        if let Some(ty) = expected
+            && *ty != Ty::Error
+            && !matches!(ty, Ty::Tuple(_))
+        {
+            self.error(
+                DiagCode::TypeMismatch,
+                span,
+                "tuple literal requires a tuple type annotation",
+            );
+        }
+        if let Some(items) = &expected_elems
+            && items.len() != elems.len()
+        {
+            self.error(
+                DiagCode::TypeMismatch,
+                span,
+                format!(
+                    "expected tuple of {} element(s), found {}",
+                    items.len(),
+                    elems.len()
+                ),
+            );
+        }
+        let mut tys = Vec::with_capacity(elems.len());
+        for (index, element) in elems.iter().enumerate() {
+            let expected_elem = expected_elems
+                .as_ref()
+                .and_then(|items| items.get(index))
+                .cloned();
+            let actual = self.check_expr(*element, expected_elem.clone(), locals);
+            if let Some(want) = expected_elem {
+                self.require_type(actual.clone(), want, *element);
+            }
+            tys.push(actual);
+        }
+        Ty::Tuple(tys)
     }
 
     pub(super) fn check_array_lit(

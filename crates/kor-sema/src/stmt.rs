@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kor_base::SymId;
 use kor_diag::DiagCode;
-use kor_hir::{DeferKind, HirBlock, HirStmt, HirStmtKind};
+use kor_hir::{DeferKind, HirBlock, HirExprKind, HirStmt, HirStmtKind};
 
 use crate::Checker;
 use crate::ownership::{LocalInfo, OwnershipState, SliceProvenance};
@@ -51,6 +51,21 @@ impl Checker<'_> {
                 let init_ty = self.check_expr(*init, declared.clone(), locals);
                 if let Some(declared) = declared.clone() {
                     self.require_type(init_ty.clone(), declared, *init);
+                }
+                let explicit_move = matches!(
+                    self.hir.exprs.get(*init).map(|expr| &expr.kind),
+                    Some(HirExprKind::Move(_) | HirExprKind::Inout(_))
+                );
+                if !explicit_move
+                    && self.is_move_only_ty(&init_ty)
+                    && self.place_path(*init).is_some()
+                {
+                    self.error(
+                        DiagCode::ImplicitCopyOfMoveOnly,
+                        stmt.span,
+                        "move-only value requires an explicit `move`",
+                    );
+                    self.move_root(*init, stmt.span, locals);
                 }
                 let binding_ty = declared.unwrap_or(init_ty);
                 locals.insert(
