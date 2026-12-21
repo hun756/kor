@@ -143,6 +143,7 @@ pub struct MetaConstSummary {
 pub struct InterfaceDeclSummary {
     pub name: SymId,
     pub visibility: Visibility,
+    pub is_sealed: bool,
     pub methods: Vec<FuncSigItem>,
     pub span: TextSpan,
 }

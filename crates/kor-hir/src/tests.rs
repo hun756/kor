@@ -153,3 +153,75 @@ fn guard_defer_throw_catch_lower_to_hir() {
     assert!(matches!(kinds[1], HirStmtKind::Guard { .. }));
     assert!(matches!(kinds[2], HirStmtKind::Return { .. }));
 }
+
+#[test]
+fn sealed_interface_flag_lowers_to_hir_and_item_tree() {
+    let (item_tree, interface, module) = lower("sealed interface Closed {}\ninterface Open {}\n");
+    let sealed = module
+        .interfaces
+        .iter()
+        .map(|(_, decl)| decl.is_sealed)
+        .collect::<Vec<_>>();
+    assert_eq!(sealed, vec![true, false]);
+    let summaries = item_tree
+        .interfaces
+        .iter()
+        .map(|decl| decl.is_sealed)
+        .collect::<Vec<_>>();
+    assert_eq!(summaries, vec![true, false]);
+    assert_eq!(interface.exported_interfaces.len(), 0);
+}
+
+#[test]
+fn union_decl_lowers_minimally_instead_of_being_dropped() {
+    let (item_tree, _, module) = lower("union Bits {\n  small: u32\n  large: u64\n}\n");
+    assert!(item_tree.types.is_empty());
+    let unions = module
+        .unions
+        .iter()
+        .map(|(_, decl)| decl)
+        .collect::<Vec<_>>();
+    assert_eq!(unions.len(), 1);
+    assert_eq!(unions[0].fields.len(), 2);
+}
+
+#[test]
+fn meta_asserts_lower_from_item_and_statement_position() {
+    let (_, _, module) = lower("meta assert(1 + 1 == 2)\nfunc f() {\n  meta assert(true)\n}\n");
+    assert_eq!(module.meta_asserts.len(), 2);
+}
+
+#[test]
+fn range_refinement_bounds_are_decoded_by_operator_position() {
+    let (_, _, module) = lower(
+        "type Closed = u8 in 0..=127\ntype LowOpen = u8 in ..=127\ntype HighOpen = u8 in 1..\n",
+    );
+    let refinements = module.refinements.clone();
+    assert_eq!(refinements.len(), 3);
+    assert!(refinements[0].lo.is_some() && refinements[0].hi.is_some());
+    assert!(refinements[0].inclusive);
+    assert!(
+        refinements[1].lo.is_none(),
+        "127 must not be read as the low bound"
+    );
+    assert!(refinements[1].inclusive);
+    assert_eq!(
+        module.exprs[refinements[1].hi.unwrap()].kind,
+        HirExprKind::IntLit(127)
+    );
+    assert!(refinements[2].lo.is_some() && refinements[2].hi.is_none());
+    assert!(!refinements[2].inclusive);
+}
+
+#[test]
+fn intrinsic_attributes_and_where_clauses_lower() {
+    let (_, _, module) = lower(
+        "@intrinsic(\"atomic.fence\")\nfunc fence() {}\n@intrinsic(123)\nfunc bad() {}\n@intrinsic(\"x\")\nstruct NotFunc { v: u32 }\nfunc generic() where 1 > 0 {}\n",
+    );
+    let attrs = module.intrinsic_attrs.clone();
+    assert_eq!(attrs.len(), 3);
+    assert!(attrs[0].present && attrs[0].name.is_some() && attrs[0].target_is_func);
+    assert!(attrs[1].present && attrs[1].name.is_none());
+    assert!(attrs[2].present && !attrs[2].target_is_func);
+    assert_eq!(module.where_clauses.len(), 1);
+}

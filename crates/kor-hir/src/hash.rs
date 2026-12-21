@@ -251,8 +251,9 @@ fn write_type_sig(output: &mut String, item: &TypeDeclSummary, interner: &Intern
 fn write_interface_sig(output: &mut String, item: &InterfaceDeclSummary, interner: &Interner) {
     let _ = writeln!(
         output,
-        "interface {:?} {} {{",
+        "interface {:?} sealed={} {} {{",
         item.visibility,
+        item.is_sealed,
         interner.resolve(item.name, str::to_string)
     );
     for method in &item.methods {

@@ -17,7 +17,9 @@ use kor_base::{FileId, Interner, SymId, TextSpan};
 use kor_syntax::{AstNode, KorNode, KorToken, NodeOrToken, SyntaxKind, ast};
 
 use crate::hash::{interface_hash, item_tree_hash};
-use crate::hir::{BinaryOp, HirBlock, HirExpr, HirExprId, HirExprKind, HirModule};
+use crate::hir::{
+    BinaryOp, HirBlock, HirExpr, HirExprId, HirExprKind, HirIntrinsicAttr, HirModule,
+};
 use crate::item::{
     ExportFuncSummary, ImportItemSummary, ItemTree, KriInterface, PROFILE_FREESTANDING,
     PROFILE_GPU, PROFILE_NATIVE, PROFILE_WASM, ParamMode, ProfileSet, TypeDeclKind, Visibility,
@@ -36,6 +38,7 @@ pub fn lower_cst_to_hir(
     };
 
     lowerer.collect_invalid_thread_local_attrs(root);
+    lowerer.collect_intrinsic_attrs(root);
     let module_profiles = root
         .module_decl()
         .map(|module| profile_of(module.attrs(), ProfileSet::native()))
@@ -92,6 +95,11 @@ pub fn lower_cst_to_hir(
             enums.push(summary);
         } else if let Some(meta) = item.meta_const_decl() {
             meta_consts.push(lowerer.lower_meta_const_decl(&meta));
+        } else if let Some(assert) = item.meta_assert_decl() {
+            let lowered = lowerer.lower_meta_assert_decl(&assert);
+            lowerer.module.meta_asserts.push(lowered);
+        } else if let Some(union) = item.union_decl() {
+            lowerer.lower_union_decl(&union);
         } else if let Some(static_decl) = item.static_decl() {
             let lowered = lowerer.lower_static_decl(&static_decl);
             lowerer.module.statics.alloc(lowered);
@@ -297,6 +305,66 @@ impl HirLowerer<'_> {
         self.module.thread_local_invalid_targets.extend(spans);
     }
 
+    /// Records every `@intrinsic` attribute and every bodyless function that
+    /// lacks one. Sema turns these into `E0622`.
+    pub(super) fn collect_intrinsic_attrs(&mut self, root: &ast::SourceFile) {
+        let mut entries = Vec::new();
+        for node in root.syntax().descendants() {
+            if node.kind() == SyntaxKind::FuncDecl {
+                let has_intrinsic = node.children().any(|child| {
+                    child.kind() == SyntaxKind::Attr
+                        && ast::Attr::cast(child)
+                            .and_then(|attr| attr.name())
+                            .is_some_and(|token| token.text() == "intrinsic")
+                });
+                let has_body = node
+                    .children()
+                    .any(|child| matches!(child.kind(), SyntaxKind::Block | SyntaxKind::ArrowBody));
+                if !has_body && !has_intrinsic {
+                    entries.push(HirIntrinsicAttr {
+                        span: span_of(&node),
+                        present: false,
+                        name: None,
+                        target_is_func: true,
+                        target_bodyless: true,
+                    });
+                }
+                continue;
+            }
+            if node.kind() != SyntaxKind::Attr {
+                continue;
+            }
+            let Some(attr) = ast::Attr::cast(node.clone()) else {
+                continue;
+            };
+            if !attr.name().is_some_and(|token| token.text() == "intrinsic") {
+                continue;
+            }
+            let parent = node.parent();
+            let parent_kind = parent.as_ref().map(|parent| parent.kind());
+            let target_is_func = matches!(
+                parent_kind,
+                Some(
+                    SyntaxKind::FuncDecl | SyntaxKind::ExternFuncDecl | SyntaxKind::InterfaceMethod
+                )
+            );
+            let target_bodyless = parent_kind == Some(SyntaxKind::FuncDecl)
+                && parent.is_some_and(|parent| {
+                    !parent.children().any(|child| {
+                        matches!(child.kind(), SyntaxKind::Block | SyntaxKind::ArrowBody)
+                    })
+                });
+            entries.push(HirIntrinsicAttr {
+                span: span_of(&node),
+                present: true,
+                name: intrinsic_attr_name(&attr, self.interner),
+                target_is_func,
+                target_bodyless,
+            });
+        }
+        self.module.intrinsic_attrs.extend(entries);
+    }
+
     /// Lowers an optional sub-expression, allocating a `Missing` node when the
     /// parser produced no operand.
     pub(super) fn expr_or_missing(
@@ -328,6 +396,23 @@ pub(super) fn intern_name(interner: &Interner, token: Option<KorToken>) -> SymId
         Some(token) => interner.intern(token.text()),
         None => interner.intern("<missing>"),
     }
+}
+
+/// Extracts `@intrinsic("name")`'s name when the argument is exactly one
+/// non-empty string literal; anything else is malformed.
+fn intrinsic_attr_name(attr: &ast::Attr, interner: &Interner) -> Option<SymId> {
+    let args = attr.attr_args()?;
+    let exprs = args.exprs().collect::<Vec<_>>();
+    if exprs.len() != 1 {
+        return None;
+    }
+    let text = exprs[0].syntax().text().to_string();
+    let bytes = crate::hir::decode_string_literal(text.trim()).ok()?;
+    let name = String::from_utf8(bytes).ok()?;
+    if name.is_empty() {
+        return None;
+    }
+    Some(interner.intern(&name))
 }
 
 pub(super) fn visibility_of(visibility: Option<ast::Visibility>) -> Visibility {
