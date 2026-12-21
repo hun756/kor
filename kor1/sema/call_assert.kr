@@ -1,6 +1,6 @@
 module sema.call_assert
 
-import sema.bctx { BCtx, EInfo, NO_ITEM }
+import sema.bctx { BCtx, EInfo, NO_ITEM, refreshPool }
 import sema.bctx_types { emitTok }
 import sema.bctx_preds { findLocal }
 import sema.scan { intLitU32, nextSig }
@@ -437,25 +437,44 @@ func effectiveOwnerErrArg(
     return TY_UNKNOWN
 }
 
-export func effectiveCallErrTy(
+func effectiveErrTerm(
     inout prog: SemaProgram,
     inout c: BCtx,
-    itemIdx: u32,
+    it: SemaItem,
     callee: EInfo,
+    term: TyId,
     explicitArgs: TyId[]
 ): TyId uses { Alloc.Heap } {
-    if itemIdx == NO_ITEM || itemIdx.toUsize() >= prog.items.len() {
-        return TY_UNKNOWN
+    if term == TY_NONE || term == TY_VOID || term == TY_UNKNOWN || term == TY_ERROR {
+        return term
     }
-    const it = prog.items.asSlice()[itemIdx.toUsize()]
-    if it.errTy == TY_NONE || it.errTy == TY_VOID || it.errTy == TY_UNKNOWN {
-        return it.errTy
+    const tn = prog.pool.get(term)
+    if tn.kind == .ErrorUnion {
+        const nterms = prog.pool.errorUnionLen(term)
+        let parts = List<TyId>.withCapacity(nterms)
+        defer {
+            (move parts).free()
+        }
+        for ti in 0..nterms {
+            const rt = effectiveErrTerm(inout prog, inout c, it, callee, prog.pool.errorUnionAt(term, ti), explicitArgs)
+            if rt != TY_NONE && rt != TY_VOID && rt != TY_UNKNOWN && rt != TY_ERROR {
+                parts.push(rt)
+            }
+        }
+        if parts.len() == 0 {
+            return TY_NONE
+        }
+        if parts.len() == 1 {
+            return parts.asSlice()[0]
+        }
+        const merged = prog.pool.internErrorUnion(parts.asSlice())
+        refreshPool(inout prog, inout c)
+        return merged
     }
-    const en = prog.pool.get(it.errTy)
-    if en.kind != .TypeParam {
-        return it.errTy
+    if tn.kind != .TypeParam {
+        return term
     }
-    const idx = en.data.toUsize()
+    const idx = tn.data.toUsize()
     let ownerCount: usize = 0
     if it.ownerItemIdx != NONE_ITEM && it.ownerItemIdx.toUsize() < prog.items.len() {
         ownerCount = prog.items.asSlice()[it.ownerItemIdx.toUsize()].genericCount
@@ -463,9 +482,12 @@ export func effectiveCallErrTy(
     if idx < ownerCount {
         const ownerArg = effectiveOwnerErrArg(inout prog, inout c, it, callee, idx)
         if ownerArg != TY_UNKNOWN && ownerArg != TY_ERROR {
+            if ownerArg == TY_NONE || ownerArg == TY_VOID {
+                return TY_NONE
+            }
             return ownerArg
         }
-        return it.errTy
+        return term
     }
     const paramIdx = idx - ownerCount
     if paramIdx < explicitArgs.len() {
@@ -483,9 +505,29 @@ export func effectiveCallErrTy(
         if flat < prog.genDefaultTy.len() {
             const dv = prog.genDefaultTy.asSlice()[flat]
             if dv != 0 {
+                if dv == TY_NONE || dv == TY_VOID {
+                    return TY_NONE
+                }
                 return dv
             }
         }
     }
-    return it.errTy
+    return term
+}
+
+export func effectiveCallErrTy(
+    inout prog: SemaProgram,
+    inout c: BCtx,
+    itemIdx: u32,
+    callee: EInfo,
+    explicitArgs: TyId[]
+): TyId uses { Alloc.Heap } {
+    if itemIdx == NO_ITEM || itemIdx.toUsize() >= prog.items.len() {
+        return TY_UNKNOWN
+    }
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    if it.errTy == TY_NONE || it.errTy == TY_VOID || it.errTy == TY_UNKNOWN {
+        return it.errTy
+    }
+    return effectiveErrTerm(inout prog, inout c, it, callee, it.errTy, explicitArgs)
 }

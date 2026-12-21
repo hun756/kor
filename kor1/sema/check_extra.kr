@@ -5,6 +5,7 @@ import sema.diag { DiagKind, SemaDiag }
 import sema.model {
     ArenaSpan,
     ERR_UNION_SYM,
+    FIELD_ROLE_PAYLOAD,
     GENK_ERROR,
     GENK_EFFECTS,
     GEN_NEVER_SPEC,
@@ -143,6 +144,25 @@ export func pushDeferredDiag(
             tokStart: tokStart,
             tokLen: 0
         })
+}
+
+func enumHasPayloadField(prog: SemaProgram, ty: TyId): bool {
+    const n = prog.pool.get(ty)
+    if n.kind != .Enum || n.data.toUsize() >= prog.items.len {
+        return false
+    }
+    const it = prog.items.asSlice()[n.data.toUsize()]
+    const end = if it.fieldStart + it.fieldCount > prog.fields.len() {
+        prog.fields.len()
+    } else {
+        it.fieldStart + it.fieldCount
+    }
+    for f in it.fieldStart..end {
+        if prog.fields.asSlice()[f].fieldRole == FIELD_ROLE_PAYLOAD {
+            return true
+        }
+    }
+    return false
 }
 
 func atomicElemSupported(prog: SemaProgram, ty: TyId): bool {
@@ -323,19 +343,61 @@ func resolveTypeRefSpecCtx(
                 continue
             }
             const kindU = prog.pool.get(termU).kind
-            if kindU == .TypeParam {
+            if kindU == .ErrorUnion {
+                const un = prog.pool.errorUnionLen(termU)
+                for ui in 0..un {
+                    const subU = prog.pool.errorUnionAt(termU, ui)
+                    if subU == TY_NONE || subU == TY_UNKNOWN || subU == TY_VOID {
+                        continue
+                    }
+                    if prog.pool.get(subU).kind == .TypeParam {
+                        genMembers.push(subU)
+                    } else {
+                        members.push(subU)
+                    }
+                }
+            } else if kindU == .TypeParam {
                 genMembers.push(termU)
             } else {
                 members.push(termU)
             }
         }
-        if members.len() > 0 {
-            return prog.pool.internErrorUnion(members.asSlice())
+        const totalU = members.len() + genMembers.len()
+        if totalU == 0 {
+            return TY_NONE
         }
-        if genMembers.len() > 0 {
-            return prog.pool.internErrorUnion(genMembers.asSlice())
+        if totalU >= 2 {
+            for mi in 0..members.len() {
+                const mt = members.asSlice()[mi]
+                if prog.pool.get(mt).kind == .Enum && enumHasPayloadField(prog, mt) {
+                    const enumItemU = prog.pool.get(mt).data
+                    let subjU: u32 = 0
+                    let tokU: usize = 0
+                    if enumItemU.toUsize() < prog.items.len() {
+                        const eit = prog.items.asSlice()[enumItemU.toUsize()]
+                        subjU = eit.nameSym
+                        tokU = eit.tokStart
+                    }
+                    const modSymU = if modIdx.toUsize() < prog.modules.len() {
+                        prog.modules.asSlice()[modIdx.toUsize()].modSym
+                    } else {
+                        0
+                    }
+                    pushDeferredDiag(inout prog, .TypeMismatch, modSymU, subjU, tokU)
+                }
+            }
         }
-        return TY_NONE
+        let allTerms = List<TyId>.withCapacity(totalU)
+        defer {
+            (move allTerms).free()
+        }
+        for mi in 0..members.len() {
+            allTerms.push(members.asSlice()[mi])
+        }
+        for gi in 0..genMembers.len() {
+            allTerms.push(genMembers.asSlice()[gi])
+        }
+        return prog.pool.internErrorUnion(allTerms.asSlice())
     }
     if spec.isFn {
         let fargs = List<TyId>.withCapacity(spec.argCount)
