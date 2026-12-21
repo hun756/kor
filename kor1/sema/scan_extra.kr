@@ -46,8 +46,8 @@ import syntax.kind {
     Token
 }
 import syntax.tree { findChildKind, firstChildOf, nextSiblingOf }
-import sema.scan_decl { evalMetaConst, containerKeyword }
-import sema.scan { intLitU32, nextSig, tokIs, tokText }
+import sema.scan_decl { evalMetaAt, evalMetaConst, containerKeyword }
+import sema.scan { MetaEval, appendExprText, intLitU32, matchDelim, nextSig, tokIs, tokText }
 import sema.scan_spec { pushTypeSpec }
 import sema.scan_meta {
     scanViewGroups,
@@ -201,6 +201,8 @@ export func ingestModulePre(
 ) uses { Alloc.Heap } {
     const modIdx = prog.modules.len().toU32()
     const _ = prog.modBySym.insert(hir.moduleSym, modIdx)
+    // Wave 3B (WP0): meta evaluation resolves named types of this module.
+    prog.evalModIdx = modIdx
     const importBase = prog.imports.len()
     const hirImps = hir.imports.asSlice()
     const hirSels = hir.importSelectors.asSlice()
@@ -331,6 +333,8 @@ export func ingestModulePre(
         let layoutKind: u8 = it.layoutKind
         let cacheAligned: bool = it.cacheAligned
         let explicitAlign: u32 = 0
+        let alignExprStart: usize = 0
+        let alignExprEnd: usize = 0
         let bfFlags: u8 = it.bfFlags
         let bfBackingSpec: u32 = it.bfBackingSpec
         let bfBackingTy: TyId = TY_NONE
@@ -514,7 +518,7 @@ export func ingestModulePre(
                 containerKeyword(it.kind),
                 inout prog
             )
-            scanLayoutAttrs(src, toks, it.sigStartTok, inout layoutKind, inout cacheAligned, inout bfFlags, inout bfBackingSpec, inout explicitAlign, inout prog, hir.moduleSym, metaSyms.asSlice(), metaStarts.asSlice(), metaEnds.asSlice())
+            scanLayoutAttrs(src, toks, it.sigStartTok, inout layoutKind, inout cacheAligned, inout bfFlags, inout bfBackingSpec, inout explicitAlign, inout alignExprStart, inout alignExprEnd, inout prog, hir.moduleSym, metaSyms.asSlice(), metaStarts.asSlice(), metaEnds.asSlice())
             fieldSpan = scanContainerFields(src, toks, nodes, it.cstNodeId, it.bodyStartTok, prog.items.len().toU32(), inout prog)
             scanContainerMetaConsts(src, toks, it.bodyStartTok, hir.moduleSym, metaSyms.asSlice(), metaStarts.asSlice(), metaEnds.asSlice(), inout prog)
             for fi in fieldSpan.start..(fieldSpan.start + fieldSpan.count) {
@@ -570,7 +574,7 @@ export func ingestModulePre(
                 "struct",
                 inout prog
             )
-            scanLayoutAttrs(src, toks, it.sigStartTok, inout layoutKind, inout cacheAligned, inout bfFlags, inout bfBackingSpec, inout explicitAlign, inout prog, hir.moduleSym, metaSyms.asSlice(), metaStarts.asSlice(), metaEnds.asSlice())
+            scanLayoutAttrs(src, toks, it.sigStartTok, inout layoutKind, inout cacheAligned, inout bfFlags, inout bfBackingSpec, inout explicitAlign, inout alignExprStart, inout alignExprEnd, inout prog, hir.moduleSym, metaSyms.asSlice(), metaStarts.asSlice(), metaEnds.asSlice())
             fieldSpan = scanDistinctFields(
                 src,
                 toks,
@@ -669,6 +673,19 @@ export func ingestModulePre(
                 inout prog
             )
         }
+        // Wave 3B (WP5): own the where expression text so it survives ingest.
+        let whereStartByte: usize = 0
+        let whereEndByte: usize = 0
+        if it.whereTokEnd > it.whereTokStart {
+            let wf = it.whereTokStart
+            while wf < it.whereTokEnd && wf < toks.len && !tokIs(src, toks, wf, "where") {
+                wf += 1
+            }
+            if wf < it.whereTokEnd {
+                whereStartByte = appendExprText(inout prog, src, toks, wf + 1, it.whereTokEnd)
+                whereEndByte = prog.exprText.len()
+            }
+        }
         let itemFnFlags = if isYieldSig { it.fnFlags | FN_PROP_YIELD } else { it.fnFlags }
         if it.kind == .Func && sigContainsSelf(src, toks, it.sigStartTok, it.sigEndTok) {
             itemFnFlags = itemFnFlags | FN_SELF_SIG
@@ -718,7 +735,17 @@ export func ingestModulePre(
                 projReadMask: 0,
                 projWriteMask: 0,
                 vtableSlotCount: 0,
-                vtableSlotIdx: 0xFFFFFFFF
+                vtableSlotIdx: 0xFFFFFFFF,
+                whereTokStart: whereStartByte,
+                whereTokEnd: whereEndByte,
+                intrinsicSym: if intrinsicAttr.present && !intrinsicAttr.malformed && intrinsicAttr.nameTok < toks.len {
+                    (intrinsicAttr.nameTok + 1).toU32()
+                } else {
+                    0
+                },
+                metaFlags: it.metaFlags,
+                alignExprStart,
+                alignExprEnd
             })
         if genSpan.count > 0 {
             validateGenericDefaultOrder(inout prog, genSpan, hir.moduleSym, it.nameSym, tokStart)
@@ -795,6 +822,63 @@ export func ingestModulePre(
                 metaStarts,
                 metaEnds
             )
+        }
+    }
+    // Wave 3B (WP0): evaluate top-level `meta assert(cond)` declarations
+    // after every item and meta const of the module is folded. False -> E0261,
+    // non-bool -> E0402, non-constant -> E0260.
+    const maStart = hir.metaAssertStart.asSlice()
+    const maEnd = hir.metaAssertEnd.asSlice()
+    for mi in 0..maStart.len {
+        if mi >= maEnd.len {
+            break
+        }
+        const spanFrom = maStart[mi]
+        const spanTo = if maEnd[mi] > toks.len {
+            toks.len
+        } else {
+            maEnd[mi]
+        }
+        let open = spanFrom
+        while open < spanTo && !tokIs(src, toks, open, "(") {
+            open += 1
+        }
+        let close = spanTo
+        if open < spanTo {
+            close = matchDelim(src, toks, open, spanTo, "(", ")")
+        }
+        const atByte = if spanFrom < toks.len {
+            toks[spanFrom].start
+        } else {
+            0
+        }
+        let visiting = List<u32>.new()
+        defer {
+            (move visiting).free()
+        }
+        let st = MetaEval {
+            ok: true,
+            divZero: false,
+            evalErr: false
+        }
+        const v = evalMetaAt(
+            prog,
+            src,
+            toks,
+            open + 1,
+            close,
+            metaSyms.asSlice(),
+            metaStarts.asSlice(),
+            metaEnds.asSlice(),
+            inout visiting,
+            inout st
+        )
+        if !st.ok || st.divZero || st.evalErr {
+            pushScanDeferredDiag(inout prog, .NonConstantMetaExpr, hir.moduleSym, 0, atByte)
+        } else if st.nonBool || !st.boolResult {
+            pushScanDeferredDiag(inout prog, .CondNotBool, hir.moduleSym, 0, atByte)
+        } else if v == 0 {
+            pushScanDeferredDiag(inout prog, .MetaConstEvalError, hir.moduleSym, 0, atByte)
         }
     }
     prog.modules.push(ModMeta {

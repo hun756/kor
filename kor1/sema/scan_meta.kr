@@ -35,6 +35,7 @@ import syntax.kind {
 import syntax.tree { findChildKind, firstChildOf, nextSiblingOf }
 import sema.scan {
     MetaEval,
+    appendExprText,
     isTypeTok,
     tokText,
     isTrivia,
@@ -47,7 +48,7 @@ import sema.scan {
     skipFxBrace
 }
 import sema.scan_spec { pushTypeSpec }
-import sema.scan_decl { isFuncSigEnd, findKeyword, metaLookupValue, evalMetaExprSpan }
+import sema.scan_decl { isFuncSigEnd, findKeyword, evalMetaAt, evalMetaExprSpan }
 import std.list { List }
 
 // `@layout(.transparent)` marker. It shares the `layoutKind` u8 slot with the
@@ -595,6 +596,8 @@ export func scanLayoutAttrs(
     inout bfFlags: u8,
     inout bfBackingSpec: u32,
     inout explicitAlign: u32,
+    inout alignExprStart: usize,
+    inout alignExprEnd: usize,
     inout prog: SemaProgram,
     modSym: u32,
     modSyms: u32[],
@@ -653,70 +656,52 @@ export func scanLayoutAttrs(
             cacheAligned = true
         } else if strEq(aname, "align") {
             let bad = false
+            let deferred = false
             let val: u32 = 0
-            if open == nameIdx || open >= argsEnd {
+            const argFrom = nextSig(toks, open + 1)
+            if open == nameIdx || open >= argsEnd || argFrom >= argsEnd {
                 bad = true
             } else {
-                const t = nextSig(toks, open + 1)
-                if t >= argsEnd || nextSig(toks, t + 1) < argsEnd {
+                // Wave 3B (WP0): the full meta expression evaluator, so
+                // @align(CACHE_LINE_SIZE), @align(alignOf<T>()) and arithmetic
+                // all share one precedence chain.
+                let visiting = List<u32>.new()
+                defer {
+                    (move visiting).free()
+                }
+                let st = MetaEval {
+                    ok: true,
+                    divZero: false,
+                    evalErr: false
+                }
+                const mv = evalMetaAt(
+                    prog,
+                    src,
+                    toks,
+                    argFrom,
+                    argsEnd,
+                    modSyms,
+                    modStarts,
+                    modEnds,
+                    inout visiting,
+                    inout st
+                )
+                if !st.ok {
+                    // Not constant yet (for example alignOf<Named> before
+                    // field types resolve): keep the span and retry in
+                    // sema.check_extra after signatures.
+                    alignExprStart = appendExprText(inout prog, src, toks, argFrom, argsEnd)
+                    alignExprEnd = prog.exprText.len()
+                    deferred = true
+                } else if st.divZero || st.evalErr || mv <= 0 || mv > 4096 {
                     bad = true
-                } else if toks[t].kind == .IntLit {
-                    const txt = tokText(src, toks[t])
-                    let ci: usize = 0
-                    if txt.len > 2 && txt[0] == b'0' && (txt[1] == b'x' || txt[1] == b'X') {
-                        ci = 2
-                        while ci < txt.len {
-                            const ch = txt[ci]
-                            const digit: u32 = if ch >= b'0' && ch <= b'9' {
-                                (ch - b'0').toU32()
-                            } else if ch >= b'a' && ch <= b'f' {
-                                (ch - b'a' + 10).toU32()
-                            } else if ch >= b'A' && ch <= b'F' {
-                                (ch - b'A' + 10).toU32()
-                            } else {
-                                bad = true
-                                0
-                            }
-                            val = val *% 16 +% digit
-                            ci += 1
-                        }
-                    } else {
-                        while ci < txt.len {
-                            const ch = txt[ci]
-                            if ch >= b'0' && ch <= b'9' {
-                                val = val *% 10 +% (ch - b'0').toU32()
-                            } else if ch != b'_' {
-                                bad = true
-                            }
-                            ci += 1
-                        }
-                    }
-                } else if toks[t].kind == .Ident || toks[t].kind == .Keyword {
-                    let st = MetaEval {
-                        ok: true,
-                        divZero: false,
-                        evalErr: false
-                    }
-                    const mv = metaLookupValue(
-                        prog,
-                        src,
-                        toks,
-                        toks[t].sym,
-                        modSyms,
-                        modStarts,
-                        modEnds,
-                        inout st
-                    )
-                    if !st.ok || st.divZero || st.evalErr || mv <= 0 || mv > 4096 {
-                        bad = true
-                    } else {
-                        val = mv.toU32()
-                    }
                 } else {
-                    bad = true
+                    val = mv.toU32()
                 }
             }
-            if bad || val == 0 || val > 4096 || (val & (val - 1)) != 0 {
+            if deferred {
+                // Retried by checkDeferredAligns after signatures resolve.
+            } else if bad || val == 0 || val > 4096 || (val & (val - 1)) != 0 {
                 prog.deferred.push(SemaDiag { msgSym: 0,
                         kind: .InvalidAlign,
                         modSym,
@@ -958,6 +943,9 @@ export struct IntrinsicAttrInfo {
     export present: bool
     export malformed: bool
     export atTok: usize
+    // Token index of the name string literal (toks.len when absent). KIR
+    // resolves the literal text from the source at this token.
+    export nameTok: usize
 }
 
 export struct InteriorMutAttrInfo {
@@ -972,7 +960,8 @@ export func scanIntrinsicAttrs(src: Str, toks: Token[], declStart: usize): Intri
     let out = IntrinsicAttrInfo {
         present: false,
         malformed: false,
-        atTok: toks.len
+        atTok: toks.len,
+        nameTok: toks.len
     }
     let end = declStart
     while end > 0 {
@@ -1032,6 +1021,8 @@ export func scanIntrinsicAttrs(src: Str, toks: Token[], declStart: usize): Intri
                 const argTok = nextSig(toks, open + 1)
                 if argTok >= argsEnd || toks[argTok].kind != .StringLit || nextSig(toks, argTok + 1) < argsEnd || toks[argTok].len <= 2 {
                     out.malformed = true
+                } else {
+                    out.nameTok = argTok
                 }
             }
         }
