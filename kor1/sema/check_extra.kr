@@ -1,6 +1,6 @@
 module sema.check_extra
 
-import hir.types { FN_SELF_SIG, FN_THREAD_LOCAL }
+import hir.types { FN_SELF_SIG, FN_THREAD_LOCAL, LAYOUT_PACKED }
 import sema.diag { DiagKind, SemaDiag }
 import sema.model {
     ArenaSpan,
@@ -8,8 +8,10 @@ import sema.model {
     FIELD_ROLE_PAYLOAD,
     GENK_ERROR,
     GENK_EFFECTS,
+    GENK_META,
     GEN_NEVER_SPEC,
     GEN_NO_DEFAULT,
+    META_ITEM_META_TYPE,
     NONE_ITEM,
     NO_SPEC,
     SemaImport,
@@ -48,8 +50,12 @@ import sema.ty {
 import std.interner { Interner }
 import std.str { Str, strEq, startsWith }
 import std.list { List }
+import syntax.kind { Token }
+import syntax.lexer { lexLossless }
 import ws.manifest { WsManifest }
 import sema.check_impl { genOwnerModOf, substGenDefaultTy, resolveFxSymMask }
+import sema.scan { MetaEval, metaVariantOf }
+import sema.scan_decl { evalMetaAt }
 import sema.effects.mask { legacyEffectBit }
 import sema.check_send_share { checkChannelPayload }
 import sema.assoc {
@@ -723,7 +729,7 @@ func resolveTypeRefSpecCtx(
                 }
                 const childIdx = prog.typeArgSpecs.asSlice()[spec.argStart + ai].toUsize()
                 const childSpec = prog.typeSpecs.asSlice()[childIdx]
-                const val = resolveTypeRefSpecCtx(
+                let val = resolveTypeRefSpecCtx(
                     inout prog,
                     modIdx,
                     childSpec,
@@ -733,6 +739,16 @@ func resolveTypeRefSpecCtx(
                     itemGenericCount,
                     ctxItem, inout interner
                 )
+                // Wave 3B (WP4): an enum-typed meta parameter argument folds
+                // to its tag (`S<Ord.B>` -> ConstIntArg(B.tag)); numeric and
+                // `.Variant` arguments already arrive as const args.
+                const flatMeta = targetIt.genericStart + ai
+                if !childSpec.isConstArg && flatMeta < prog.genKind.len() && prog.genKind.asSlice()[flatMeta] == GENK_META && childSpec.baseSym != 0 && childSpec.argCount == 0 && !childSpec.hasSlice && !childSpec.hasArray && !childSpec.hasPtr && !childSpec.hasOption && !childSpec.isFn && !childSpec.isPoly && !childSpec.isThin && !childSpec.isPolyList && !childSpec.isFxArg && !childSpec.isAssocArg && !childSpec.isNeverArg {
+                    const dv = metaVariantOf(interner.resolve(childSpec.baseSym))
+                    if dv.found {
+                        val = prog.pool.intern(constArg(dv.value.toU32()))
+                    }
+                }
                 if childSpec.isAssocArg {
                     const kindA = assocKindFromName(inout interner, childSpec.assocNameSym)
                     const slotA = assocCanonicalSlot(kindA)
@@ -797,6 +813,33 @@ func resolveTypeRefSpecCtx(
                 posArgs.push(assocVals.asSlice()[2])
             }
             base = prog.pool.internGenericApp(itemIdx, posArgs.asSlice())
+            // Wave 3B (WP4): a `meta type` alias resolves through its target
+            // with the actual arguments substituted; conditional (type-valued)
+            // variants stay L2B/L3 work.
+            if targetIt.kind == .TypeAlias && (targetIt.metaFlags & META_ITEM_META_TYPE) != 0 && targetIt.aliasTy != TY_NONE && targetIt.aliasTy != TY_UNKNOWN {
+                base = substGenDefaultTy(inout prog, targetIt.aliasTy, posArgs.asSlice(), 0)
+            }
+            // Wave 3B (WP5): remember concrete instantiations of items that
+            // carry a where clause; checkWhereInstantiations evaluates them
+            // once every signature is resolved. Symbolic arguments (own
+            // generic params) defer to monomorphization.
+            if targetIt.whereTokEnd > targetIt.whereTokStart {
+                let allConcrete = true
+                for giW in 0..posArgs.len() {
+                    const aW = posArgs.asSlice()[giW]
+                    if aW == TY_NONE || aW == TY_UNKNOWN || prog.pool.get(aW).kind == .TypeParam {
+                        allConcrete = false
+                    }
+                }
+                if allConcrete {
+                    prog.whereInstItem.push(itemIdx)
+                    prog.whereInstArgStart.push(prog.whereInstArgs.len())
+                    prog.whereInstArgCount.push(posArgs.len())
+                    for giW in 0..posArgs.len() {
+                        prog.whereInstArgs.push(posArgs.asSlice()[giW])
+                    }
+                }
+            }
             if posArgs.len() >= 1 && isSyncOwnerItem(prog, interner, itemIdx, "Atomic", "core.atomic") && !atomicElemSupported(prog, posArgs.asSlice()[0]) {
                 const modSymA = if modIdx.toUsize() < prog.modules.len() {
                     prog.modules.asSlice()[modIdx.toUsize()].modSym
@@ -1236,6 +1279,188 @@ export func resolveAllSignatures(
     resolveAliasChain(inout prog, inout interner, inout diags)
     for idx in 0..prog.items.len() {
         resolveItemSignatures(inout prog, idx, inout interner)
+    }
+    checkWhereInstantiations(inout prog, inout interner)
+    checkDeferredAligns(inout prog, inout interner)
+}
+
+// Wave 3B (WP0): @align(expr) whose value needed resolved field types is
+// evaluated here (after signatures) and installed on the item. Failures keep
+// the historical E0329 InvalidAlign.
+export func checkDeferredAligns(inout prog: SemaProgram, inout interner: Interner) uses { Alloc.Heap } {
+    for idx in 0..prog.items.len() {
+        const it = prog.items.asSlice()[idx]
+        if it.alignExprEnd <= it.alignExprStart {
+            continue
+        }
+        const savedMod = prog.evalModIdx
+        prog.evalModIdx = it.modIdx
+        let st = MetaEval {
+            ok: true,
+            divZero: false,
+            evalErr: false
+        }
+        const v = evalStoredExpr(inout prog, inout interner, it.alignExprStart, it.alignExprEnd, inout st)
+        prog.evalModIdx = savedMod
+        let bad = !st.ok || st.divZero || st.evalErr || v <= 0 || v > 4096
+        if !bad {
+            const val = v.toU32()
+            if (val & (val - 1)) != 0 || (it.layoutKind == LAYOUT_PACKED && val > 1) {
+                bad = true
+            }
+        }
+        if bad {
+            pushDeferredDiag(inout prog, .InvalidAlign, modSymOfItem(prog, it), 0, it.tokStart)
+        } else {
+            let out = it
+            out.explicitAlign = v.toU32()
+            let _ = prog.items.set(idx, out)
+        }
+    }
+}
+
+// Re-lexes one stored expression span with the real lexer and runs the meta
+// evaluator over it. The text lives in SemaProgram.exprText (owned), so this
+// is independent of QueryDb source lifetimes and KRI cache replays.
+export func evalStoredExpr(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    start: usize,
+    end: usize,
+    inout st: MetaEval
+): i64 uses { Alloc.Heap } {
+    if end <= start || end > prog.exprText.len() {
+        st.ok = false
+        return 0
+    }
+    const all = prog.exprText.asSlice()
+    const text: Str = all[start..end]
+    let lx = List<Token>.new()
+    defer {
+        (move lx).free()
+    }
+    let dc = List<u32>.new()
+    defer {
+        (move dc).free()
+    }
+    let ds = List<u32>.new()
+    defer {
+        (move ds).free()
+    }
+    lexLossless(text, inout interner, inout lx, inout dc, inout ds)
+    let visiting = List<u32>.new()
+    defer {
+        (move visiting).free()
+    }
+    let noneU = List<u32>.new()
+    defer {
+        (move noneU).free()
+    }
+    let noneS = List<usize>.new()
+    defer {
+        (move noneS).free()
+    }
+    return evalMetaAt(
+        prog,
+        text,
+        lx.asSlice(),
+        0,
+        lx.len(),
+        noneU.asSlice(),
+        noneS.asSlice(),
+        noneS.asSlice(),
+        inout visiting,
+        inout st
+    )
+}
+
+// Wave 3B (WP5): evaluate every recorded where-clause instantiation against
+// the stored where expression with type/meta arguments substituted.
+// Failure -> E0623, non-constant -> E0260, non-bool -> E0402.
+export func checkWhereInstantiations(inout prog: SemaProgram, inout interner: Interner) uses { Alloc.Heap } {
+    // Default generic arguments must satisfy the item's where clause too.
+    for oi in 0..prog.items.len() {
+        const oit = prog.items.asSlice()[oi]
+        if oit.whereTokEnd <= oit.whereTokStart || oit.genericCount == 0 {
+            continue
+        }
+        let args = List<TyId>.new()
+        defer {
+            (move args).free()
+        }
+        let complete = true
+        for gi in 0..oit.genericCount {
+            const flat = oit.genericStart + gi
+            if flat >= prog.genDefaultTy.len() || prog.genDefaultTy.asSlice()[flat] == 0 {
+                complete = false
+                break
+            }
+            args.push(prog.genDefaultTy.asSlice()[flat])
+        }
+        if complete {
+            prog.whereInstItem.push(oi.toU32())
+            prog.whereInstArgStart.push(prog.whereInstArgs.len())
+            prog.whereInstArgCount.push(args.len())
+            for gi in 0..args.len() {
+                prog.whereInstArgs.push(args.asSlice()[gi])
+            }
+        }
+    }
+    let wi: usize = 0
+    while wi < prog.whereInstItem.len() {
+        const itemIdx = prog.whereInstItem.asSlice()[wi]
+        const argStart = prog.whereInstArgStart.asSlice()[wi]
+        const argCount = prog.whereInstArgCount.asSlice()[wi]
+        wi += 1
+        if itemIdx.toUsize() >= prog.items.len() {
+            continue
+        }
+        const it = prog.items.asSlice()[itemIdx.toUsize()]
+        if it.whereTokEnd <= it.whereTokStart {
+            continue
+        }
+        const savedMod = prog.evalModIdx
+        prog.evalModIdx = it.modIdx
+        const scBase = prog.evalScopeSyms.len()
+        for gi in 0..it.genericCount {
+            const flat = it.genericStart + gi
+            if flat >= prog.genericParams.len() {
+                break
+            }
+            const sym = prog.genericParams.asSlice()[flat]
+            let arg: TyId = TY_NONE
+            if gi < argCount && argStart + gi < prog.whereInstArgs.len() {
+                arg = prog.whereInstArgs.asSlice()[argStart + gi]
+            }
+            let v: i64 = 0
+            if arg != TY_NONE && arg != TY_UNKNOWN {
+                const nd = prog.pool.get(arg)
+                if nd.kind == .ConstIntArg {
+                    v = nd.data.toI64()
+                }
+            }
+            prog.evalScopeSyms.push(sym)
+            prog.evalScopeVals.push(v)
+            prog.evalScopeTys.push(arg)
+        }
+        let st = MetaEval {
+            ok: true,
+            divZero: false,
+            evalErr: false
+        }
+        const v = evalStoredExpr(inout prog, inout interner, it.whereTokStart, it.whereTokEnd, inout st)
+        prog.evalScopeSyms.truncate(scBase)
+        prog.evalScopeVals.truncate(scBase)
+        prog.evalScopeTys.truncate(scBase)
+        prog.evalModIdx = savedMod
+        const modSym = modSymOfItem(prog, it)
+        if !st.ok || st.divZero || st.evalErr {
+            pushDeferredDiag(inout prog, .NonConstantMetaExpr, modSym, it.nameSym, it.tokStart)
+        } else if st.nonBool || !st.boolResult {
+            pushDeferredDiag(inout prog, .CondNotBool, modSym, it.nameSym, it.tokStart)
+        } else if v == 0 {
+            pushDeferredDiag(inout prog, .UnsatisfiedWhereConstraint, modSym, it.nameSym, it.tokStart)
+        }
     }
 }
 export func layerAllows(ws: WsManifest, fromLayer: usize, targetNameSym: u32): bool {
