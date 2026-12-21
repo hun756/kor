@@ -30,11 +30,14 @@ import kir.ctx_eval {
     enumIsTagged,
     enumVariantTag,
     f32BitsFromF64,
-    f32Of
+    f32Of,
+    isTupleTy,
+    tupleElemAt
 }
 import kir.ctx_types {
     f64Bits,
     f64Of,
+    fieldCountOf,
     fieldTypeAt,
     findTypeItem,
     i32Of,
@@ -98,6 +101,7 @@ import kir.emit_inst {
     beginStateRegion,
     castPtr,
     constInt,
+    copyAggregate,
     endRegion,
     floatConst,
     gammaVoid,
@@ -116,7 +120,7 @@ import kir.emit_mem {
     callRet,
     cmpOp
 }
-import kir.emit_ops { coerce }
+import kir.emit_ops { coerce, memStore }
 import kir.emit_flow {
     emitTrap,
     ensureErrSlots,
@@ -134,10 +138,11 @@ import kir.emit_str {
     simdUnary,
     slotEVal,
     slotStoreE,
+    stackSlot,
     storeSlotIdx
 }
 import kir.mono { NONE_MONO }
-import kir.tymap { fieldTyKir, structTyOf }
+import kir.tymap { applySubst, fieldTyKir, plainStructTyOf, structTyOf, tupleStructTyOf }
 import kir.tymap_generics { enumItemOfTy }
 import kir.tymap_mono { semaFieldTyOf }
 import kir.types {
@@ -180,6 +185,7 @@ import kir.ctrl_01 {
     binaryOpOf
 }
 import kir.ctrl_02 { catchBindSymOf }
+import kir.ctrl_03 { isSigTok }
 import kir.ctrl_05 { dotVariantResolve, emitDefers, emitIntLit }
 import kir.ctrl_06 {
     ensureRetFlagImpl,
@@ -190,6 +196,7 @@ import kir.ctrl_06 {
     exitCbWithSig,
     retFlag,
     retVal,
+    fieldMemberTok,
     fieldNameSym,
     findPropYieldItemKir
 }
@@ -613,6 +620,187 @@ func lowerStmtNodeImpl(
         exprPos, mv, hook)
 }
 
+// ------------------------------------------------------------------ tuple exprs
+// WT-B appends NodeKind.TupleExpr; recognize it from its token shape so the
+// seed compiler (whose NodeKind table predates WT-B) can build this lane.
+func isTupleExprSpan(mv: ModView, nodeId: u32): bool {
+    if nodeId.toUsize() >= mv.nodes.len {
+        return false
+    }
+    const n = mv.nodes[nodeId.toUsize()]
+    let stop = n.firstTok + n.tokCount
+    if stop > mv.toks.len {
+        stop = mv.toks.len
+    }
+    let i = n.firstTok
+    while i < stop && !isSigTok(mv.toks[i].kind) {
+        i += 1
+    }
+    if i >= stop || !tokIs(mv.src, mv.toks, i, "(") {
+        return false
+    }
+    const first = i
+    let depth: i32 = 0
+    while i < stop {
+        if tokIs(mv.src, mv.toks, i, "(") || tokIs(mv.src, mv.toks, i, "[") || tokIs(mv.src, mv.toks, i, "{") {
+            depth += 1
+        } else if tokIs(mv.src, mv.toks, i, ")") || tokIs(mv.src, mv.toks, i, "]") || tokIs(mv.src, mv.toks, i, "}") {
+            depth -= 1
+            if depth == 0 {
+                break
+            }
+        } else if i > first && depth == 1 && tokIs(mv.src, mv.toks, i, ",") {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func lowerTupleExprNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32,
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal uses { Alloc.Heap, Env } {
+    let kids = List<u32>.new()
+    defer {
+        (move kids).free()
+    }
+    let child = firstChildOf(mv.nodes, nodeId)
+    while child != NO_NODE {
+        kids.push(child)
+        child = nextSiblingOf(mv.nodes, child)
+    }
+    const nkids = kids.len()
+    let tupleSema: TyId = TY_NONE
+    if c.flow.declHint != TY_NONE {
+        const subh = applySubst(inout c, c.flow.declHint)
+        if isTupleTy(c, subh) {
+            tupleSema = subh
+        }
+    }
+    let st: u32 = NO_TY
+    if tupleSema != TY_NONE {
+        st = tupleStructTyOf(inout m, inout c, tupleSema)
+    } else if want != NO_TY {
+        let w = want
+        if typeTagOf(m, w) == KTY_PTR {
+            const pt = pointeeOf(m, w)
+            if pt != NO_TY && typeTagOf(m, pt) == KTY_STRUCT && fieldCountOf(m, pt).toUsize() == nkids {
+                st = pt
+            }
+        } else if typeTagOf(m, w) == KTY_STRUCT && fieldCountOf(m, w).toUsize() == nkids {
+            st = w
+        }
+    }
+    let elemHints = List<u32>.withCapacity(nkids)
+    defer {
+        (move elemHints).free()
+    }
+    let elemSemas = List<TyId>.withCapacity(nkids)
+    defer {
+        (move elemSemas).free()
+    }
+    for i in 0..nkids {
+        if st != NO_TY {
+            elemHints.push(fieldTypeAt(m, st, i.toU32()))
+        } else {
+            elemHints.push(NO_TY)
+        }
+        if tupleSema != TY_NONE {
+            elemSemas.push(tupleElemAt(c, tupleSema, i))
+        } else {
+            elemSemas.push(TY_NONE)
+        }
+    }
+    let vals = List<EVal>.withCapacity(nkids)
+    defer {
+        (move vals).free()
+    }
+    for i in 0..nkids {
+        const savedHint = c.flow.declHint
+        if elemSemas.asSlice()[i] != TY_NONE {
+            c.flow.declHint = elemSemas.asSlice()[i]
+        }
+        const a = hook.expr(
+            inout m,
+            inout c,
+            inout interner,
+            kids.asSlice()[i],
+            elemHints.asSlice()[i],
+            true, mv, inout hook)
+        c.flow.declHint = savedHint
+        vals.push(a)
+    }
+    if st == NO_TY {
+        let fields = List<u32>.new()
+        defer {
+            (move fields).free()
+        }
+        for i in 0..nkids {
+            const a = vals.asSlice()[i]
+            let fk: u32 = NO_TY
+            if a.placeId != TY_NONE && a.placeId.toUsize() < c.types.pool.nodes.len() {
+                const subp = applySubst(inout c, a.placeId)
+                const fk0 = fieldTyKir(inout m, inout c, subp, 0)
+                if fk0 != NO_TY {
+                    fk = fk0
+                }
+            }
+            if fk == NO_TY {
+                if a.ty != NO_TY && typeTagOf(m, a.ty) == KTY_PTR && a.ptr != NO_VAL {
+                    const pt = pointeeOf(m, a.ty)
+                    if pt != NO_TY && typeTagOf(m, pt) == KTY_STRUCT {
+                        fk = pt
+                    } else {
+                        fk = a.ty
+                    }
+                } else {
+                    fk = a.ty
+                }
+            }
+            fields.push(if fk == NO_TY {
+                    u8Of(c)
+                } else {
+                    fk
+                })
+        }
+        st = plainStructTyOf(inout m, 0, fields)
+    }
+    if st == NO_TY {
+        return badE()
+    }
+    const slot = stackSlot(inout m, inout c, st)
+    if slot == NO_VAL {
+        return badE()
+    }
+    for i in 0..nkids {
+        const fTy = fieldTypeAt(m, st, i.toU32())
+        if fTy == NO_TY {
+            continue
+        }
+        const fp = fieldPtr(inout m, inout c, slot, i.toU32(), true)
+        const a = vals.asSlice()[i]
+        if isAggregateKir(m, fTy) || typeTagOf(m, fTy) == KTY_ARRAY {
+            if a.v != NO_VAL {
+                const srcV = kirAggregateSourceImpl(inout m, inout c, inout interner, a.v, a.ty, fTy)
+                if srcV != NO_VAL {
+                    copyAggregate(inout m, inout c, fp, srcV, fTy)
+                }
+            }
+            ownedDisarmSym(inout m, inout c, a.sym)
+        } else {
+            memStore(inout m, inout c, fp, coerce(inout m, inout c, a, fTy))
+            ownedDisarmSym(inout m, inout c, a.sym)
+        }
+    }
+    if tupleSema != TY_NONE {
+        return placeEId(st, slot, slot, st, true, tupleSema)
+    }
+    return placeE(st, slot, slot, st, true)
+}
+
 // ------------------------------------------------------------------ node exprs
 // Lowering entry for one expression subtree. Token-position callers land
 // here via exprNodeAt; unconverted kinds fall back to the token walker
@@ -724,6 +912,43 @@ export func lowerExprNodeImpl(
             baseId,
             want,
             exprPos, mv, hook)
+        const mTok = fieldMemberTok(mv, nodeId, baseId)
+        const mIsInt = mTok != NO_VAL && mTok.toUsize() < mv.toks.len && mv.toks[mTok.toUsize()].kind == TokKind.IntLit
+        if mIsInt {
+            let aggTyT = cur.ty
+            if aggTyT != NO_TY && typeTagOf(m, aggTyT) == KTY_PTR {
+                aggTyT = pointeeOf(m, aggTyT)
+            }
+            if aggTyT != NO_TY && typeTagOf(m, aggTyT) == KTY_STRUCT {
+                const idxT = tokMagnitude(c, mTok.toUsize(), mv).toU32()
+                if idxT < fieldCountOf(m, aggTyT) {
+                    const basePtrT = if cur.ptr != NO_VAL {
+                        cur.ptr
+                    } else {
+                        cur.v
+                    }
+                    if basePtrT != NO_VAL {
+                        const fTyT = fieldTypeAt(m, aggTyT, idxT)
+                        let fsemaT: TyId = TY_NONE
+                        if cur.placeId != TY_NONE && cur.placeId.toUsize() < c.types.pool.nodes.len() {
+                            const subT = applySubst(inout c, cur.placeId)
+                            if isTupleTy(c, subT) {
+                                fsemaT = tupleElemAt(c, subT, idxT.toUsize())
+                            }
+                        }
+                        const fpT = fieldPtr(inout m, inout c, basePtrT, idxT, cur.placeMut)
+                        if fpT != NO_VAL && fTyT != NO_TY {
+                            if isAggregateKir(m, fTyT) || typeTagOf(m, fTyT) == KTY_ARRAY {
+                                return placeEId(fTyT, fpT, fpT, fTyT, cur.placeMut, fsemaT)
+                            }
+                            const loadedT = memLoad(inout m, inout c, fpT, fTyT)
+                            return placeEId(fTyT, loadedT, fpT, fTyT, cur.placeMut, fsemaT)
+                        }
+                    }
+                }
+            }
+            return badE()
+        }
         const mSym = fieldNameSym(mv, nodeId, baseId)
         if mSym != 0 && cur.v == NO_VAL && cur.sym != 0 {
             const ti = findTypeItem(c, cur.sym)
@@ -1536,6 +1761,9 @@ export func lowerExprNodeImpl(
             nodeId,
             want,
             exprPos, mv, hook)
+    }
+    if isTupleExprSpan(mv, nodeId) {
+        return lowerTupleExprNode(inout m, inout c, inout interner, nodeId, want, mv, hook)
     }
     return badE()
 }
