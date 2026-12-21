@@ -238,6 +238,10 @@ pub struct InterfaceMethodInfo {
 pub struct InterfaceInfo {
     pub name: SymId,
     pub visibility: Visibility,
+    /// `sealed interface`: conformance is restricted to the defining module.
+    pub is_sealed: bool,
+    /// True when the interface was merged in from another module.
+    pub is_external: bool,
     pub methods: Vec<InterfaceMethodInfo>,
 }
 
@@ -549,6 +553,8 @@ pub(crate) struct FunctionInfo {
     pub(crate) profiles: ProfileSet,
     pub(crate) receiver_mode: Option<ReceiverMode>,
     pub(crate) generic_params: Vec<GenericParamInfo>,
+    /// `where` conditions attached to the declaration, checked on instantiation.
+    pub(crate) where_conds: Vec<HirExprId>,
 }
 
 impl FunctionInfo {
@@ -569,6 +575,7 @@ impl FunctionInfo {
             profiles: self.profiles,
             receiver_mode: self.receiver_mode.clone(),
             generic_params: Vec::new(),
+            where_conds: self.where_conds.clone(),
             is_raw: self.is_raw,
             is_extern: self.is_extern,
         }

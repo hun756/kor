@@ -223,6 +223,8 @@ pub struct FuncSigItem {
     pub profiles: ProfileSet,
     pub owner_type: Option<SymId>,
     pub receiver_mode: Option<ReceiverMode>,
+    /// `where` conditions attached to the declaration, checked on instantiation.
+    pub where_conds: Vec<HirExprId>,
     pub span: TextSpan,
 }
 

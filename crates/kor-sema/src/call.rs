@@ -568,6 +568,7 @@ impl Checker<'_> {
                         profiles: kor_hir::ProfileSet::default(),
                         receiver_mode: required.receiver_mode.clone(),
                         generic_params: Vec::new(),
+                        where_conds: Vec::new(),
                     };
                     self.check_signature(&info, site, locals);
                     return info.ret;

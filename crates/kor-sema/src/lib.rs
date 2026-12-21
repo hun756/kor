@@ -23,6 +23,7 @@ mod switch;
 mod table;
 mod ty;
 mod units;
+mod v024;
 
 #[cfg(test)]
 mod tests;
@@ -209,6 +210,10 @@ pub fn check_module_with_imports(
         forward_methods: BTreeMap::new(),
     };
     checker.merge_imports(imports);
+    checker.check_intrinsic_attrs();
+    checker.check_refinements();
+    checker.check_meta_asserts();
+    checker.check_where_decls();
     layout::refresh_type_fields(
         &layout::LayoutInputs {
             hir: checker.hir,
@@ -347,6 +352,7 @@ fn destroy_contract_info(interner: &Interner) -> FunctionInfo {
         profiles: ProfileSet::default(),
         receiver_mode: Some(ReceiverMode::Inout),
         generic_params: Vec::new(),
+        where_conds: Vec::new(),
     }
 }
 
@@ -587,6 +593,7 @@ impl Checker<'_> {
                 profiles: ProfileSet::default(),
                 receiver_mode: None,
                 generic_params: Vec::new(),
+                where_conds: Vec::new(),
             },
         );
         self.externs.insert(
@@ -1113,6 +1120,7 @@ fn function_info(
         profiles: function.profiles,
         receiver_mode: function.receiver_mode.clone(),
         generic_params,
+        where_conds: function.where_conds.clone(),
     }
 }
 
@@ -1152,6 +1160,8 @@ fn build_interface_table(
             InterfaceInfo {
                 name: decl.name,
                 visibility: decl.visibility,
+                is_sealed: decl.is_sealed,
+                is_external: false,
                 methods,
             },
         );

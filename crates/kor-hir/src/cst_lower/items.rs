@@ -5,9 +5,10 @@ use kor_base::{Interner, SymId};
 use kor_syntax::{AstNode, ast};
 
 use crate::hir::{
-    HirBlock, HirEnumDecl, HirEnumVariant, HirExternFuncDecl, HirFieldDecl, HirFunc, HirFuncId,
-    HirInterfaceDecl, HirInterfaceMethod, HirMetaAssert, HirMetaConstDecl, HirStaticDecl, HirStmt,
-    HirStmtKind, HirTypeAliasDecl, HirTypeDecl, HirUnionDecl, HirWhereClause,
+    HirBlock, HirEnumDecl, HirEnumVariant, HirExprId, HirExternFuncDecl, HirFieldDecl, HirFunc,
+    HirFuncId, HirInterfaceDecl, HirInterfaceMethod, HirMetaAssert, HirMetaConstDecl,
+    HirStaticDecl, HirStmt, HirStmtKind, HirTypeAliasDecl, HirTypeDecl, HirUnionDecl,
+    HirWhereClause,
 };
 use crate::item::{
     EnumDeclSummary, EnumVariantSummary, ExternFuncItem, FieldDeclSummary, FuncSigItem,
@@ -273,9 +274,10 @@ impl HirLowerer<'_> {
             .map(|clause| effect_row(&clause, self.interner))
             .unwrap_or_default();
         let receiver_mode = self.interface_receiver_mode(method);
-        if let Some(where_clause) = method.where_clause() {
-            self.lower_where_clause(&where_clause, name, None);
-        }
+        let where_conds = match method.where_clause() {
+            Some(where_clause) => vec![self.lower_where_clause(&where_clause, name, None)],
+            None => Vec::new(),
+        };
         let summary = FuncSigItem {
             name,
             visibility: Visibility::Internal,
@@ -287,6 +289,7 @@ impl HirLowerer<'_> {
             profiles: ProfileSet::default(),
             owner_type: None,
             receiver_mode: Some(receiver_mode.clone()),
+            where_conds,
             span,
         };
         (
@@ -560,7 +563,7 @@ impl HirLowerer<'_> {
         clause: &ast::WhereClause,
         owner: SymId,
         owner_type: Option<SymId>,
-    ) {
+    ) -> HirExprId {
         let span = span_of(clause.syntax());
         let cond = self.expr_or_missing(clause.expr(), span);
         self.module.where_clauses.push(HirWhereClause {
@@ -569,6 +572,7 @@ impl HirLowerer<'_> {
             cond,
             span,
         });
+        cond
     }
 
     pub(super) fn lower_meta_assert_decl(&mut self, decl: &ast::MetaAssertDecl) -> HirMetaAssert {
@@ -622,9 +626,10 @@ impl HirLowerer<'_> {
             .effect_clause()
             .map(|clause| effect_row(&clause, self.interner))
             .unwrap_or_default();
-        if let Some(where_clause) = func.where_clause() {
-            self.lower_where_clause(&where_clause, name, owner_type);
-        }
+        let where_conds = match func.where_clause() {
+            Some(where_clause) => vec![self.lower_where_clause(&where_clause, name, owner_type)],
+            None => Vec::new(),
+        };
         let body = if let Some(body) = func.body() {
             self.lower_block(&body)
         } else if let Some(arrow) = func.arrow_body() {
@@ -655,6 +660,7 @@ impl HirLowerer<'_> {
             profiles,
             owner_type,
             receiver_mode: receiver_mode.clone(),
+            where_conds,
             span,
         };
         let hir = HirFunc {
