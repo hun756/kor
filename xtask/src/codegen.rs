@@ -475,6 +475,9 @@ const KOR_TOKENS: &[(&str, &str)] = &[
     ("]", "RBracket"),
     ("common", "Common"),
     ("forward", "Forward"),
+    ("distinct", "Distinct"),
+    ("poly", "Poly"),
+    ("thin", "Thin"),
 ];
 
 fn token_variant(text: &str) -> String {
