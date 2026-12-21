@@ -3,7 +3,7 @@ module sema.scan_spec
 import sema.ty { POLY_LIST_DEFAULT_INLINE }
 import sema.model { ERR_UNION_SYM, TUPLE_SYM, SemaProgram, TypeRefSpec }
 import std.list { List }
-import std.str { Str }
+import std.str { Str, strEq }
 import syntax.kind { Token }
 import sema.scan {
     isTypeTok,
@@ -11,6 +11,7 @@ import sema.scan {
     isAttached,
     intLitU32,
     nextSig,
+    isTrivia,
     scanPropNameMask,
     tokIs,
     pushUnknownSpec,
@@ -260,6 +261,9 @@ export func pushFnTypeSpec(
             constVal: 0,
             isFxArg: false,
             fxArgMask: 0,
+            fxArgProp: 0,
+            isAssocArg: false,
+            assocNameSym: 0,
             isNeverArg: false
         })
     return fidx
@@ -409,9 +413,165 @@ export func pushErrorSpecRange(
             constVal: 0,
             isFxArg: false,
             fxArgMask: 0,
+            fxArgProp: 0,
+            isAssocArg: false,
+            assocNameSym: 0,
             isNeverArg: false
         })
     return idxU
+}
+
+func scanAssocConstraintMasks(
+    src: Str,
+    toks: Token[],
+    from: usize,
+    to: usize,
+    inout eff: u64,
+    inout prop: u32
+) {
+    const start = nextSig(toks, from)
+    const stop = if to > toks.len {
+        toks.len
+    } else {
+        to
+    }
+    if start >= stop {
+        return
+    }
+    if tokIs(src, toks, start, "{") {
+        let depth: i32 = 0
+        let close = stop
+        let j = start
+        while j < stop {
+            if tokIs(src, toks, j, "{") {
+                depth += 1
+            } else if tokIs(src, toks, j, "}") {
+                depth -= 1
+                if depth == 0 {
+                    close = j
+                    break
+                }
+            }
+            j += 1
+        }
+        let k = start + 1
+        while k < close {
+            k = nextSig(toks, k)
+            if k >= close {
+                break
+            }
+            if tokIs(src, toks, k, ",") {
+                k += 1
+                continue
+            }
+            const pm = scanPropNameMask(src, toks, k, close)
+            if pm != 0 {
+                prop = prop | pm
+                k = scanDottedEnd(src, toks, k, close)
+                continue
+            }
+            const em = scanEffNameMask(src, toks, k, close)
+            if em != 0 {
+                eff = eff | em
+                k = scanDottedEnd(src, toks, k, close)
+                continue
+            }
+            while k < close && !tokIs(src, toks, k, ",") {
+                k += 1
+            }
+            k += 1
+        }
+        return
+    }
+    const pmA = scanPropNameMask(src, toks, start, stop)
+    if pmA != 0 {
+        prop = prop | pmA
+        return
+    }
+    const emA = scanEffNameMask(src, toks, start, stop)
+    if emA != 0 {
+        eff = eff | emA
+    }
+}
+
+func pushAssocArgSpec(
+    src: Str,
+    toks: Token[],
+    headTok: usize,
+    eqTok: usize,
+    stop: usize,
+    inout prog: SemaProgram
+): u32 uses { Alloc.Heap } {
+    const nameSym = toks[headTok].sym
+    const nameText = tokText(src, toks[headTok])
+    const vFrom = nextSig(toks, eqTok + 1)
+    let vTo = stop
+    while vTo > vFrom && isTrivia(toks[vTo - 1].kind) {
+        vTo -= 1
+    }
+    if vFrom >= vTo {
+        return pushUnknownSpec(inout prog)
+    }
+    if strEq(nameText, "Effects") || strEq(nameText, "Forbids") {
+        let eff: u64 = 0
+        let prop: u32 = 0
+        scanAssocConstraintMasks(src, toks, vFrom, vTo, inout eff, inout prop)
+        const idxF = prog.typeSpecs.len().toU32()
+        prog.typeSpecs.push(TypeRefSpec {
+                baseSym: 0,
+                hasSlice: false,
+                sliceMut: false,
+                hasArray: false,
+                arrLen: 0,
+                arrLenSym: 0,
+                hasPtr: false,
+                ptrMut: false,
+                hasOption: false,
+                isUnknown: false,
+                argStart: 0,
+                argCount: 0,
+                isFn: false,
+                fnRetSpec: 0xFFFFFFFF,
+                fnErrSpec: 0xFFFFFFFF,
+                fnUsesMask: 0,
+                fnUsesSymStart: 0,
+                fnUsesSymCount: 0,
+                fnForbidsSymStart: 0,
+                fnForbidsSymCount: 0,
+                fnForbidsMask: 0,
+                fnForbidsProp: 0,
+                isPoly: false,
+                isThin: false,
+                isPolyList: false,
+                polyInlineCap: 0,
+                polyListInlineCap: 0,
+                polyForbidsMask: 0,
+                polyForbidsProp: 0,
+                polyForbidsSym: 0,
+                isConstArg: false,
+                constVal: 0,
+                isFxArg: true,
+                fxArgMask: eff,
+                fxArgProp: prop,
+                isAssocArg: true,
+                assocNameSym: nameSym,
+                isNeverArg: false
+            })
+        return idxF
+    }
+    let idx: u32 = 0xFFFFFFFF
+    if strEq(nameText, "Err") {
+        idx = pushErrorSpecRange(src, toks, vFrom, vTo, inout prog)
+    } else {
+        idx = pushTypeSpec(src, toks, vFrom, vTo, inout prog)
+    }
+    if idx < prog.typeSpecs.len().toU32() {
+        let sp = prog.typeSpecs.asSlice()[idx.toUsize()]
+        sp.isAssocArg = true
+        sp.assocNameSym = nameSym
+        const _ = prog.typeSpecs.set(idx.toUsize(), sp)
+    }
+    return idx
 }
 
 export func pushTypeSpec(
@@ -429,6 +589,10 @@ export func pushTypeSpec(
     const headTok = nextSig(toks, from)
     if headTok >= stop {
         return pushUnknownSpec(inout prog)
+    }
+    const eqHead = nextSig(toks, headTok + 1)
+    if eqHead < stop && tokIs(src, toks, eqHead, "=") {
+        return pushAssocArgSpec(src, toks, headTok, eqHead, stop, inout prog)
     }
     // Sprint 51: effects-kind generic argument (`{}` / `{ Fs.Read }`)
     // and the bottom error kind `never`.
@@ -488,6 +652,9 @@ export func pushTypeSpec(
                     constVal: 0,
                     isFxArg: true,
                     fxArgMask: maskFx,
+                    fxArgProp: 0,
+                    isAssocArg: false,
+                    assocNameSym: 0,
                     isNeverArg: false
                 })
             return idxFx
@@ -530,6 +697,9 @@ export func pushTypeSpec(
                 constVal: 0,
                 isFxArg: false,
                 fxArgMask: 0,
+                fxArgProp: 0,
+                isAssocArg: false,
+                assocNameSym: 0,
                 isNeverArg: true
             })
         return idxNv
@@ -581,6 +751,9 @@ export func pushTypeSpec(
                     constVal: intLitU32(src, toks, vTok),
                     isFxArg: false,
                     fxArgMask: 0,
+                    fxArgProp: 0,
+                    isAssocArg: false,
+                    assocNameSym: 0,
                     isNeverArg: false
                 })
             return idxC
@@ -698,6 +871,9 @@ export func pushTypeSpec(
                     constVal: 0,
                     isFxArg: false,
                     fxArgMask: 0,
+                    fxArgProp: 0,
+                    isAssocArg: false,
+                    assocNameSym: 0,
                     isNeverArg: false
                 })
             return idxP
@@ -825,6 +1001,9 @@ export func pushTypeSpec(
                     constVal: 0,
                     isFxArg: false,
                     fxArgMask: 0,
+                    fxArgProp: 0,
+                    isAssocArg: false,
+                    assocNameSym: 0,
                     isNeverArg: false
                 })
             return idx2
@@ -950,6 +1129,9 @@ export func pushTypeSpec(
                     constVal: 0,
                     isFxArg: false,
                     fxArgMask: 0,
+                    fxArgProp: 0,
+                    isAssocArg: false,
+                    assocNameSym: 0,
                     isNeverArg: false
                 })
             return idxT
@@ -1028,6 +1210,9 @@ export func pushTypeSpec(
                 constVal: 0,
                 isFxArg: false,
                 fxArgMask: 0,
+                fxArgProp: 0,
+                isAssocArg: false,
+                assocNameSym: 0,
                 isNeverArg: false
             })
         return fidx
@@ -1221,6 +1406,9 @@ export func pushTypeSpec(
             constVal: 0,
             isFxArg: false,
             fxArgMask: 0,
+            fxArgProp: 0,
+            isAssocArg: false,
+            assocNameSym: 0,
             isNeverArg: false
         })
     return idx
