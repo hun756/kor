@@ -19,6 +19,11 @@ impl HirLowerer<'_> {
     }
 
     fn lower_stmt(&mut self, stmt: &ast::Stmt) -> Option<HirStmtId> {
+        if let Some(assert) = stmt.meta_assert_decl() {
+            let lowered = self.lower_meta_assert_decl(&assert);
+            self.module.meta_asserts.push(lowered);
+            return None;
+        }
         let span = span_of(stmt.syntax());
         let kind = if let Some(binding) = stmt.let_stmt() {
             HirStmtKind::Binding {

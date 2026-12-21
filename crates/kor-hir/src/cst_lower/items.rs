@@ -5,9 +5,10 @@ use kor_base::{Interner, SymId};
 use kor_syntax::{AstNode, ast};
 
 use crate::hir::{
-    HirBlock, HirEnumDecl, HirEnumVariant, HirExternFuncDecl, HirFieldDecl, HirFunc, HirFuncId,
-    HirInterfaceDecl, HirInterfaceMethod, HirMetaConstDecl, HirStaticDecl, HirStmt, HirStmtKind,
-    HirTypeAliasDecl, HirTypeDecl,
+    HirBlock, HirEnumDecl, HirEnumVariant, HirExprId, HirExternFuncDecl, HirFieldDecl, HirFunc,
+    HirFuncId, HirInterfaceDecl, HirInterfaceMethod, HirMetaAssert, HirMetaConstDecl,
+    HirStaticDecl, HirStmt, HirStmtKind, HirTypeAliasDecl, HirTypeDecl, HirUnionDecl,
+    HirWhereClause,
 };
 use crate::item::{
     EnumDeclSummary, EnumVariantSummary, ExternFuncItem, FieldDeclSummary, FuncSigItem,
@@ -232,6 +233,7 @@ impl HirLowerer<'_> {
         let span = span_of(decl.syntax());
         let name = self.name_of(decl.name());
         let visibility = visibility_of(decl.visibility());
+        let is_sealed = decl.sealed().is_some();
         let methods = decl
             .interface_members()
             .filter_map(|member| member.interface_method())
@@ -240,12 +242,14 @@ impl HirLowerer<'_> {
         self.module.interfaces.alloc(HirInterfaceDecl {
             name,
             visibility,
+            is_sealed,
             methods: methods.iter().map(|(_, hir)| hir.clone()).collect(),
             span,
         });
         InterfaceDeclSummary {
             name,
             visibility,
+            is_sealed,
             methods: methods.into_iter().map(|(summary, _)| summary).collect(),
             span,
         }
@@ -264,12 +268,16 @@ impl HirLowerer<'_> {
         let ret_ty = method
             .return_type()
             .and_then(|return_type| return_type.ty())
-            .map(|ty| type_ref_summary(Some(&ty)));
+            .map(|ty| self.type_ref(Some(&ty)));
         let effects = method
             .effect_clause()
             .map(|clause| effect_row(&clause, self.interner))
             .unwrap_or_default();
         let receiver_mode = self.interface_receiver_mode(method);
+        let where_conds = match method.where_clause() {
+            Some(where_clause) => vec![self.lower_where_clause(&where_clause, name, None)],
+            None => Vec::new(),
+        };
         let summary = FuncSigItem {
             name,
             visibility: Visibility::Internal,
@@ -281,6 +289,7 @@ impl HirLowerer<'_> {
             profiles: ProfileSet::default(),
             owner_type: None,
             receiver_mode: Some(receiver_mode.clone()),
+            where_conds,
             span,
         };
         (
@@ -548,6 +557,50 @@ impl HirLowerer<'_> {
         }
     }
 
+    /// Records a `where` condition so sema can evaluate it once bindings are known.
+    fn lower_where_clause(
+        &mut self,
+        clause: &ast::WhereClause,
+        owner: SymId,
+        owner_type: Option<SymId>,
+    ) -> HirExprId {
+        let span = span_of(clause.syntax());
+        let cond = self.expr_or_missing(clause.expr(), span);
+        self.module.where_clauses.push(HirWhereClause {
+            owner,
+            owner_type,
+            cond,
+            span,
+        });
+        cond
+    }
+
+    pub(super) fn lower_meta_assert_decl(&mut self, decl: &ast::MetaAssertDecl) -> HirMetaAssert {
+        let span = span_of(decl.syntax());
+        let cond = self.expr_or_missing(decl.cond(), span);
+        HirMetaAssert { cond, span }
+    }
+
+    pub(super) fn lower_union_decl(&mut self, decl: &ast::UnionDecl) {
+        let span = span_of(decl.syntax());
+        let name = self.name_of(decl.name());
+        let visibility = visibility_of(decl.visibility());
+        let (_, generic_params) = self.generic_params(decl.generic_param_list());
+        let conforms_to = self.conformance(decl.conformance_list());
+        let fields = decl
+            .field_decls()
+            .map(|field| self.lower_field_decl(&field).1)
+            .collect::<Vec<_>>();
+        self.module.unions.alloc(HirUnionDecl {
+            name,
+            visibility,
+            generic_params,
+            conforms_to,
+            fields,
+            span,
+        });
+    }
+
     pub(super) fn lower_func(
         &mut self,
         func: &ast::FuncDecl,
@@ -573,6 +626,10 @@ impl HirLowerer<'_> {
             .effect_clause()
             .map(|clause| effect_row(&clause, self.interner))
             .unwrap_or_default();
+        let where_conds = match func.where_clause() {
+            Some(where_clause) => vec![self.lower_where_clause(&where_clause, name, owner_type)],
+            None => Vec::new(),
+        };
         let body = if let Some(body) = func.body() {
             self.lower_block(&body)
         } else if let Some(arrow) = func.arrow_body() {
@@ -603,6 +660,7 @@ impl HirLowerer<'_> {
             profiles,
             owner_type,
             receiver_mode: receiver_mode.clone(),
+            where_conds,
             span,
         };
         let hir = HirFunc {

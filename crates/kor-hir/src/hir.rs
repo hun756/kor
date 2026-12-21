@@ -352,6 +352,8 @@ pub struct HirGenericParam {
 pub struct HirInterfaceDecl {
     pub name: SymId,
     pub visibility: Visibility,
+    /// `sealed interface` restricts conformance to the defining module.
+    pub is_sealed: bool,
     pub methods: Vec<HirInterfaceMethod>,
     pub span: TextSpan,
 }
@@ -418,6 +420,68 @@ pub struct HirStaticDecl {
     pub span: TextSpan,
 }
 
+/// A `T in lo..=hi` refinement collected from a type reference.
+///
+/// The bounds are role-decoded by child order relative to the range operator,
+/// because the generated `lo()`/`hi()` accessors are positional by node type
+/// and mislabel a low-open range such as `u8 in ..=127`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirRangeRefinement {
+    /// Interned text of the refined base type.
+    pub base: SymId,
+    pub lo: Option<HirExprId>,
+    pub hi: Option<HirExprId>,
+    /// `true` for `..=`, `false` for `..`.
+    pub inclusive: bool,
+    pub span: TextSpan,
+}
+
+/// A `meta assert(cond)` declaration, in item or statement position.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirMetaAssert {
+    pub cond: HirExprId,
+    pub span: TextSpan,
+}
+
+/// An `@intrinsic` attribute observed on a declaration, or a bodyless
+/// function that lacks one (`present == false`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirIntrinsicAttr {
+    /// Attribute span, or the function span for a missing attribute.
+    pub span: TextSpan,
+    /// Whether an `@intrinsic` attribute is actually present.
+    pub present: bool,
+    /// Interned name when the argument is exactly one non-empty string literal.
+    pub name: Option<SymId>,
+    /// Whether the annotated declaration is a function or method.
+    pub target_is_func: bool,
+    /// Whether a `func` declaration has neither a block nor an arrow body.
+    pub target_bodyless: bool,
+}
+
+/// A `where` clause lowered from a declaration header.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirWhereClause {
+    /// The declaration that owns the clause (function or interface method).
+    pub owner: SymId,
+    /// The enclosing type for a method, if any.
+    pub owner_type: Option<SymId>,
+    pub cond: HirExprId,
+    pub span: TextSpan,
+}
+
+/// A `union` declaration. Unions are represented but not yet part of the
+/// checked type table, so referencing one by name still reports E0203.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirUnionDecl {
+    pub name: SymId,
+    pub visibility: Visibility,
+    pub generic_params: Vec<HirGenericParam>,
+    pub conforms_to: Vec<Vec<SymId>>,
+    pub fields: Vec<HirFieldDecl>,
+    pub span: TextSpan,
+}
+
 #[derive(Debug, Clone)]
 pub struct HirModule {
     pub exprs: Arena<HirExpr>,
@@ -432,6 +496,16 @@ pub struct HirModule {
     pub thread_local_invalid_targets: Vec<TextSpan>,
     pub extern_funcs: Arena<HirExternFuncDecl>,
     pub type_aliases: Arena<HirTypeAliasDecl>,
+    /// Range refinements seen on type references.
+    pub refinements: Vec<HirRangeRefinement>,
+    /// `meta assert(...)` declarations from item and statement position.
+    pub meta_asserts: Vec<HirMetaAssert>,
+    /// `@intrinsic` attributes plus bodyless functions without one.
+    pub intrinsic_attrs: Vec<HirIntrinsicAttr>,
+    /// `where` clauses from function and interface-method headers.
+    pub where_clauses: Vec<HirWhereClause>,
+    /// Union declarations, lowered but not yet checked as types.
+    pub unions: Arena<HirUnionDecl>,
 }
 
 impl Default for HirModule {
@@ -448,6 +522,11 @@ impl Default for HirModule {
             thread_local_invalid_targets: Vec::new(),
             extern_funcs: Arena::new(),
             type_aliases: Arena::new(),
+            refinements: Vec::new(),
+            meta_asserts: Vec::new(),
+            intrinsic_attrs: Vec::new(),
+            where_clauses: Vec::new(),
+            unions: Arena::new(),
         }
     }
 }

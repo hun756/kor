@@ -24,6 +24,7 @@ import kir.ctx_eval {
     scalarOf
 }
 import kir.ctx_types {
+    fieldTypeAt,
     findFuncItem,
     findModuleFunc,
     findTypeItem,
@@ -57,7 +58,15 @@ import kir.ctx_lookup {
 import kir.ctx_meta { withMember }
 import kir.drop { emitPolyListDropElements, ownedStateDegradeAll }
 import kir.emit { internPtr, internSlice, valOf }
-import kir.emit_ops { atomicFence, coerce, elemPtr }
+import kir.emit_ops {
+    atomicCasWeak,
+    atomicCompilerFence,
+    atomicFence,
+    atomicRmw,
+    coerce,
+    cpuPause,
+    elemPtr
+}
 import kir.emit_flow {
     emitTrap,
     ensureErrSlots,
@@ -105,6 +114,7 @@ import kir.tymap_mono { parseTypeArgsFromToks }
 import kir.types {
     KOP_CMP_SGE,
     KTY_ARRAY,
+    KTY_BOOL,
     KTY_OPTION,
     KTY_PTR,
     KTY_SLICE,
@@ -150,7 +160,7 @@ import kir.ctrl_05 { deriveZeroFields, emitFxDiagCall, lowerDeriveWriteJson }
 import kir.ctrl_06 { emitTrapIf2Call }
 import kir.ctrl_07 { finishItemCallNode }
 import kir.poly_dispatch { finishPolyCallNode }
-import kir.ctrl_08 { lowerAtomicMethodNode, orderingOfExpr }
+import kir.ctrl_08 { lowerAtomicMethodNode, orderingOfExpr, syncFieldIndexOf }
 import kir.ctrl_04 { lowerDeriveFromJsonInto }
 import kir.ctrl_09 { lowerDirectClosureCall }
 import kir.interp_lower { lowerFmtStringNode, lowerStrMethodNode }
@@ -261,6 +271,108 @@ export func lowerFnParamIndirectCall(
     return out
 }
 
+func atomicExtraTrapE(inout m: KirModule, inout c: LCtx, want: u32): EVal uses { Alloc.Heap } {
+    emitTrap(inout m, inout c, TRAP_PANIC)
+    const tty: u32 = if want != NO_TY {
+        want
+    } else {
+        i32Of(c)
+    }
+    return valE(tty, zeroOf(inout m, inout c, tty))
+}
+
+// WP10 extra Atomic<T> methods: fetchNand/fetchMin/fetchMax lower to
+// KOP_ATOMIC_RMW ops 6/7/8 (Min/Max signedness comes from the element type)
+// and compareExchangeWeak lowers to KOP_ATOMIC_CAS_WEAK. This mirrors the
+// ctrl_08 lowerAtomicMethodNode prologue; it lives here because ctrl_08 is
+// outside this work package's ownership.
+func lowerAtomicExtraMethodNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    callee: EVal,
+    argListId: u32,
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal uses { Alloc.Heap } {
+    const mname = interner.resolve(callee.member)
+    let recvTy: u32 = callee.ty
+    if recvTy != NO_TY && typeTagOf(m, recvTy) == KTY_PTR {
+        recvTy = pointeeOf(m, recvTy)
+    }
+    const fIdx = syncFieldIndexOf(inout m, inout c, recvTy, interner.intern("value"), interner.intern("Atomic"), inout interner)
+    if fIdx == 0xFFFFFFFF {
+        return atomicExtraTrapE(inout m, inout c, want)
+    }
+    const basePtr = if callee.ptr != NO_VAL {
+        callee.ptr
+    } else {
+        callee.v
+    }
+    if basePtr == NO_VAL {
+        return atomicExtraTrapE(inout m, inout c, want)
+    }
+    const fp = fieldPtr(inout m, inout c, basePtr, fIdx, true)
+    let elemTy = semaFieldTypeAt(m, c, recvTy, fIdx)
+    if elemTy == NO_TY {
+        elemTy = fieldTypeAt(m, recvTy, fIdx)
+    }
+    if elemTy == NO_TY {
+        return atomicExtraTrapE(inout m, inout c, want)
+    }
+    let argIds = List<u32>.new()
+    defer {
+        (move argIds).free()
+    }
+    if argListId != NO_NODE {
+        let ch = firstChildOf(mv.nodes, argListId)
+        while ch != NO_NODE {
+            // Arg nodes wrap the argument expression; unwrap to the expr.
+            const unwrapped = if mv.nodes[ch.toUsize()].kind == NodeKind.Arg {
+                firstChildOf(mv.nodes, ch)
+            } else {
+                ch
+            }
+            argIds.push(unwrapped)
+            ch = nextSiblingOf(mv.nodes, ch)
+        }
+    }
+    if argIds.len() == 0 {
+        return atomicExtraTrapE(inout m, inout c, want)
+    }
+    const ord = orderingOfExpr(mv, argIds.asSlice()[argIds.len() - 1], inout interner)
+    if ord == 0xFFFFFFFF {
+        return atomicExtraTrapE(inout m, inout c, want)
+    }
+    let rmwOp: u32 = 0xFFFFFFFF
+    if strEq(mname, "fetchNand") {
+        rmwOp = 6
+    } else if strEq(mname, "fetchMin") {
+        rmwOp = 7
+    } else if strEq(mname, "fetchMax") {
+        rmwOp = 8
+    }
+    if rmwOp != 0xFFFFFFFF {
+        // Min/Max/Nand have no meaningful bool domain; rejecting
+        // Atomic<bool> belongs in sema, which is outside this package.
+        if argIds.len() != 2 || typeTagOf(m, elemTy) == KTY_BOOL {
+            return atomicExtraTrapE(inout m, inout c, want)
+        }
+        let av = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[0], elemTy, true, mv, inout hook)
+        const avV = coerce(inout m, inout c, av, elemTy)
+        const old = atomicRmw(inout m, inout c, fp, avV, elemTy, rmwOp, ord)
+        return valE(elemTy, old)
+    }
+    if strEq(mname, "compareExchangeWeak") {
+        if argIds.len() != 3 {
+            return atomicExtraTrapE(inout m, inout c, want)
+        }
+        let ev = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[0], elemTy, true, mv, inout hook)
+        let dv = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[1], elemTy, true, mv, inout hook)
+        const old2 = atomicCasWeak(inout m, inout c, fp, coerce(inout m, inout c, ev, elemTy), coerce(inout m, inout c, dv, elemTy), elemTy, ord)
+        return valE(elemTy, old2)
+    }
+    return atomicExtraTrapE(inout m, inout c, want)
+}
+
 export func lowerCallNode(
     inout m: KirModule,
     inout c: LCtx,
@@ -297,6 +409,43 @@ export func lowerCallNode(
                     return valE(voidOf(c), c.types.voidVal)
                 }
                 return badE()
+            }
+        }
+    }
+    // WP10: core.atomic.spinLoopHint / compilerFence free functions ->
+    // KOP_CPU_PAUSE / KOP_ATOMIC_COMPILER_FENCE. The owning item's module is
+    // checked so a same-name user function is never captured.
+    if callee.member == 0 && callee.sym != 0 {
+        const hintName = interner.resolve(callee.sym)
+        if strEq(hintName, "spinLoopHint") || strEq(hintName, "compilerFence") {
+            const hintItem = findFuncItem(inout c, callee.sym)
+            if hintItem != NO_ITEM && hintItem.toUsize() < c.module.items.len {
+                const hit = c.module.items[hintItem.toUsize()]
+                const hintMod = hit.modIdx.toUsize()
+                if hintMod < c.module.mods.len && strEq(interner.resolve(c.module.mods[hintMod].modSym), "core.atomic") {
+                    const argIdA = if argListId != NO_NODE {
+                        firstChildOf(mv.nodes, argListId)
+                    } else {
+                        NO_NODE
+                    }
+                    if strEq(hintName, "spinLoopHint") {
+                        if argIdA != NO_NODE {
+                            return badE()
+                        }
+                        cpuPause(inout m, inout c)
+                        return valE(voidOf(c), c.types.voidVal)
+                    }
+                    if argIdA != NO_NODE && nextSiblingOf(mv.nodes, argIdA) == NO_NODE {
+                        const ordA = orderingOfExpr(mv, argIdA, inout interner)
+                        if ordA == 0xFFFFFFFF {
+                            emitTrap(inout m, inout c, TRAP_PANIC)
+                            return valE(voidOf(c), c.types.voidVal)
+                        }
+                        atomicCompilerFence(inout m, inout c)
+                        return valE(voidOf(c), c.types.voidVal)
+                    }
+                    return badE()
+                }
             }
         }
     }
@@ -430,7 +579,9 @@ export func lowerCallNode(
         // Perf: owner resolution interns a mangled-name segment, so it
         // only runs for calls whose member name is an Atomic method
         // name (the overwhelming majority of method calls skip it).
-        const atomicish = (gateMask & CG_ATOMIC) != 0
+        const atomicName = interner.resolve(callee.member)
+        const atomicExtra = strEq(atomicName, "fetchNand") || strEq(atomicName, "fetchMin") || strEq(atomicName, "fetchMax") || strEq(atomicName, "compareExchangeWeak")
+        const atomicish = (gateMask & CG_ATOMIC) != 0 || atomicExtra
         let recvTyA: u32 = callee.ty
         if recvTyA != NO_TY && typeTagOf(m, recvTyA) == KTY_PTR {
             recvTyA = pointeeOf(m, recvTyA)
@@ -440,6 +591,9 @@ export func lowerCallNode(
             if ownerA != NO_ITEM && ownerA.toUsize() < c.module.items.len {
                 const ownerItemA = c.module.items[ownerA.toUsize()]
                 if ownerItemA.nameSym == interner.intern("Atomic") && ownerItemA.modIdx.toUsize() < c.module.mods.len && strEq(interner.resolve(c.module.mods[ownerItemA.modIdx.toUsize()].modSym), "core.atomic") {
+                    if atomicExtra {
+                        return lowerAtomicExtraMethodNode(inout m, inout c, inout interner, callee, argListId, want, mv, hook)
+                    }
                     return lowerAtomicMethodNode(inout m, inout c, inout interner, callee, argListId, want, mv, hook)
                 }
             }

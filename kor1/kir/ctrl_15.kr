@@ -134,14 +134,15 @@ import kir.types {
     KTY_U8,
     KirModule
 }
-import sema.ty { TY_NONE, TyId }
+import sema.ty { TY_NONE, TyId, TyKind }
 import std.interner { Interner }
 import std.list { List }
 import std.str { Str, strEq }
 import syntax.ast { argValueOf }
 import syntax.kind { TokKind, NodeKind, NO_NODE }
 import syntax.tree { firstChildOf, nextSiblingOf }
-import syntax.parser_core { tokIs }
+import syntax.parser_core { skipTrivia, tokIs }
+import hir.types { HirItemKind }
 import kir.ctrl_02 { clearFlags }
 import kir.ctrl_03 { containsTryNode }
 import kir.ctrl_05 { emitDefers, emitFxDiagCall }
@@ -620,6 +621,65 @@ export func lowerVarNode(
         }
     }
     let init = badE()
+    if initId != NO_NODE && annSema == TY_NONE && initId.toUsize() < mv.nodes.len {
+        // An explicit `Name<Args>` construction registers the owner
+        // instantiation now, so method calls on the resulting local resolve
+        // their mono entry and the literal builds the concrete struct type.
+        const headN = mv.nodes[initId.toUsize()]
+        const stopN = headN.firstTok + headN.tokCount
+        if headN.firstTok < mv.toks.len && mv.toks[headN.firstTok].kind == TokKind.Ident {
+            let lt = headN.firstTok + 1
+            skipTrivia(mv.toks, inout lt)
+            if lt < stopN && lt < mv.toks.len && tokIs(mv.src, mv.toks, lt, "<") {
+                let depth: i32 = 0
+                let gt = lt
+                while gt < stopN && gt < mv.toks.len {
+                    if tokIs(mv.src, mv.toks, gt, "<") {
+                        depth += 1
+                    } else if tokIs(mv.src, mv.toks, gt, ">") {
+                        depth -= 1
+                        if depth <= 0 {
+                            break
+                        }
+                    } else if tokIs(mv.src, mv.toks, gt, ">>") {
+                        depth -= 2
+                        if depth <= 0 {
+                            break
+                        }
+                    }
+                    gt += 1
+                }
+                if gt < stopN && gt < mv.toks.len {
+                    let nxT = gt + 1
+                    skipTrivia(mv.toks, inout nxT)
+                    const trailOk = nxT >= mv.toks.len || tokIs(mv.src, mv.toks, nxT, ".") || tokIs(mv.src, mv.toks, nxT, "{") || tokIs(mv.src, mv.toks, nxT, "(")
+                    if trailOk {
+                        const semaHead = semaTyFromToks(inout m, inout c, headN.firstTok, gt + 1, inout interner, mv)
+                        if semaHead != TY_NONE && semaHead.toUsize() < c.types.pool.nodes.len() {
+                            const shn = c.types.pool.get(semaHead)
+                            if shn.kind == TyKind.GenericApp && shn.data.toUsize() < c.module.items.len {
+                                const hk = c.module.items[shn.data.toUsize()].kind
+                                const typeLike = hk == HirItemKind.Struct || hk == HirItemKind.Class || hk == HirItemKind.LinearClass || hk == HirItemKind.ViewStruct || hk == HirItemKind.Enum || hk == HirItemKind.SealedStruct || hk == HirItemKind.DistinctStruct
+                                if typeLike && c.module.items[shn.data.toUsize()].genericCount > 0 {
+                                    let gargsH = List<TyId>.withCapacity(4)
+                                    defer {
+                                        (move gargsH).free()
+                                    }
+                                    let giH: usize = 0
+                                    const gcntH = c.types.pool.genericArgCount(semaHead)
+                                    while giH < gcntH {
+                                        gargsH.push(c.types.pool.genericArgAt(semaHead, giH))
+                                        giH += 1
+                                    }
+                                    const _mh = ensureMonoType(inout m, inout c, shn.data, gargsH.asSlice(), inout interner)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     if initId != NO_NODE {
         const savedHint = c.flow.declHint
         if enumItemOfTy(c, annSema) != NO_ITEM || isTupleTy(c, annSema) {
@@ -910,6 +970,26 @@ export func lowerVariantConstructNode(
     return placeE(structTy, base, base, structTy, true)
 }
 
+// True when the subtree carries a `break` with a value, i.e. the loop really
+// produces a result of the break value's type.
+func loopBreakHasValueNode(mv: ModView, nodeId: u32): bool {
+    if nodeId.toUsize() >= mv.nodes.len {
+        return false
+    }
+    const n = mv.nodes[nodeId.toUsize()]
+    if n.kind == NodeKind.BreakStmt && firstChildOf(mv.nodes, nodeId) != NO_NODE {
+        return true
+    }
+    let ch = firstChildOf(mv.nodes, nodeId)
+    while ch != NO_NODE {
+        if loopBreakHasValueNode(mv, ch) {
+            return true
+        }
+        ch = nextSiblingOf(mv.nodes, ch)
+    }
+    return false
+}
+
 export func lowerWhileNode(
     inout m: KirModule,
     inout c: LCtx,
@@ -921,21 +1001,35 @@ export func lowerWhileNode(
     const brk = allocSlotIdx(inout m, inout c, 0, boolOf(c))
     const cont = allocSlotIdx(inout m, inout c, 0, boolOf(c))
     let valTy: u32 = want
-    if valTy == NO_TY || (!isIntTy(inout m, valTy) && valTy != boolOf(c) && !isFloatTy(inout m, valTy)) {
+    // Only a loop that actually breaks with a value needs an aggregate result
+    // slot; `want` is the enclosing block type, not this loop's break type.
+    if valTy != NO_TY && isAggregateKir(m, valTy) && !loopBreakHasValueNode(mv, nodeId) {
+        valTy = NO_TY
+    }
+    if valTy == NO_TY || (!isIntTy(inout m, valTy) && valTy != boolOf(c) && !isFloatTy(inout m, valTy) && !isAggregateKir(m, valTy)) {
         // The block-level `want` flows into every statement; it is the
         // enclosing result type (possibly Option/Result/aggregate), not this
-        // loop's break-value type. Only scalar wants are honoured.
+        // loop's break-value type. Scalar wants and aggregate break values are
+        // honoured; everything else falls back to the scalar slot.
         valTy = i32Of(c)
     }
-    const valSlot = allocSlotIdx(inout m, inout c, 0, valTy)
+    // An aggregate EVal is its address, so the loop slot carries the pointer
+    // (the same shape lowerIfNode uses for aggregate results).
+    const isAggVal = isAggregateKir(m, valTy)
+    const slotTy: u32 = if isAggVal {
+        internPtr(inout m, valTy, true)
+    } else {
+        valTy
+    }
+    const valSlot = allocSlotIdx(inout m, inout c, 0, slotTy)
     clearFlags(inout m, inout c, brk, cont)
-    storeSlotIdx(inout m, inout c, valSlot, zeroOf(inout m, inout c, valTy))
+    storeSlotIdx(inout m, inout c, valSlot, zeroOf(inout m, inout c, slotTy))
     const lblSym = labelSymOfNodeKir(mv, nodeId)
     let elseId: u32 = NO_NODE
     const baseState = c.flow.state
     const bodyReg = beginStateRegion(inout m, inout c)
     clearFlags(inout m, inout c, brk, cont)
-    storeSlotIdx(inout m, inout c, valSlot, zeroOf(inout m, inout c, valTy))
+    storeSlotIdx(inout m, inout c, valSlot, zeroOf(inout m, inout c, slotTy))
     if bareLoop {
         const bodyId = firstChildOf(mv.nodes, nodeId)
         if bodyId != NO_NODE {
@@ -948,7 +1042,7 @@ export func lowerWhileNode(
                 cont,
                 lblSym,
                 valSlot,
-                valTy, mv, hook)
+                slotTy, mv, hook)
         }
         const bareNext = loopContinue(inout m, inout c, brk, NO_VAL)
         setResults2(inout m, bodyReg, c.flow.state, bareNext)
@@ -981,7 +1075,7 @@ export func lowerWhileNode(
                 cont,
                 lblSym,
                 valSlot,
-                valTy, mv, hook)
+                slotTy, mv, hook)
             elseId = nextSiblingOf(mv.nodes, bodyId)
         }
         const snapThen = ownedStateSnapshot(inout c)
@@ -1025,13 +1119,13 @@ export func lowerWhileNode(
         elseId,
         valTy,
         true, mv, inout hook)
-    let evc = coerce(inout m, inout c, ev3, valTy)
+    let evc = coerce(inout m, inout c, ev3, slotTy)
     setResults2(inout m, elseReg3, evc, c.flow.state)
     bindRestore(inout c, scope1)
     endRegion(inout c)
     c.flow.state = st1
     ownedStateDegradeAll(inout c)
-    let g3 = gammaTy(inout m, inout c, broke, st1, thenReg3, elseReg3, valTy)
+    let g3 = gammaTy(inout m, inout c, broke, st1, thenReg3, elseReg3, slotTy)
     c.flow.state = valOf(inout m, g3, 1)
     return valE(valTy, valOf(inout m, g3, 0))
 }

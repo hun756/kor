@@ -188,6 +188,7 @@ impl Checker<'_> {
                             profiles: kor_hir::ProfileSet::default(),
                             receiver_mode: Some(receiver_mode),
                             generic_params: Vec::new(),
+                            where_conds: Vec::new(),
                         };
                         self.methods.insert((owner, required.name), info);
                         self.forward_methods.insert(
@@ -215,6 +216,17 @@ impl Checker<'_> {
                     );
                     continue;
                 };
+                if interface.is_sealed && interface.is_external {
+                    self.error(
+                        DiagCode::SealedInterfaceViolation,
+                        decl.span,
+                        format!(
+                            "type `{}` cannot conform to sealed interface `{}` outside its defining module",
+                            self.resolve(decl.name),
+                            self.resolve(*bound)
+                        ),
+                    );
+                }
                 for required in &interface.methods {
                     let Some(actual) = self.methods.get(&(decl.name, required.name)).cloned()
                     else {
@@ -327,6 +339,7 @@ impl Checker<'_> {
             for (param, arg) in info.generic_params.iter().zip(explicit) {
                 concrete.push(self.resolve_explicit_arg(param, arg, span));
             }
+            self.check_where_conds(info, &concrete, span);
             return concrete;
         }
         let mut resolved = BTreeMap::<u32, Ty>::new();
@@ -371,6 +384,7 @@ impl Checker<'_> {
                 }
             }
         }
+        self.check_where_conds(info, &concrete, span);
         concrete
     }
 

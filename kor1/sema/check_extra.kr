@@ -24,6 +24,7 @@ import sema.model {
     itemWithAliasTy,
     itemWithErrTy,
     itemWithRetTy,
+    itemWithTransEff,
     lookupGenericParamIdx,
     modSymOfItem,
     ownerSpanOf,
@@ -41,6 +42,7 @@ import sema.ty {
     constArg,
     isIntKind,
     namedTy,
+    packFxArg,
     wrappedTy
 }
 import std.interner { Interner }
@@ -48,6 +50,7 @@ import std.str { Str, strEq, startsWith }
 import std.list { List }
 import ws.manifest { WsManifest }
 import sema.check_impl { genOwnerModOf, substGenDefaultTy, resolveFxSymMask }
+import sema.effects.mask { legacyEffectBit }
 import sema.check_send_share { checkChannelPayload }
 import sema.assoc {
     ASSOC_KIND_EFFECTS,
@@ -275,8 +278,7 @@ func resolveTypeRefSpecCtx(
     inout interner: Interner
 ): TyId uses { Alloc.Heap } {
     if spec.isFxArg {
-        const packedFx: u32 = 0x80000000 | ((spec.fxArgMask & 0xFFFF).toU32() | ((spec.fxArgProp & 0x7FFF) << 16))
-        return prog.pool.intern(constArg(packedFx))
+        return prog.pool.intern(constArg(packFxArg(spec.fxArgMask, spec.fxArgProp)))
     }
     if spec.isNeverArg {
         return TY_VOID
@@ -779,16 +781,14 @@ func resolveTypeRefSpecCtx(
                 if assocVals.asSlice()[1] == TY_NONE {
                     const mFx = assocDirectValue(prog, itemIdx, ASSOC_KIND_EFFECTS)
                     if mFx.found {
-                        const packedE: u32 = 0x80000000 | ((mFx.eff & 0xFFFF).toU32() | ((mFx.propBits & 0x7FFF) << 16))
-                        const tE = prog.pool.intern(constArg(packedE))
+                        const tE = prog.pool.intern(constArg(packFxArg(mFx.eff, mFx.propBits)))
                         const _ = assocVals.set(1, tE)
                     }
                 }
                 if assocVals.asSlice()[2] == TY_NONE {
                     const mFb = assocDirectValue(prog, itemIdx, ASSOC_KIND_FORBIDS)
                     if mFb.found {
-                        const packedF: u32 = 0x80000000 | ((mFb.eff & 0xFFFF).toU32() | ((mFb.propBits & 0x7FFF) << 16))
-                        const tF = prog.pool.intern(constArg(packedF))
+                        const tF = prog.pool.intern(constArg(packFxArg(mFb.eff, mFb.propBits)))
                         const _ = assocVals.set(2, tF)
                     }
                 }
@@ -1061,6 +1061,40 @@ export func resolveFieldsOf(
     }
 }
 
+// The v1 effect clause shared the `!` position with the error list, so the HIR
+// legacy effect mask may still name a user error type (`! Lock`). Once the
+// spec resolves as an error type, drop those stale bits from the transitive
+// mask so a call does not demand an effect that was never meant.
+func legacyBitsOfErrTy(prog: SemaProgram, interner: Interner, ty: TyId): u32 {
+    if ty == TY_NONE || ty == TY_UNKNOWN {
+        return 0
+    }
+    const n = prog.pool.get(ty)
+    if n.kind == .ErrorUnion {
+        let bits: u32 = 0
+        const cnt = prog.pool.errorUnionLen(ty)
+        for i in 0..cnt {
+            bits = bits | legacyBitsOfErrTy(prog, interner, prog.pool.errorUnionAt(ty, i))
+        }
+        return bits
+    }
+    if n.kind == .Enum || n.kind == .Aggregate || n.kind == .GenericApp {
+        if n.data.toUsize() < prog.items.len() {
+            return legacyEffectBit(interner.resolve(prog.items.asSlice()[n.data.toUsize()].nameSym))
+        }
+    }
+    return 0
+}
+
+func clearErrLegacyEffects(inout prog: SemaProgram, idx: usize, interner: Interner, errTy: TyId) {
+    const it = prog.items.asSlice()[idx]
+    const stale = legacyBitsOfErrTy(prog, interner, errTy) & it.transEff
+    if stale == 0 {
+        return
+    }
+    const _ = prog.items.set(idx, itemWithTransEff(it, it.transEff & ~stale))
+}
+
 export func resolveItemSignatures(
     inout prog: SemaProgram,
     idx: usize,
@@ -1128,6 +1162,7 @@ export func resolveItemSignatures(
         )
         if ety != TY_NONE && ety != TY_UNKNOWN {
             const _ = prog.items.set(idx, itemWithErrTy(cur, ety))
+            clearErrLegacyEffects(inout prog, idx, interner, ety)
         }
     }
 }

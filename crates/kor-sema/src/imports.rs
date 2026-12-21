@@ -211,6 +211,8 @@ impl Checker<'_> {
 
     fn merge_interface(&mut self, module: &ImportedModule, selector: &ImportedSelector) {
         if let Some(info) = module.typed.interfaces.get(&selector.name).cloned() {
+            let mut info = info;
+            info.is_external = true;
             self.interfaces.insert(selector.alias, info);
         }
     }
@@ -361,6 +363,7 @@ impl Checker<'_> {
             profiles: ProfileSet::default(),
             receiver_mode: function.receiver_mode.clone(),
             generic_params: function.generic_params.clone(),
+            where_conds: Vec::new(),
             is_raw: function.is_raw,
             is_extern: function.is_extern,
         }
@@ -399,6 +402,7 @@ impl Checker<'_> {
             profiles: module.typed.profiles,
             receiver_mode,
             generic_params: generic_params.to_vec(),
+            where_conds: Vec::new(),
             is_raw,
             is_extern,
         }

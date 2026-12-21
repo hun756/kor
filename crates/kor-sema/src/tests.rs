@@ -98,6 +98,9 @@ fn test_import_kind(item: &ItemTree, name: SymId) -> Option<ImportedKind> {
     if item.enums.iter().any(|decl| decl.name == name) {
         return Some(ImportedKind::Enum);
     }
+    if item.interfaces.iter().any(|decl| decl.name == name) {
+        return Some(ImportedKind::Interface);
+    }
     None
 }
 
@@ -1015,5 +1018,165 @@ fn meta_consts_reject_out_of_range_shift_amounts() {
             .any(|diagnostic| diagnostic.code == DiagCode::UncheckedShiftAmount),
         "{:?}",
         diagnostics.items()
+    );
+}
+
+// ---- v0.2.4 forms: sealed interfaces, intrinsics, refinements, meta, where ----
+
+#[test]
+fn sealed_interface_conformance_is_module_local() {
+    let (_, diagnostics) = check("sealed interface Closed {}\nstruct Local : Closed {}\n");
+    assert!(
+        !has_code(&diagnostics, DiagCode::SealedInterfaceViolation),
+        "{:?}",
+        codes(&diagnostics)
+    );
+
+    let pkg = Source {
+        path: "pkg",
+        code: "module pkg\n\nexport sealed interface Closed {}\n",
+        imports: &[],
+    };
+    let app = Source {
+        path: "app",
+        code: "module app\n\nimport pkg { Closed }\n\nstruct Outside : Closed {}\n",
+        imports: &[("pkg", &["Closed"])],
+    };
+    let (_, diagnostics) = check_workspace(&[pkg, app]);
+    assert!(
+        has_code(&diagnostics, DiagCode::SealedInterfaceViolation),
+        "{:?}",
+        codes(&diagnostics)
+    );
+}
+
+#[test]
+fn intrinsic_attribute_validation_emits_e0622() {
+    let (_, diagnostics) = check("@intrinsic(\"atomic.fence\")\nfunc ok() {}\n");
+    assert!(
+        !has_code(&diagnostics, DiagCode::InvalidIntrinsic),
+        "{:?}",
+        codes(&diagnostics)
+    );
+
+    for source in [
+        "@intrinsic(\"bogus.name\")\nfunc bad() {}\n",
+        "@intrinsic(123)\nfunc bad() {}\n",
+        "@intrinsic(\"x\")\nstruct NotFunc { v: u32 }\n",
+    ] {
+        let (_, diagnostics) = check(source);
+        assert!(
+            has_code(&diagnostics, DiagCode::InvalidIntrinsic),
+            "{source}: {:?}",
+            codes(&diagnostics)
+        );
+    }
+
+    let (_, diagnostics) = check("@intrinsic(\"atomic.fence\")\nfunc bodyless()\n");
+    assert!(
+        !has_code(&diagnostics, DiagCode::InvalidIntrinsic),
+        "{:?}",
+        codes(&diagnostics)
+    );
+}
+
+#[test]
+fn bodyless_function_without_intrinsic_is_recorded() {
+    let mut parse_diagnostics = DiagnosticBag::default();
+    let root = parse("func orphan()\n", FileId(0), &mut parse_diagnostics);
+    assert!(parse_diagnostics.has_errors());
+    let ast = ast::SourceFile::cast(root).unwrap();
+    let interner = Interner::default();
+    let (item_tree, _, hir) = lower_cst_to_hir(FileId(0), &ast, &interner);
+    let (_, diagnostics) = check_module(&hir, &item_tree, FileId(0), &interner);
+    assert!(
+        has_code(&diagnostics, DiagCode::InvalidIntrinsic),
+        "{:?}",
+        codes(&diagnostics)
+    );
+}
+
+#[test]
+fn refinement_bounds_are_checked() {
+    for source in [
+        "type Ok = u8 in 0..=127\n",
+        "type LowOpen = u8 in ..=127\n",
+        "type HighOpen = u8 in 0..\n",
+        "type ExclusiveFull = u8 in 0..256\n",
+    ] {
+        let (_, diagnostics) = check(source);
+        assert!(
+            !has_code(&diagnostics, DiagCode::RefinementRangeViolation),
+            "{source}: {:?}",
+            codes(&diagnostics)
+        );
+    }
+    for source in [
+        "type Out = u8 in ..=300\n",
+        "type Inverted = u8 in 10..=5\n",
+        "type Negative = u8 in -1..=5\n",
+        "type Empty = u8 in 5..5\n",
+        "type LoAbove = u8 in 300..\n",
+    ] {
+        let (_, diagnostics) = check(source);
+        assert!(
+            has_code(&diagnostics, DiagCode::RefinementRangeViolation),
+            "{source}: {:?}",
+            codes(&diagnostics)
+        );
+    }
+}
+
+#[test]
+fn meta_asserts_are_evaluated() {
+    let (_, diagnostics) = check("meta assert(1 + 1 == 2)\n");
+    assert!(
+        !has_code(&diagnostics, DiagCode::MetaConstEvalError),
+        "{:?}",
+        codes(&diagnostics)
+    );
+
+    let (_, diagnostics) = check("meta assert(1 > 2)\n");
+    assert!(
+        has_code(&diagnostics, DiagCode::MetaConstEvalError),
+        "{:?}",
+        codes(&diagnostics)
+    );
+
+    // Conditions depending on unresolved generic bindings are deferred.
+    let (_, diagnostics) = check("func generic<meta N: usize>() { meta assert(N > 0) }\n");
+    assert!(!diagnostics.has_errors(), "{:?}", codes(&diagnostics));
+}
+
+#[test]
+fn where_constraints_are_checked_at_declaration_and_instantiation() {
+    let (_, diagnostics) = check("func ok() where 1 > 0 {}\n");
+    assert!(
+        !has_code(&diagnostics, DiagCode::UnsatisfiedWhereConstraint),
+        "{:?}",
+        codes(&diagnostics)
+    );
+
+    let (_, diagnostics) = check("func bad() where 1 > 2 {}\n");
+    assert!(
+        has_code(&diagnostics, DiagCode::UnsatisfiedWhereConstraint),
+        "{:?}",
+        codes(&diagnostics)
+    );
+
+    let (_, diagnostics) =
+        check("func need<meta N: usize>() where N > 0 {}\nfunc main() { need<0>() }\n");
+    assert!(
+        has_code(&diagnostics, DiagCode::UnsatisfiedWhereConstraint),
+        "{:?}",
+        codes(&diagnostics)
+    );
+
+    let (_, diagnostics) =
+        check("func need<meta N: usize>() where N > 0 {}\nfunc main() { need<1>() }\n");
+    assert!(
+        !has_code(&diagnostics, DiagCode::UnsatisfiedWhereConstraint),
+        "{:?}",
+        codes(&diagnostics)
     );
 }

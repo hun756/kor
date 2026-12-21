@@ -4,7 +4,7 @@
 use kor_base::{Interner, SymId};
 use kor_syntax::{AstNode, NodeOrToken, SyntaxKind, ast};
 
-use crate::hir::{HirGenericParam, HirGenericParamKind};
+use crate::hir::{HirGenericParam, HirGenericParamKind, HirRangeRefinement};
 use crate::item::{ArrayLenSummary, GenericParamSummary, HirGenericArg, TypeRefSummary};
 
 use super::{HirLowerer, span_of};
@@ -139,6 +139,9 @@ impl HirLowerer<'_> {
             .map(|list| self.generic_args(&list))
             .unwrap_or_default();
         let array_len = self.array_len(ty);
+        if let Some(refinement) = ty.range_refinement() {
+            self.lower_range_refinement(&refinement, &name);
+        }
         TypeRefSummary {
             name,
             type_args,
@@ -179,6 +182,49 @@ impl HirLowerer<'_> {
         let text = len.syntax().text().to_string().trim().to_string();
         let expr = self.lower_expr(&len);
         Some(ArrayLenSummary::Expr { expr, text })
+    }
+
+    /// Records a `T in lo..=hi` refinement. Bounds are assigned by child order
+    /// relative to the range operator because the generated `lo()`/`hi()`
+    /// accessors are positional by node type: for `u8 in ..=127`, `lo()` would
+    /// return `127`.
+    fn lower_range_refinement(&mut self, refinement: &ast::RangeRefinement, base: &str) {
+        let span = span_of(refinement.syntax());
+        let mut seen_op = false;
+        let mut inclusive = false;
+        let mut lo = None;
+        let mut hi = None;
+        for element in refinement.syntax().children_with_tokens() {
+            match element {
+                NodeOrToken::Token(token) => match token.kind() {
+                    SyntaxKind::DotDot => seen_op = true,
+                    SyntaxKind::DotDotEq => {
+                        seen_op = true;
+                        inclusive = true;
+                    }
+                    _ => {}
+                },
+                NodeOrToken::Node(node) => {
+                    let Some(expression) = ast::Expr::cast(node) else {
+                        continue;
+                    };
+                    let lowered = self.lower_expr(&expression);
+                    if seen_op {
+                        hi.get_or_insert(lowered);
+                    } else {
+                        lo.get_or_insert(lowered);
+                    }
+                }
+            }
+        }
+        let base = self.interner.intern(base.trim());
+        self.module.refinements.push(HirRangeRefinement {
+            base,
+            lo,
+            hi,
+            inclusive,
+            span,
+        });
     }
 }
 
