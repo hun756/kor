@@ -179,6 +179,7 @@ impl Checker<'_> {
                             is_extern: false,
                             params: required.signature.params.clone(),
                             param_modes: required.signature.param_modes.clone(),
+                            param_names: required.signature.param_names.clone(),
                             ret: required.signature.ret.clone(),
                             allowed: required.signature.allowed_effects.clone(),
                             forbidden: required.signature.forbidden_effects.clone(),
@@ -282,6 +283,19 @@ impl Checker<'_> {
         let Some(owner) = owner else {
             return false;
         };
+        // A nominal interface bound must be declared on the concrete type.
+        // Imported types have no local HIR declaration and keep the structural
+        // method check below.
+        if let Some((_, decl)) = self.hir.types.iter().find(|(_, decl)| decl.name == owner) {
+            let declared = decl
+                .conforms_to
+                .iter()
+                .flatten()
+                .any(|bound| *bound == interface);
+            if !declared {
+                return false;
+            }
+        }
         info.methods
             .iter()
             .all(|method| self.methods.contains_key(&(owner, method.name)))
@@ -295,7 +309,6 @@ impl Checker<'_> {
         locals: &mut BTreeMap<SymId, crate::ownership::LocalInfo>,
     ) -> Vec<crate::ty::GenericArgVal> {
         let explicit = site.type_args;
-        let args = site.args;
         let span = site.span;
         let count = info.generic_params.len();
         if !explicit.is_empty() {
@@ -317,11 +330,12 @@ impl Checker<'_> {
             return concrete;
         }
         let mut resolved = BTreeMap::<u32, Ty>::new();
-        for (index, arg) in args.iter().enumerate() {
-            let Some(param) = info.params.get(index) else {
-                break;
+        let mapped = site.map_to_params(&info.param_names);
+        for (index, param) in info.params.iter().enumerate() {
+            let Some(arg) = mapped.get(index).copied().flatten() else {
+                continue;
             };
-            let actual = self.check_expr(*arg, None, locals);
+            let actual = self.check_expr(arg, None, locals);
             let mut conflict = false;
             self.unify_generic(param, &actual, &mut resolved, &mut conflict);
             if conflict {
