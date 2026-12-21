@@ -298,10 +298,7 @@ summary = "BiDi controls are forbidden."
         );
         assert!(registry.diag.iter().all(|entry| entry.code != "E0005"));
         assert!(
-            registry
-                .diag
-                .iter()
-                .all(|entry| entry.code != "E0602"),
+            registry.diag.iter().all(|entry| entry.code != "E0602"),
             "E0602 is retired and must not be registered"
         );
         for code in [
