@@ -9,16 +9,114 @@ module core.atomic
 // Relaxed/Release/SeqCst (RMW/CAS/fence accept all five orderings; the
 // Cranelift backend is deliberately stronger for RMW/CAS).
 
-export enum Ordering: u8 {
-    Relaxed,
-    Acquire,
-    Release,
-    AcqRel,
-    SeqCst
+// Cache-line size used by CachePadded. x86-64 and most 32/64-bit targets use
+// 64 bytes; aarch64 typically uses 128 bytes, but `meta const` cannot fold
+// `Target.arch` today, so 64 is the conservative baseline.
+export meta const CACHE_LINE_SIZE: usize = 64
+
+// Pads and aligns T to a cache line to avoid false sharing between adjacent
+// atomic fields. `@align` currently accepts only an integer literal (not the
+// CACHE_LINE_SIZE meta constant), so 64 is repeated here.
+@align(64)
+export class CachePadded<T> {
+    private inner: T
+
+    @inline(.always)
+    export pure static func new(v: T): CachePadded<T> => CachePadded<T> { inner: v }
+
+    @inline(.always)
+    export pure in func asRef(): T => this.inner
+
+    @inline(.always)
+    export inout func asMut(): yield inout T {
+        yield inout this.inner
+    }
+
+    @inline(.always)
+    export pure move func intoInner(): T => this.inner
 }
+
+export enum Ordering: u8 { Relaxed = 0, Acquire = 1, Release = 2, AcqRel = 3, SeqCst = 4 }
+
+// Operation-specific ordering algebras: each discriminant is the exact
+// KBC/Cranelift ordering code for its operation class. FenceOrd has no
+// Relaxed arm.
+export enum LoadOrd: u8 { Relaxed = 0, Acquire = 1, SeqCst = 4 }
+
+export enum StoreOrd: u8 { Relaxed = 0, Release = 2, SeqCst = 4 }
+
+export enum FenceOrd: u8 { Acquire = 1, Release = 2, AcqRel = 3, SeqCst = 4 }
 
 export func atomicFence(ord: Ordering) {
     trap()
+}
+
+export func atomicFenceOrd(ord: FenceOrd) {
+    switch ord {
+        case.Acquire => { atomicFence(Ordering.Acquire) }
+        case.Release => { atomicFence(Ordering.Release) }
+        case.AcqRel => { atomicFence(Ordering.AcqRel) }
+        case.SeqCst => { atomicFence(Ordering.SeqCst) }
+    }
+}
+
+// CPU spin-loop hint. KIR/Cranelift expose no dedicated pause instruction
+// yet, so this is a zero-allocation, inlinable no-op fallback. No effect
+// clause: a CPU hint is not a shared-memory operation.
+@inline(.always)
+export pure func spinLoopHint() {
+}
+
+// Outcome of a compare-exchange helper. Generic-enum payloads and
+// `extend<T>` methods do not lower cleanly in kor1 yet, so this is a plain
+// generic struct with construction helpers and total accessors.
+export struct CasResult<T> {
+    private exchanged: bool
+    private val: T
+
+    export pure static func exchanged(prev: T): CasResult<T> =>
+    CasResult<T> { exchanged: true, val: prev }
+
+    export pure static func mismatched(actual: T): CasResult<T> =>
+    CasResult<T> { exchanged: false, val: actual }
+
+    @inline(.always)
+    export pure in func isExchanged(): bool => this.exchanged
+
+    @inline(.always)
+    export pure in func value(): T => this.val
+}
+
+// Nested `meta const` members are not parsed inside struct bodies, so the
+// SpinBackoff step cap lives at module scope.
+meta const SPIN_MAX_STEP: u8 = 6
+
+// Exponential backoff for CAS retry loops. spin() only issues CPU hints;
+// it never touches shared memory, so it needs no atomic effect.
+export struct SpinBackoff {
+    private step: u8
+
+    @inline(.always)
+    export pure static func new(): SpinBackoff => SpinBackoff { step: 0 }
+
+    @inline(.always)
+    export pure inout func reset() {
+        this.step = 0
+    }
+
+    @inline(.always)
+    export pure in func isCompleted(): bool => this.step >= SPIN_MAX_STEP
+
+    @inline(.always)
+    export inout func spin() {
+        const iters: u32 = (1 as u32) << this.step.toU32()
+        for _ in 0..iters {
+            spinLoopHint()
+        }
+        if this.step < SPIN_MAX_STEP {
+            this.step += 1
+        }
+    }
 }
 
 export class Atomic<T> {
@@ -32,8 +130,25 @@ export class Atomic<T> {
         trap()
     }
 
+    // LoadOrd/StoreOrd adapters switch on the runtime enum so each
+    // intercepted call receives a statically known Ordering literal
+    // (sema E0620 and KIR ordering extraction both require one).
+    export func loadOrd(ord: LoadOrd): T => switch ord {
+        case.Relaxed => this.load(Ordering.Relaxed)
+        case.Acquire => this.load(Ordering.Acquire)
+        case.SeqCst => this.load(Ordering.SeqCst)
+    }
+
     export inout func store(v: T, ord: Ordering) {
         trap()
+    }
+
+    export inout func storeOrd(v: T, ord: StoreOrd) {
+        switch ord {
+            case.Relaxed => { this.store(v, Ordering.Relaxed) }
+            case.Release => { this.store(v, Ordering.Release) }
+            case.SeqCst => { this.store(v, Ordering.SeqCst) }
+        }
     }
 
     export inout func fetchAdd(v: T, ord: Ordering): T {
@@ -62,5 +177,125 @@ export class Atomic<T> {
 
     export inout func compareExchange(expected: T, desired: T, ord: Ordering): T {
         trap()
+    }
+
+    // Internal CAS dispatch: the switch keeps every intercepted
+    // compareExchange call's ordering argument a literal variant.
+    inout func casOrd(expected: T, desired: T, ord: Ordering): T => switch ord {
+        case.Relaxed => this.compareExchange(expected, desired, Ordering.Relaxed)
+        case.Acquire => this.compareExchange(expected, desired, Ordering.Acquire)
+        case.Release => this.compareExchange(expected, desired, Ordering.Release)
+        case.AcqRel => this.compareExchange(expected, desired, Ordering.AcqRel)
+        case.SeqCst => this.compareExchange(expected, desired, Ordering.SeqCst)
+    }
+
+    export inout func compareExchangeResult(expected: T, desired: T, ord: Ordering): CasResult<T> {
+        const old = this.casOrd(expected, desired, ord)
+        if old == expected {
+            return CasResult<T>.exchanged(old)
+        }
+        return CasResult<T>.mismatched(old)
+    }
+
+    export inout func fetchAddSat(delta: T, ord: Ordering): T {
+        let cur = this.load(Ordering.Relaxed)
+        let backoff = SpinBackoff.new()
+        loop {
+            const next = cur +| delta
+            const old = this.casOrd(cur, next, ord)
+            if old == cur {
+                return old
+            }
+            cur = old
+            backoff.spin()
+        }
+    }
+
+    export inout func fetchSubSat(delta: T, ord: Ordering): T {
+        let cur = this.load(Ordering.Relaxed)
+        let backoff = SpinBackoff.new()
+        loop {
+            const next = cur -| delta
+            const old = this.casOrd(cur, next, ord)
+            if old == cur {
+                return old
+            }
+            cur = old
+            backoff.spin()
+        }
+    }
+
+    export inout func fetchAddChecked(delta: T, ord: Ordering): CasResult<T> {
+        let cur = this.load(Ordering.Relaxed)
+        let backoff = SpinBackoff.new()
+        // Returning a generic aggregate directly from inside `loop` trips a
+        // KIR return-copy verifier bug; materialize it into a local instead.
+        let out = CasResult<T>.mismatched(cur)
+        loop {
+            if const next = cur +? delta {
+                const old = this.casOrd(cur, next, ord)
+                if old == cur {
+                    out = CasResult<T>.exchanged(old)
+                    break
+                }
+                cur = old
+                backoff.spin()
+            } else {
+                out = CasResult<T>.mismatched(cur)
+                break
+            }
+        }
+        return out
+    }
+
+    export inout func fetchSubChecked(delta: T, ord: Ordering): CasResult<T> {
+        let cur = this.load(Ordering.Relaxed)
+        let backoff = SpinBackoff.new()
+        let out = CasResult<T>.mismatched(cur)
+        loop {
+            if const next = cur -? delta {
+                const old = this.casOrd(cur, next, ord)
+                if old == cur {
+                    out = CasResult<T>.exchanged(old)
+                    break
+                }
+                cur = old
+                backoff.spin()
+            } else {
+                out = CasResult<T>.mismatched(cur)
+                break
+            }
+        }
+        return out
+    }
+
+    // Bit helpers target integer element types. They return whether the
+    // addressed bit was already set before the operation.
+    export inout func fetchSetBit(bit: u8, ord: Ordering): bool {
+        const mask = (1 as T) << bit.toU32()
+        let cur = this.load(Ordering.Relaxed)
+        let backoff = SpinBackoff.new()
+        loop {
+            const old = this.casOrd(cur, cur | mask, ord)
+            if old == cur {
+                return (old & mask) != 0
+            }
+            cur = old
+            backoff.spin()
+        }
+    }
+
+    export inout func fetchClearBit(bit: u8, ord: Ordering): bool {
+        const mask = (1 as T) << bit.toU32()
+        let cur = this.load(Ordering.Relaxed)
+        let backoff = SpinBackoff.new()
+        loop {
+            const old = this.casOrd(cur, cur & ~mask, ord)
+            if old == cur {
+                return (old & mask) != 0
+            }
+            cur = old
+            backoff.spin()
+        }
     }
 }
