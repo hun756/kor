@@ -416,16 +416,13 @@ fn run_supervisor() -> Result<(), String> {
     })?;
     let mut child = worker_command(&worker_bin)
         .arg("daemon-worker")
-        .env(
-            "KOR_TARGET",
-            if cfg!(windows) {
-                "windows"
-            } else if cfg!(target_os = "linux") {
-                "linux"
-            } else {
-                "canonical"
-            },
-        )
+        .envs(kor_cli::workspace::target_env(if cfg!(windows) {
+            "windows"
+        } else if cfg!(target_os = "linux") {
+            "linux"
+        } else {
+            "canonical"
+        }))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
