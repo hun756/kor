@@ -34,7 +34,7 @@ pub fn document_symbols(engine: &mut WorkspaceEngine, path: &Path) -> Value {
     }
     for ty in &module.items.types {
         let children = type_children(engine, &module, ty);
-        let kind = if ty.kind == TypeDeclKind::Struct {
+        let kind = if matches!(ty.kind, TypeDeclKind::Struct | TypeDeclKind::Distinct) {
             23
         } else {
             5
