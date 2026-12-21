@@ -72,21 +72,47 @@ export func nextSig(toks: Token[], from: usize): usize {
     return i
 }
 
-// Decimal magnitude of an integer-literal token (underscores skipped).
+// Magnitude of an integer-literal token (underscores skipped, `0x`/`0b`/`0o`
+// prefixes honored so meta consts such as NONE_ITEM = 0xFFFFFFFF fold right).
 export func intLitU32(src: Str, toks: Token[], idx: usize): u32 {
     if idx >= toks.len {
         return 0
     }
     const t = toks[idx]
+    const end = t.start + t.len
     let v: u32 = 0
-    for i in t.start..t.start + t.len {
+    let base: u32 = 10
+    let i = t.start
+    if t.len > 2 && src[i] == b'0' {
+        const p = src[i + 1]
+        if p == b'x' || p == b'X' {
+            base = 16
+            i += 2
+        } else if p == b'b' || p == b'B' {
+            base = 2
+            i += 2
+        } else if p == b'o' || p == b'O' {
+            base = 8
+            i += 2
+        }
+    }
+    while i < end {
         const b = src[i]
+        i += 1
         if b == b'_' {
             continue
         }
+        let d: u32 = 0
         if b >= b'0' && b <= b'9' {
-            v = v *% 10 +% (b - b'0').toU32()
+            d = (b - b'0').toU32()
+        } else if b >= b'a' && b <= b'f' {
+            d = (b - b'a' + 10).toU32()
+        } else if b >= b'A' && b <= b'F' {
+            d = (b - b'A' + 10).toU32()
+        } else {
+            continue
         }
+        v = v *% base +% d
     }
     return v
 }
@@ -413,8 +439,70 @@ export func pushUnknownSpec(inout prog: SemaProgram): u32 uses { Alloc.Heap } {
     return idx
 }
 
+// Wave 3B (WP0/WP5): copies the text of a token span into
+// SemaProgram.exprText (tokens separated by one space, newlines dropped) and
+// returns the byte offset of the copy. SemaItem stores that offset so a
+// where clause or @align argument can be re-lexed and evaluated after ingest
+// without borrowing the QueryDb source buffers.
+export func appendExprText(inout prog: SemaProgram, src: Str, toks: Token[], from: usize, to: usize): usize {
+    const start = prog.exprText.len()
+    let first = true
+    for i in from..to {
+        if i >= toks.len {
+            break
+        }
+        const t = toks[i]
+        if t.kind == .Newline {
+            continue
+        }
+        if !first {
+            prog.exprText.push(b' ')
+        }
+        first = false
+        for k in t.start..t.start + t.len {
+            prog.exprText.push(src[k])
+        }
+    }
+    return start
+}
+
+// A dotted meta value (`.Acquire`, `.aarch64`, ...). `found` tells an unknown
+// variant apart from a legitimate zero value.
+export struct MetaDotted {
+    export found: bool
+    export value: i64
+}
+
+// Dotted variant table shared by Target selectors, atomic orderings and
+// overflow policies. Values match core.atomic's enum tags (Ordering:
+// Relaxed=0, Acquire=1, Release=2, AcqRel=3, SeqCst=4) and the target
+// descriptor indices in sema.model.
+export func metaVariantOf(name: Str): MetaDotted => switch name {
+    "x86_64" => MetaDotted { found: true, value: 0 }
+    "aarch64" => MetaDotted { found: true, value: 1 }
+    "wasm32" => MetaDotted { found: true, value: 2 }
+    "little" => MetaDotted { found: true, value: 0 }
+    "big" => MetaDotted { found: true, value: 1 }
+    "Relaxed" => MetaDotted { found: true, value: 0 }
+    "Acquire" => MetaDotted { found: true, value: 1 }
+    "Release" => MetaDotted { found: true, value: 2 }
+    "AcqRel" => MetaDotted { found: true, value: 3 }
+    "SeqCst" => MetaDotted { found: true, value: 4 }
+    "Checked" => MetaDotted { found: true, value: 0 }
+    "Unchecked" => MetaDotted { found: true, value: 1 }
+    "Saturating" => MetaDotted { found: true, value: 2 }
+    "Wrapping" => MetaDotted { found: true, value: 3 }
+    _ => MetaDotted { found: false, value: 0 }
+}
+
 export struct MetaEval {
     export ok: bool
     export divZero: bool
     export evalErr: bool
+    // Wave 3B (WP0): the last top-level value came from a boolean-producing
+    // form (comparison, logical operator, `!`, `true`/`false`). Meta assert
+    // and `if meta` use it to reject non-bool conditions with E0402.
+    export boolResult: bool
+    // A meta condition evaluated to a non-bool value (E0402, not E0260).
+    export nonBool: bool
 }

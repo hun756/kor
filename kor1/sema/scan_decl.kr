@@ -21,15 +21,28 @@ import sema.effects {
     EFF_ATOMIC
 }
 import sema.model {
+    FIELD_ROLE_TAG,
     GENK_TYPE,
     GENK_ERROR,
     GENK_EFFECTS,
+    GENK_META,
     GEN_NEVER_SPEC,
     GEN_NO_DEFAULT,
-    SemaProgram
+    NONE_ITEM,
+    SemaItem,
+    SemaProgram,
+    TARGET_ARCH_WASM32,
+    findTypeItem
+}
+import sema.ty {
+    ARRAY_LEN_PARAM,
+    TY_ERROR,
+    TY_NONE,
+    TY_UNKNOWN,
+    TyId
 }
 import std.list { List }
-import std.str { Str }
+import std.str { Str, strEq }
 import syntax.kind { Token }
 import syntax.parser_core { skipTrivia }
 import sema.scan {
@@ -37,9 +50,12 @@ import sema.scan {
     MetaEval,
     isTrivia,
     intLitU32,
+    metaVariantOf,
     nextSig,
     tokIs,
+    tokText,
     delimDelta,
+    matchAngle,
     matchDelim
 }
 import sema.scan_spec { pushTypeSpec }
@@ -125,6 +141,21 @@ export func genEffAtomMask(src: Str, toks: Token[], idx: usize): u64 {
     return 0
 }
 
+func isMetaPrimitiveName(name: Str): bool => switch name {
+    "bool",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "usize",
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "isize" => true
+    _ => false
+}
+
 export func collectGenerics(
     src: Str,
     toks: Token[],
@@ -166,12 +197,31 @@ export func collectGenerics(
             // `meta N: usize` or `meta const N: usize`: the parameter
             // name is the first Ident after `meta` (skipping `const`).
             let ni = q + 1
+            let isConst = false
             while ni < segEnd && toks[ni].kind != .Ident {
+                if tokIs(src, toks, ni, "const") {
+                    isConst = true
+                }
                 ni += 1
             }
             if ni < segEnd {
+                // Wave 3B (WP4): `meta name: EnumOrMetaType` is a meta value
+                // parameter (GENK_META) folded to its enum tag at
+                // instantiation; numeric `meta [const] N: usize` stays a
+                // const generic so existing array-length logic is unchanged.
+                let metaKind: u8 = GENK_TYPE
+                if !isConst {
+                    let ci = ni + 1
+                    while ci < segEnd && !tokIs(src, toks, ci, ":") {
+                        ci += 1
+                    }
+                    const tt = nextSig(toks, ci + 1)
+                    if tt < segEnd && toks[tt].kind == .Ident && !isMetaPrimitiveName(tokText(src, toks[tt])) {
+                        metaKind = GENK_META
+                    }
+                }
                 prog.genericParams.push(toks[ni].sym)
-                prog.genKind.push(GENK_TYPE)
+                prog.genKind.push(metaKind)
                 prog.genDefaultSpec.push(GEN_NO_DEFAULT)
                 prog.genDefaultMask.push(0)
                 prog.genDefaultTy.push(0)
@@ -389,6 +439,397 @@ export func metaLocalDeclIdx(syms: u32[], sym: u32): usize {
     return syms.len
 }
 
+// --- Wave 3B (WP0): extended meta value domain -----------------------------
+
+// Compile-time layout answer for alignOf<T>() / sizeOf<T>(). `ok` is false
+// when the type is not resolved yet (the caller reports E0260).
+export struct MetaLayout {
+    ok: bool
+    size: u32
+    align: u32
+}
+
+func metaAlignUp(v: u32, a: u32): u32 {
+    const al = if a == 0 {
+        1
+    } else {
+        a
+    }
+    return (v + al - 1) / al * al
+}
+
+// Canonical pointer width of the current target descriptor.
+export func targetPtrBytes(prog: SemaProgram): u32 => if prog.targetArch == TARGET_ARCH_WASM32 {
+    4
+} else {
+    8
+}
+
+func metaFieldEnd(prog: SemaProgram, it: SemaItem): usize {
+    const end = it.fieldStart + it.fieldCount
+    if end > prog.fields.len() {
+        return prog.fields.len()
+    }
+    return end
+}
+
+func metaItemLayout(prog: SemaProgram, itemIdx: u32, subst: TyId[], depth: u32): MetaLayout uses { Alloc.Heap } {
+    if depth > 16 || itemIdx.toUsize() >= prog.items.len() {
+        return MetaLayout { ok: false, size: 0, align: 1 }
+    }
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    const fstart = it.fieldStart
+    const fend = metaFieldEnd(prog, it)
+    if it.kind == .Enum || it.kind == .SealedStruct {
+        let hasPayload = false
+        for f in fstart..fend {
+            if prog.fields.asSlice()[f].fieldRole != FIELD_ROLE_TAG {
+                hasPayload = true
+            }
+        }
+        if !hasPayload {
+            return MetaLayout { ok: true, size: 1, align: 1 }
+        }
+        let offset: u32 = 1
+        let maxAlign: u32 = 1
+        for f in fstart..fend {
+            const fld = prog.fields.asSlice()[f]
+            if fld.fieldRole == FIELD_ROLE_TAG {
+                continue
+            }
+            const fl = metaLayoutOfTy(prog, fld.tyId, subst, depth + 1)
+            if !fl.ok {
+                return fl
+            }
+            offset = metaAlignUp(offset, fl.align) + fl.size
+            if fl.align > maxAlign {
+                maxAlign = fl.align
+            }
+        }
+        return MetaLayout { ok: true, size: metaAlignUp(offset, maxAlign), align: maxAlign }
+    }
+    if it.kind != .Struct && it.kind != .ViewStruct && it.kind != .Class && it.kind != .LinearClass {
+        return MetaLayout { ok: false, size: 0, align: 1 }
+    }
+    let offset: u32 = 0
+    let maxAlign: u32 = 1
+    for f in fstart..fend {
+        const fl = metaLayoutOfTy(prog, prog.fields.asSlice()[f].tyId, subst, depth + 1)
+        if !fl.ok {
+            return fl
+        }
+        offset = metaAlignUp(offset, fl.align) + fl.size
+        if fl.align > maxAlign {
+            maxAlign = fl.align
+        }
+    }
+    if it.explicitAlign > maxAlign {
+        maxAlign = it.explicitAlign
+    }
+    if it.cacheAligned && maxAlign < 64 {
+        maxAlign = 64
+    }
+    return MetaLayout { ok: true, size: metaAlignUp(offset, maxAlign), align: maxAlign }
+}
+
+// Prog-level size/align walk mirroring sema.check_caps capSizeAlign (which is
+// private to that module) without needing a BCtx.
+export func metaLayoutOfTy(prog: SemaProgram, ty: TyId, subst: TyId[], depth: u32): MetaLayout uses { Alloc.Heap } {
+    if depth > 16 || ty == TY_NONE || ty == TY_UNKNOWN || ty == TY_ERROR {
+        return MetaLayout { ok: false, size: 0, align: 1 }
+    }
+    const n = prog.pool.get(ty)
+    const pb = targetPtrBytes(prog)
+    if n.kind == .Bool || n.kind == .I8 || n.kind == .U8 {
+        return MetaLayout { ok: true, size: 1, align: 1 }
+    }
+    if n.kind == .I16 || n.kind == .U16 {
+        return MetaLayout { ok: true, size: 2, align: 2 }
+    }
+    if n.kind == .I32 || n.kind == .U32 || n.kind == .F32 {
+        return MetaLayout { ok: true, size: 4, align: 4 }
+    }
+    if n.kind == .I64 || n.kind == .U64 || n.kind == .F64 {
+        return MetaLayout { ok: true, size: 8, align: 8 }
+    }
+    if n.kind == .Usize || n.kind == .Isize || n.kind == .Ptr {
+        return MetaLayout { ok: true, size: pb, align: pb }
+    }
+    if n.kind == .Slice || n.kind == .Str {
+        return MetaLayout { ok: true, size: pb * 2, align: pb }
+    }
+    if n.kind == .TypeParam {
+        if n.data.toUsize() < subst.len {
+            return metaLayoutOfTy(prog, subst[n.data.toUsize()], subst, depth + 1)
+        }
+        return MetaLayout { ok: false, size: 0, align: 1 }
+    }
+    if n.kind == .Option {
+        const il = metaLayoutOfTy(prog, n.inner, subst, depth + 1)
+        if !il.ok {
+            return il
+        }
+        const payload = metaAlignUp(1, il.align)
+        return MetaLayout { ok: true, size: metaAlignUp(payload + il.size, il.align), align: il.align }
+    }
+    if n.kind == .Array {
+        if (n.data & ARRAY_LEN_PARAM) != 0 {
+            return MetaLayout { ok: false, size: 0, align: 1 }
+        }
+        const il = metaLayoutOfTy(prog, n.inner, subst, depth + 1)
+        if !il.ok {
+            return il
+        }
+        const al = if n.data == 0 {
+            1
+        } else {
+            il.align
+        }
+        return MetaLayout { ok: true, size: il.size * n.data, align: al }
+    }
+    if n.kind == .Tuple {
+        const tc = prog.pool.tupleLen(ty)
+        let off: u32 = 0
+        let ma: u32 = 1
+        for i in 0..tc {
+            const fl = metaLayoutOfTy(prog, prog.pool.tupleAt(ty, i), subst, depth + 1)
+            if !fl.ok {
+                return fl
+            }
+            off = metaAlignUp(off, fl.align) + fl.size
+            if fl.align > ma {
+                ma = fl.align
+            }
+        }
+        return MetaLayout { ok: true, size: metaAlignUp(off, ma), align: ma }
+    }
+    if n.kind == .GenericApp {
+        const cnt = prog.pool.genericArgCount(ty)
+        let args = List<TyId>.withCapacity(cnt)
+        defer {
+            (move args).free()
+        }
+        for i in 0..cnt {
+            args.push(prog.pool.genericArgAt(ty, i))
+        }
+        return metaItemLayout(prog, n.data, args.asSlice(), depth + 1)
+    }
+    if n.kind == .Aggregate || n.kind == .Enum {
+        let none = List<TyId>.new()
+        defer {
+            (move none).free()
+        }
+        return metaItemLayout(prog, n.data, none.asSlice(), depth + 1)
+    }
+    return MetaLayout { ok: false, size: 0, align: 1 }
+}
+
+// One type name inside alignOf<...>() / sizeOf<...>(): a primitive spelling,
+// a generic argument bound in the evaluator scope, or a named item of the
+// module currently being scanned.
+func metaLayoutOfName(
+    prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    from: usize,
+    stop: usize,
+    inout st: MetaEval
+): MetaLayout uses { Alloc.Heap } {
+    const i = nextSig(toks, from)
+    if i >= stop || (toks[i].kind != .Ident && toks[i].kind != .Keyword) {
+        return MetaLayout { ok: false, size: 0, align: 1 }
+    }
+    const name = tokText(src, toks[i])
+    const pb = targetPtrBytes(prog)
+    if strEq(name, "bool") || strEq(name, "i8") || strEq(name, "u8") {
+        return MetaLayout { ok: true, size: 1, align: 1 }
+    }
+    if strEq(name, "i16") || strEq(name, "u16") {
+        return MetaLayout { ok: true, size: 2, align: 2 }
+    }
+    if strEq(name, "i32") || strEq(name, "u32") || strEq(name, "f32") {
+        return MetaLayout { ok: true, size: 4, align: 4 }
+    }
+    if strEq(name, "i64") || strEq(name, "u64") || strEq(name, "f64") {
+        return MetaLayout { ok: true, size: 8, align: 8 }
+    }
+    if strEq(name, "usize") || strEq(name, "isize") {
+        return MetaLayout { ok: true, size: pb, align: pb }
+    }
+    const sym = toks[i].sym
+    const scSyms = prog.evalScopeSyms.asSlice()
+    const scTys = prog.evalScopeTys.asSlice()
+    for k in 0..scSyms.len {
+        if scSyms[k] == sym && k < scTys.len && scTys[k] != TY_NONE {
+            let none = List<TyId>.new()
+            defer {
+                (move none).free()
+            }
+            return metaLayoutOfTy(prog, scTys[k], none.asSlice(), 0)
+        }
+    }
+    if prog.evalModIdx != NONE_ITEM {
+        const itemIdx = metaFindTypeItem(prog, prog.evalModIdx, sym)
+        if itemIdx != NONE_ITEM {
+            let none2 = List<TyId>.new()
+            defer {
+                (move none2).free()
+            }
+            return metaItemLayout(prog, itemIdx, none2.asSlice(), 0)
+        }
+    }
+    st.ok = false
+    return MetaLayout { ok: false, size: 0, align: 1 }
+}
+
+// Type lookup that stays valid during ingest: the current module is not in
+// prog.modules yet, so its items are scanned linearly.
+func metaFindTypeItem(prog: SemaProgram, modIdx: u32, sym: u32): u32 {
+    if modIdx.toUsize() < prog.modules.len() {
+        return findTypeItem(prog, modIdx, sym)
+    }
+    const items = prog.items.asSlice()
+    let best: u32 = NONE_ITEM
+    for i in 0..items.len {
+        if items[i].modIdx == modIdx && items[i].ownerItemIdx == NONE_ITEM && items[i].nameSym == sym {
+            best = i.toU32()
+        }
+    }
+    return best
+}
+
+// Wave 3B (WP0): comparison layer (`== != < <= > >=`) above the bitwise
+// chain; results are 0/1 and marked boolean for meta assert / if meta.
+export func evalMetaCompare(
+    prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    stop: usize,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout visiting: List<u32>,
+    inout st: MetaEval
+): i64 uses { Alloc.Heap } {
+    let v = evalMetaBitOr(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+    loop {
+        skipTrivia(toks, inout pos)
+        if pos >= stop {
+            break
+        }
+        let op: u8 = 0
+        if tokIs(src, toks, pos, "==") {
+            op = 1
+        } else if tokIs(src, toks, pos, "!=") {
+            op = 2
+        } else if tokIs(src, toks, pos, "<=") {
+            op = 3
+        } else if tokIs(src, toks, pos, ">=") {
+            op = 4
+        } else if tokIs(src, toks, pos, "<") {
+            op = 5
+        } else if tokIs(src, toks, pos, ">") {
+            op = 6
+        }
+        if op == 0 {
+            break
+        }
+        pos += 1
+        const r = evalMetaBitOr(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+        const res = if op == 1 {
+            v == r
+        } else if op == 2 {
+            v != r
+        } else if op == 3 {
+            v <= r
+        } else if op == 4 {
+            v >= r
+        } else if op == 5 {
+            v < r
+        } else {
+            v > r
+        }
+        v = if res {
+            1
+        } else {
+            0
+        }
+        st.boolResult = true
+    }
+    return v
+}
+
+// Wave 3B (WP0): `&&` over comparison results.
+export func evalMetaLogicalAnd(
+    prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    stop: usize,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout visiting: List<u32>,
+    inout st: MetaEval
+): i64 uses { Alloc.Heap } {
+    let v = evalMetaCompare(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+    loop {
+        skipTrivia(toks, inout pos)
+        if pos >= stop {
+            break
+        }
+        if tokIs(src, toks, pos, "&&") {
+            pos += 1
+            const r = evalMetaCompare(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+            v = if v != 0 && r != 0 {
+                1
+            } else {
+                0
+            }
+            st.boolResult = true
+            continue
+        }
+        break
+    }
+    return v
+}
+
+// Wave 3B (WP0): `||` over `&&` results.
+export func evalMetaLogicalOr(
+    prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    stop: usize,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout visiting: List<u32>,
+    inout st: MetaEval
+): i64 uses { Alloc.Heap } {
+    let v = evalMetaLogicalAnd(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+    loop {
+        skipTrivia(toks, inout pos)
+        if pos >= stop {
+            break
+        }
+        if tokIs(src, toks, pos, "||") {
+            pos += 1
+            const r = evalMetaLogicalAnd(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+            v = if v != 0 || r != 0 {
+                1
+            } else {
+                0
+            }
+            st.boolResult = true
+            continue
+        }
+        break
+    }
+    return v
+}
+
 export func evalMetaShift(
     prog: SemaProgram,
     src: Str,
@@ -539,7 +980,121 @@ export func evalMetaExprSpan(
     }
     let pos = eq + 1
     skipTrivia(toks, inout pos)
-    return evalMetaBitOr(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+    return evalMetaLogicalOr(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+}
+
+// Wave 3B (WP0/WP5): evaluate one expression starting at `from` (used for
+// `where` clauses and attribute arguments, which have no `=` head).
+export func evalMetaAt(
+    prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    from: usize,
+    to: usize,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout visiting: List<u32>,
+    inout st: MetaEval
+): i64 uses { Alloc.Heap } {
+    const stop = if to > toks.len {
+        toks.len
+    } else {
+        to
+    }
+    let pos = from
+    skipTrivia(toks, inout pos)
+    const v = evalMetaLogicalOr(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+    skipTrivia(toks, inout pos)
+    if pos < stop {
+        // Trailing garbage after a complete expression is not constant.
+        st.ok = false
+    }
+    return v
+}
+
+// Wave 3B (WP0): `if meta cond { A } else { B }` folds to the chosen branch.
+// A plain `if` in meta context is rejected (E0260 via st.ok = false).
+export func evalMetaIf(
+    prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    stop: usize,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout visiting: List<u32>,
+    inout st: MetaEval
+): i64 uses { Alloc.Heap } {
+    pos += 1
+    skipTrivia(toks, inout pos)
+    if tokIs(src, toks, pos, "meta") {
+        pos += 1
+    } else {
+        st.ok = false
+    }
+    skipTrivia(toks, inout pos)
+    const cond = evalMetaLogicalOr(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+    if !st.boolResult {
+        st.nonBool = true
+    }
+    let open = pos
+    while open < stop && !tokIs(src, toks, open, "{") {
+        open += 1
+    }
+    if open >= stop {
+        st.ok = false
+        pos = stop
+        return 0
+    }
+    const close = matchDelim(src, toks, open, stop, "{", "}")
+    const thenEnd = if close < toks.len {
+        close
+    } else {
+        stop
+    }
+    let elseStart = stop
+    let elseEnd = stop
+    if close < toks.len {
+        const el = nextSig(toks, close + 1)
+        if el < stop && tokIs(src, toks, el, "else") {
+            const eo = nextSig(toks, el + 1)
+            if eo < stop && tokIs(src, toks, eo, "{") {
+                const ec = matchDelim(src, toks, eo, stop, "{", "}")
+                elseStart = eo + 1
+                elseEnd = if ec < toks.len {
+                    ec
+                } else {
+                    stop
+                }
+                pos = if ec < toks.len {
+                    ec + 1
+                } else {
+                    stop
+                }
+            } else {
+                elseStart = eo
+                elseEnd = stop
+                pos = stop
+            }
+        } else {
+            pos = close + 1
+        }
+    } else {
+        pos = stop
+    }
+    if cond != 0 {
+        let p2 = open + 1
+        skipTrivia(toks, inout p2)
+        return evalMetaLogicalOr(prog, src, toks, inout p2, thenEnd, modSyms, modStarts, modEnds, inout visiting, inout st)
+    }
+    if elseStart < elseEnd {
+        let p3 = elseStart
+        skipTrivia(toks, inout p3)
+        return evalMetaLogicalOr(prog, src, toks, inout p3, elseEnd, modSyms, modStarts, modEnds, inout visiting, inout st)
+    }
+    return 0
 }
 
 export func evalMetaUnary(
@@ -558,18 +1113,46 @@ export func evalMetaUnary(
     if pos >= stop {
         return 0
     }
+    if tokIs(src, toks, pos, "!") {
+        pos += 1
+        const v = evalMetaUnary(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+        st.boolResult = true
+        return if v == 0 {
+            1
+        } else {
+            0
+        }
+    }
     if tokIs(src, toks, pos, "-") {
         pos += 1
         return -evalMetaUnary(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
     }
+    if tokIs(src, toks, pos, "if") {
+        return evalMetaIf(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+    }
     if tokIs(src, toks, pos, "(") {
         pos += 1
-        const v = evalMetaBitOr(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+        const v = evalMetaLogicalOr(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
         skipTrivia(toks, inout pos)
         if pos < stop && tokIs(src, toks, pos, ")") {
             pos += 1
         }
         return v
+    }
+    if tokIs(src, toks, pos, ".") {
+        const d = nextSig(toks, pos + 1)
+        if d < stop && (toks[d].kind == .Ident || toks[d].kind == .Keyword) {
+            const dv = metaVariantOf(tokText(src, toks[d]))
+            pos = d + 1
+            if !dv.found {
+                st.ok = false
+                return 0
+            }
+            return dv.value
+        }
+        pos += 1
+        st.ok = false
+        return 0
     }
     if toks[pos].kind == .IntLit {
         const v = intLitU32(src, toks, pos)
@@ -578,12 +1161,88 @@ export func evalMetaUnary(
     }
     if toks[pos].kind == .Ident || toks[pos].kind == .Keyword {
         const sym = toks[pos].sym
+        const name = tokText(src, toks[pos])
+        if strEq(name, "true") {
+            pos += 1
+            st.boolResult = true
+            return 1
+        }
+        if strEq(name, "false") {
+            pos += 1
+            st.boolResult = true
+            return 0
+        }
+        if strEq(name, "Target") {
+            const d = nextSig(toks, pos + 1)
+            if d < stop && tokIs(src, toks, d, ".") {
+                const seg = nextSig(toks, d + 1)
+                if seg < stop && (toks[seg].kind == .Ident || toks[seg].kind == .Keyword) {
+                    const sel = tokText(src, toks[seg])
+                    if strEq(sel, "arch") {
+                        pos = seg + 1
+                        return prog.targetArch.toI64()
+                    }
+                    if strEq(sel, "endian") {
+                        pos = seg + 1
+                        return prog.targetEndian.toI64()
+                    }
+                }
+            }
+        }
+        if strEq(name, "alignOf") || strEq(name, "sizeOf") {
+            const isSize = strEq(name, "sizeOf")
+            const lt = nextSig(toks, pos + 1)
+            if lt < stop && tokIs(src, toks, lt, "<") {
+                const gt = matchAngle(src, toks, lt, stop)
+                if gt < stop {
+                    const lay = metaLayoutOfName(prog, src, toks, lt + 1, gt, inout st)
+                    const lp = nextSig(toks, gt + 1)
+                    if lp < stop && tokIs(src, toks, lp, "(") {
+                        const rp = matchDelim(src, toks, lp, stop, "(", ")")
+                        pos = if rp < toks.len {
+                            rp + 1
+                        } else {
+                            stop
+                        }
+                        if !lay.ok {
+                            st.ok = false
+                            return 0
+                        }
+                        return if isSize {
+                            lay.size.toI64()
+                        } else {
+                            lay.align.toI64()
+                        }
+                    }
+                }
+            }
+        }
         pos += 1
+        const scSyms = prog.evalScopeSyms.asSlice()
+        const scVals = prog.evalScopeVals.asSlice()
+        for i in 0..scSyms.len {
+            if scSyms[i] == sym && i < scVals.len {
+                return scVals[i]
+            }
+        }
         const syms = prog.metaSyms.asSlice()
         const vals = prog.metaVals.asSlice()
         for i in 0..syms.len {
             if syms[i] == sym {
                 return vals[i]
+            }
+        }
+        // Enum-qualified value (`LoadOrd.Acquire`): only when the head is not
+        // a known constant, so type paths keep their existing meaning.
+        const dot = nextSig(toks, pos)
+        if dot < stop && tokIs(src, toks, dot, ".") {
+            const seg = nextSig(toks, dot + 1)
+            if seg < stop && (toks[seg].kind == .Ident || toks[seg].kind == .Keyword) {
+                const dv = metaVariantOf(tokText(src, toks[seg]))
+                if dv.found {
+                    pos = seg + 1
+                    return dv.value
+                }
             }
         }
         const localAt = metaLocalDeclIdx(modSyms, sym)
