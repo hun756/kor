@@ -662,3 +662,98 @@ fn struct_destroy_is_rejected_with_e0325() {
         vec![DiagCode::DestroyOnValueStruct]
     );
 }
+
+// ---- Sprint 78: named args, distinct struct, generic interface bounds ----
+
+#[test]
+fn named_arguments_map_to_parameter_indices() {
+    let (_, diagnostics) = check(
+        "module s78.named_ok\n\nexport pure func add(a: i32, b: i32): i32 => a + b\n\nexport func ok(): i32 => add(b: 20, a: 22)\n",
+    );
+    assert!(!diagnostics.has_errors(), "{:?}", codes(&diagnostics));
+
+    let (_, bad) = check(
+        "module s78.named_bad\n\nexport pure func add(a: i32, b: i32): i32 => a + b\n\nexport func bad(): i32 => add(b: 20, 22)\n",
+    );
+    assert!(has_code(&bad, DiagCode::TypeMismatch), "{:?}", codes(&bad));
+
+    let (_, dup) = check(
+        "module s78.named_dup\n\nexport pure func add(a: i32, b: i32): i32 => a + b\n\nexport func bad(): i32 {\n    const x = add(1, a: 2)\n    const y = add(1, bogus: 2)\n    return x + y\n}\n",
+    );
+    assert!(has_code(&dup, DiagCode::TypeMismatch), "{:?}", codes(&dup));
+    assert!(
+        has_code(&dup, DiagCode::UndefinedSymbol),
+        "{:?}",
+        codes(&dup)
+    );
+}
+
+#[test]
+fn distinct_struct_tuple_constructor_value_and_layout() {
+    let (module, diagnostics) = check(
+        "module s78.distinct_case\n\nexport struct Point {\n    export x: i32\n    export y: i32\n}\n\nexport distinct struct WrappedPoint(Point)\n\nexport pure func wrap(in p: Point): WrappedPoint => WrappedPoint(p)\n\nexport pure func unwrap(in w: WrappedPoint): Point => w.value\n\nexport pure func copy(in w: WrappedPoint): WrappedPoint {\n    const dup = w\n    return dup\n}\n",
+    );
+    assert!(!diagnostics.has_errors(), "{:?}", codes(&diagnostics));
+    let distinct = module
+        .types
+        .iter()
+        .find(|(_, info)| info.kind == kor_hir::TypeDeclKind::Distinct)
+        .map(|(_, info)| info.clone())
+        .unwrap();
+    let point = module
+        .types
+        .iter()
+        .find(|(_, info)| info.kind == kor_hir::TypeDeclKind::Struct)
+        .map(|(_, info)| info.clone())
+        .unwrap();
+    assert_eq!(distinct.fields.len(), 1);
+    assert_eq!(distinct.layout.size, point.layout.size);
+    assert_eq!(distinct.layout.align, point.layout.align);
+    assert_eq!(distinct.layout.field_offsets, vec![0]);
+}
+
+#[test]
+fn distinct_struct_rejects_implicit_conversion_both_ways() {
+    let (_, diagnostics) = check(
+        "module s78.distinct_conv\n\nexport distinct struct CiEmail(str)\n\nexport type str = u8[]\n\nexport pure func toBase(in email: CiEmail): str => email\n\nexport pure func fromBase(in address: str): CiEmail => address\n",
+    );
+    let mismatches = diagnostics
+        .items()
+        .iter()
+        .filter(|diagnostic| diagnostic.code == DiagCode::TypeMismatch)
+        .count();
+    assert!(mismatches >= 2, "{:?}", codes(&diagnostics));
+}
+
+#[test]
+fn distinct_struct_propagates_move_only_from_base() {
+    let (_, diagnostics) = check(
+        "module s78.distinct_move\n\nexport class Token {\n    export v: i32\n}\n\nexport distinct struct WrappedToken(Token)\n\nexport func bad(move t: Token): i32 {\n    const w = WrappedToken(move t)\n    const dup = w\n    const _ = dup\n    return 1\n}\n",
+    );
+    assert!(
+        has_code(&diagnostics, DiagCode::ImplicitCopyOfMoveOnly),
+        "{:?}",
+        codes(&diagnostics)
+    );
+}
+
+#[test]
+fn generic_interface_bound_accepts_declared_comparator_and_rejects_other() {
+    let (_, ok) = check(
+        "module s78.icmp_ok\n\nexport class List<T> {\n    export len: i32\n}\n\nexport interface ICmp<T> {\n    pure in func less(in a: T, in b: T): bool\n}\n\nexport struct UserRecord {\n    export email: i32\n}\n\nexport struct CaseInsensitiveCmp : ICmp<UserRecord> {\n    export pure in func less(in a: UserRecord, in b: UserRecord): bool => a.email < b.email\n}\n\nexport pure func sortBy<T, C: ICmp<T>>(inout xs: List<T>, by: C) {\n    const _ = by.less(in xs.len, in xs.len)\n}\n\nexport func run() {\n    let users: List<UserRecord> = List<UserRecord> { len: 1 }\n    sortBy(inout users, by: CaseInsensitiveCmp {})\n}\n",
+    );
+    assert!(!ok.has_errors(), "{:?}", codes(&ok));
+
+    let (_, bad) = check(
+        "module s78.icmp_bad\n\nexport class List<T> {\n    export len: i32\n}\n\nexport interface ICmp<T> {\n    pure in func less(in a: T, in b: T): bool\n}\n\nexport struct UserRecord {\n    export email: i32\n}\n\nexport struct NotAComparator {\n    export seed: i32\n}\n\nexport pure func sortBy<T, C: ICmp<T>>(inout xs: List<T>, by: C) {\n    const _ = xs.len\n    const _ = by\n}\n\nexport func run() {\n    let users: List<UserRecord> = List<UserRecord> { len: 1 }\n    sortBy(inout users, by: NotAComparator { seed: 0 })\n}\n",
+    );
+    assert_eq!(
+        bad.items()
+            .iter()
+            .map(|diagnostic| diagnostic.code)
+            .collect::<Vec<_>>(),
+        vec![DiagCode::UnsatisfiedGenericBound],
+        "{:?}",
+        codes(&bad)
+    );
+}
