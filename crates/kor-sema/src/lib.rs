@@ -17,6 +17,7 @@ mod expr;
 mod generics;
 mod imports;
 mod ownership;
+mod statics;
 mod stmt;
 mod switch;
 mod table;
@@ -160,6 +161,7 @@ pub fn check_module_with_imports(
         meta_values: meta_values.clone(),
         meta_types,
         meta_consts: meta_consts.clone(),
+        static_globals: BTreeMap::new(),
         meta_refs: BTreeMap::new(),
         const_param_refs: BTreeMap::new(),
         variant_calls: BTreeMap::new(),
@@ -220,6 +222,7 @@ pub fn check_module_with_imports(
         },
         &mut checker.types,
     );
+    checker.check_statics();
     let function_ctx = TypeResolveCtx {
         type_ids: &checker.type_ids,
         enum_ids: &checker.enum_ids,
@@ -379,6 +382,7 @@ struct Checker<'a> {
     meta_values: BTreeMap<SymId, ConstVal>,
     meta_types: BTreeMap<SymId, Ty>,
     meta_consts: BTreeMap<SymId, MetaConstValue>,
+    static_globals: BTreeMap<SymId, Ty>,
     meta_refs: BTreeMap<HirExprId, ConstVal>,
     const_param_refs: BTreeMap<HirExprId, u32>,
     variant_calls: BTreeMap<HirExprId, (EnumId, u32)>,
@@ -605,6 +609,18 @@ impl Checker<'_> {
             return;
         };
         self.current.clear();
+        for (name, ty) in &self.static_globals {
+            self.current.insert(
+                *name,
+                LocalInfo {
+                    ty: ty.clone(),
+                    mutable: true,
+                    state: OwnershipState::Live,
+                    provenance: None,
+                    moved_fields: BTreeSet::new(),
+                },
+            );
+        }
         self.current_func = Some(function.name);
         self.current_receiver = function.receiver_mode.clone();
         self.allowed = info.allowed.clone();
@@ -756,7 +772,7 @@ impl Checker<'_> {
             if *name == this_symbol && function.receiver_mode != Some(kor_hir::ReceiverMode::Move) {
                 continue;
             }
-            if borrowed_params.contains(name) {
+            if borrowed_params.contains(name) || self.static_globals.contains_key(name) {
                 continue;
             }
             let consumed = matches!(local.state, OwnershipState::Moved(_))
