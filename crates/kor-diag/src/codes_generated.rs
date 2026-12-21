@@ -181,6 +181,14 @@ pub enum DiagCode {
     ForwardMoveThis,
     /// E0305 (RFC-0004): A value struct cannot contain a class/linear field (struct is strictly Trivial); use class or a Trivial field.
     ClassFieldInValueStruct,
+    /// E0265 (RFC-0002): Constant or literal value falls outside a refinement range, or the range bounds are inverted.
+    RefinementRangeViolation,
+    /// E0281 (RFC-0004): A sealed interface is conformed to or extended outside its defining module, or a required impl is missing.
+    SealedInterfaceViolation,
+    /// E0622 (RFC-0007): @intrinsic name is unknown or malformed, is applied to a non-function, or the declaration form is not an allowed intrinsic.
+    InvalidIntrinsic,
+    /// E0623 (RFC-0008): A generic instantiation fails a where constraint on its meta or alignment parameters.
+    UnsatisfiedWhereConstraint,
 }
 
 #[rustfmt::skip]
@@ -274,6 +282,10 @@ impl DiagCode {
             Self::ForwardSelfMethod => "E0286",
             Self::ForwardMoveThis => "E0287",
             Self::ClassFieldInValueStruct => "E0305",
+            Self::RefinementRangeViolation => "E0265",
+            Self::SealedInterfaceViolation => "E0281",
+            Self::InvalidIntrinsic => "E0622",
+            Self::UnsatisfiedWhereConstraint => "E0623",
         }
     }
 
@@ -366,6 +378,10 @@ impl DiagCode {
             Self::ForwardSelfMethod => "RFC-0004",
             Self::ForwardMoveThis => "RFC-0004",
             Self::ClassFieldInValueStruct => "RFC-0004",
+            Self::RefinementRangeViolation => "RFC-0002",
+            Self::SealedInterfaceViolation => "RFC-0004",
+            Self::InvalidIntrinsic => "RFC-0007",
+            Self::UnsatisfiedWhereConstraint => "RFC-0008",
         }
     }
 
@@ -458,6 +474,10 @@ impl DiagCode {
             Self::ForwardSelfMethod => "An interface method returning bare 'Self' cannot be forwarded; implement it manually on the outer type.",
             Self::ForwardMoveThis => "A 'move this' interface method cannot be forwarded; only 'in'/'inout' receivers are forwardable.",
             Self::ClassFieldInValueStruct => "A value struct cannot contain a class/linear field (struct is strictly Trivial); use class or a Trivial field.",
+            Self::RefinementRangeViolation => "Constant or literal value falls outside a refinement range, or the range bounds are inverted.",
+            Self::SealedInterfaceViolation => "A sealed interface is conformed to or extended outside its defining module, or a required impl is missing.",
+            Self::InvalidIntrinsic => "@intrinsic name is unknown or malformed, is applied to a non-function, or the declaration form is not an allowed intrinsic.",
+            Self::UnsatisfiedWhereConstraint => "A generic instantiation fails a where constraint on its meta or alignment parameters.",
         }
     }
 
@@ -550,11 +570,15 @@ impl DiagCode {
             Self::ForwardSelfMethod => Severity::Error,
             Self::ForwardMoveThis => Severity::Error,
             Self::ClassFieldInValueStruct => Severity::Error,
+            Self::RefinementRangeViolation => Severity::Error,
+            Self::SealedInterfaceViolation => Severity::Error,
+            Self::InvalidIntrinsic => Severity::Error,
+            Self::UnsatisfiedWhereConstraint => Severity::Error,
         }
     }
 
     pub const fn all() -> &'static [Self] {
-        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::CapabilityMismatch, Self::ArrayIndexOutOfBounds, Self::ArrayLengthMismatch, Self::NotIndexable, Self::IncompatibleUnitDimensions, Self::InvalidAffineUnitOp, Self::UnsatisfiedGenericBound, Self::InterfaceMethodMissing, Self::GenericArityMismatch, Self::NonConstantMetaExpr, Self::MetaConstEvalError, Self::ModuleNotFound, Self::SymbolNotExported, Self::CyclicModuleImport, Self::UseAfterMove, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::FieldProjectionViolation, Self::NonExhaustiveSwitch, Self::UnreachableSwitchArm, Self::PatternArityMismatch, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::IsolatedStateEscape, Self::CancelErrWildcardForbidden, Self::MainThreadAffinityBreach, Self::NonSendAcrossFiber, Self::NonShareAcrossThread, Self::MissingAtomicOrdering, Self::UnsupportedAtomicType, Self::InvalidAtomicOrdering, Self::InvalidThreadLocal, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::EscapingLocalSlice, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, Self::AsymmetricLinearBranch, Self::GuardElseMustDiverge, Self::BreakOrContinueOutsideLoop, Self::ExpectedOptionalType, Self::RedundantTry, Self::ControlFlowEscapesDefer, Self::RawOperationRequiresRawContext, Self::InvalidExternSignature, Self::InvalidPointerOp, Self::EffectPropertyForbidden, Self::EmptyUsesForbidden, Self::InvalidEffectOrProperty, Self::WithFamilyCapabilityDenied, Self::DestroyOnValueStruct, Self::RegionEscapeViolation, Self::PublicEffectExpansion, Self::InterfaceNotObjectSafe, Self::PolyInlineCapacityExceeded, Self::ForwardPartialOverride, Self::ForwardWithoutInterface, Self::ForwardSelfMethod, Self::ForwardMoveThis, Self::ClassFieldInValueStruct, ]
+        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::CapabilityMismatch, Self::ArrayIndexOutOfBounds, Self::ArrayLengthMismatch, Self::NotIndexable, Self::IncompatibleUnitDimensions, Self::InvalidAffineUnitOp, Self::UnsatisfiedGenericBound, Self::InterfaceMethodMissing, Self::GenericArityMismatch, Self::NonConstantMetaExpr, Self::MetaConstEvalError, Self::ModuleNotFound, Self::SymbolNotExported, Self::CyclicModuleImport, Self::UseAfterMove, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::FieldProjectionViolation, Self::NonExhaustiveSwitch, Self::UnreachableSwitchArm, Self::PatternArityMismatch, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::IsolatedStateEscape, Self::CancelErrWildcardForbidden, Self::MainThreadAffinityBreach, Self::NonSendAcrossFiber, Self::NonShareAcrossThread, Self::MissingAtomicOrdering, Self::UnsupportedAtomicType, Self::InvalidAtomicOrdering, Self::InvalidThreadLocal, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::EscapingLocalSlice, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, Self::AsymmetricLinearBranch, Self::GuardElseMustDiverge, Self::BreakOrContinueOutsideLoop, Self::ExpectedOptionalType, Self::RedundantTry, Self::ControlFlowEscapesDefer, Self::RawOperationRequiresRawContext, Self::InvalidExternSignature, Self::InvalidPointerOp, Self::EffectPropertyForbidden, Self::EmptyUsesForbidden, Self::InvalidEffectOrProperty, Self::WithFamilyCapabilityDenied, Self::DestroyOnValueStruct, Self::RegionEscapeViolation, Self::PublicEffectExpansion, Self::InterfaceNotObjectSafe, Self::PolyInlineCapacityExceeded, Self::ForwardPartialOverride, Self::ForwardWithoutInterface, Self::ForwardSelfMethod, Self::ForwardMoveThis, Self::ClassFieldInValueStruct, Self::RefinementRangeViolation, Self::SealedInterfaceViolation, Self::InvalidIntrinsic, Self::UnsatisfiedWhereConstraint, ]
     }
 
     pub fn try_from_code(code: &str) -> Option<Self> {
@@ -646,6 +670,10 @@ impl DiagCode {
             "E0286" => Some(Self::ForwardSelfMethod),
             "E0287" => Some(Self::ForwardMoveThis),
             "E0305" => Some(Self::ClassFieldInValueStruct),
+            "E0265" => Some(Self::RefinementRangeViolation),
+            "E0281" => Some(Self::SealedInterfaceViolation),
+            "E0622" => Some(Self::InvalidIntrinsic),
+            "E0623" => Some(Self::UnsatisfiedWhereConstraint),
             _ => None,
         }
     }
