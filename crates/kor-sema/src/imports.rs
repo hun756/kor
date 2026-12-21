@@ -352,6 +352,7 @@ impl Checker<'_> {
         FunctionInfo {
             params: function.signature.params.clone(),
             param_modes: function.signature.param_modes.clone(),
+            param_names: function.signature.param_names.clone(),
             ret: function.signature.ret.clone(),
             allowed: function.signature.allowed_effects.clone(),
             forbidden: function.signature.forbidden_effects.clone(),
@@ -389,6 +390,7 @@ impl Checker<'_> {
         FunctionInfo {
             params: signature.params.clone(),
             param_modes: signature.param_modes.clone(),
+            param_names: signature.param_names.clone(),
             ret: signature.ret.clone(),
             allowed: signature.allowed_effects.clone(),
             forbidden: signature.forbidden_effects.clone(),
@@ -415,6 +417,7 @@ impl Checker<'_> {
                 .map(|ty| self.import_ty(remap, module, ty))
                 .collect(),
             param_modes: signature.param_modes.clone(),
+            param_names: signature.param_names.clone(),
             ret: self.import_ty(remap, module, &signature.ret),
             allowed_effects: signature.allowed_effects.clone(),
             forbidden_effects: signature.forbidden_effects.clone(),

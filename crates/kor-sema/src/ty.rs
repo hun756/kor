@@ -395,6 +395,7 @@ impl Ty {
 pub struct FunctionSignature {
     pub params: Vec<Ty>,
     pub param_modes: Vec<ParamMode>,
+    pub param_names: Vec<SymId>,
     pub ret: Ty,
     pub allowed_effects: BTreeSet<SymId>,
     pub forbidden_effects: BTreeSet<SymId>,
@@ -539,6 +540,7 @@ pub(crate) struct FunctionInfo {
     pub(crate) is_extern: bool,
     pub(crate) params: Vec<Ty>,
     pub(crate) param_modes: Vec<ParamMode>,
+    pub(crate) param_names: Vec<SymId>,
     pub(crate) ret: Ty,
     pub(crate) allowed: BTreeSet<SymId>,
     pub(crate) forbidden: BTreeSet<SymId>,
@@ -558,6 +560,7 @@ impl FunctionInfo {
                 .map(|ty| substitute_ty(ty, args))
                 .collect(),
             param_modes: self.param_modes.clone(),
+            param_names: self.param_names.clone(),
             ret: substitute_ty(&self.ret, args),
             allowed: self.allowed.clone(),
             forbidden: self.forbidden.clone(),
