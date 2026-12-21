@@ -8,7 +8,7 @@ workspace "kor1" {
         canonical = "sys.pal"
     }
     layer core {
-        modules = ["core.intrinsics"]
+        modules = ["core.atomic", "core.intrinsics"]
         allow = []
         ceilings = ["-Io", "-Fs"]
     }
