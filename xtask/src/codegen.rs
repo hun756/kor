@@ -896,6 +896,11 @@ const KOR1_NODE_KINDS: &[&str] = &[
     "TupleTypeRef",
     "TupleExpr",
     "TupleFieldExpr",
+    "UnionDecl",
+    "MetaAssertDecl",
+    "WhereClause",
+    "ContractClause",
+    "RangeRefinement",
 ];
 
 const KOR1_KEYWORDS: &[&str] = &[
