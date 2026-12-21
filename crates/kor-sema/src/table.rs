@@ -93,6 +93,8 @@ pub(crate) fn build_enum_ids(hir: &HirModule) -> (Arena<EnumInfo>, BTreeMap<SymI
             name: decl.name,
             visibility: decl.visibility,
             backing,
+            common_fields: Vec::new(),
+            common_offsets: Vec::new(),
             variants: Vec::new(),
             span: decl.span,
             payload_offset: None,
@@ -116,11 +118,28 @@ pub(crate) fn fill_enum_table(
         let Some(&id) = tables.ids.get(&decl.name) else {
             continue;
         };
+        let mut common_fields = Vec::with_capacity(decl.common_fields.len());
+        for field in &decl.common_fields {
+            let ty = tables.resolve.resolve(Some(&field.ty));
+            if ty == Ty::Enum(id) {
+                diagnostics.error(
+                    DiagCode::CyclicDefinition,
+                    tables.file,
+                    decl.span.start,
+                    decl.span.end,
+                    "cyclic enum common payload value type",
+                );
+                common_fields.push((field.name, Ty::Error));
+                continue;
+            }
+            common_fields.push((field.name, ty));
+        }
         let mut variants = Vec::with_capacity(decl.variants.len());
         for variant in &decl.variants {
             let mut fields = Vec::with_capacity(variant.fields.len());
+            let mut field_names = Vec::with_capacity(variant.fields.len());
             for summary in &variant.fields {
-                let ty = tables.resolve.resolve(Some(summary));
+                let ty = tables.resolve.resolve(Some(&summary.ty));
                 if ty == Ty::Enum(id) {
                     diagnostics.error(
                         DiagCode::CyclicDefinition,
@@ -130,19 +149,36 @@ pub(crate) fn fill_enum_table(
                         "cyclic enum payload value type",
                     );
                     fields.push(Ty::Error);
+                    field_names.push(summary.name);
                     continue;
                 }
                 fields.push(ty);
+                field_names.push(summary.name);
             }
             variants.push(EnumVariantInfo {
                 name: variant.name,
                 fields,
+                field_names,
                 span: variant.span,
             });
         }
         let backing = enums[id].backing.clone();
         let (tag_size, tag_align) = layout::ty_size_align(&backing, tables.types, enums);
-        let tagged = variants.iter().any(|variant| !variant.fields.is_empty());
+        let common_tys = common_fields
+            .iter()
+            .map(|(_, ty)| ty.clone())
+            .collect::<Vec<_>>();
+        let common_layout = layout::layout_ty_list(&common_tys, tables.types, enums);
+        let common_offset = align_up(tag_size, common_layout.align);
+        let common_offsets = common_layout
+            .field_offsets
+            .iter()
+            .map(|offset| common_offset.saturating_add(*offset))
+            .collect::<Vec<_>>();
+        let common_end = common_offset.saturating_add(common_layout.size);
+        let common_align = common_layout.align.max(1);
+        let tagged =
+            !common_fields.is_empty() || variants.iter().any(|variant| !variant.fields.is_empty());
         let mut payload_offset = None;
         let mut variant_offsets = Vec::new();
         let (size, align) = if tagged {
@@ -156,7 +192,11 @@ pub(crate) fn fill_enum_table(
                 field_layouts.push(layout);
             }
             let payload_align = max_align.max(1);
-            let offset = align_up(tag_size, payload_align);
+            let offset = if max_size == 0 && variants.iter().all(|v| v.fields.is_empty()) {
+                common_end
+            } else {
+                align_up(common_end, payload_align)
+            };
             for layout in &field_layouts {
                 variant_offsets.push(
                     layout
@@ -167,13 +207,15 @@ pub(crate) fn fill_enum_table(
                 );
             }
             payload_offset = Some(offset);
-            let union_align = tag_align.max(payload_align);
+            let union_align = tag_align.max(common_align).max(payload_align);
             let size = align_up(offset.saturating_add(max_size), union_align);
             (size, union_align)
         } else {
             (tag_size, tag_align)
         };
         let info = &mut enums[id];
+        info.common_fields = common_fields;
+        info.common_offsets = common_offsets;
         info.variants = variants;
         info.payload_offset = payload_offset;
         info.variant_offsets = variant_offsets;
@@ -194,6 +236,19 @@ pub(crate) fn ty_from_summary(
     let Some(summary) = summary else {
         return Ty::Error;
     };
+    if let Some(elements) = &summary.tuple {
+        let ty = Ty::Tuple(
+            elements
+                .iter()
+                .map(|element| ty_from_summary(ctx, Some(element), generics))
+                .collect(),
+        );
+        return if summary.optional {
+            Ty::Option(Box::new(ty))
+        } else {
+            ty
+        };
+    }
     let symbol = ctx.interner.intern(summary.name.trim());
     if summary.array_len.is_none() && summary.slice.is_none() && !summary.pointer {
         if let Some(binding) = generics.get(&symbol) {

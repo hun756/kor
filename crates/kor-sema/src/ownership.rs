@@ -228,6 +228,15 @@ impl Checker<'_> {
         for segment in &path.segments {
             match segment {
                 PlaceSegment::Field(field) => {
+                    if let Ty::Enum(enum_id) = &ty {
+                        let info = self.enums.get(*enum_id)?;
+                        ty = info
+                            .common_fields
+                            .iter()
+                            .find(|(name, _)| name == field)
+                            .map(|(_, ty)| ty.clone())?;
+                        continue;
+                    }
                     let info = self.type_info(&ty)?;
                     ty = info
                         .fields
@@ -235,7 +244,15 @@ impl Checker<'_> {
                         .find(|(name, _)| name == field)
                         .map(|(_, ty)| ty.clone())?;
                 }
-                PlaceSegment::ConstIndex(_) | PlaceSegment::DynIndex => match ty {
+                PlaceSegment::ConstIndex(index) => match ty {
+                    Ty::Array { elem, .. } | Ty::Slice { elem, .. } => ty = *elem,
+                    Ty::Tuple(elements) => {
+                        let element = usize::try_from(*index).ok()?;
+                        ty = elements.get(element)?.clone();
+                    }
+                    _ => return None,
+                },
+                PlaceSegment::DynIndex => match ty {
                     Ty::Array { elem, .. } | Ty::Slice { elem, .. } => ty = *elem,
                     _ => return None,
                 },
@@ -389,8 +406,15 @@ impl Checker<'_> {
 
     fn type_flag(&self, ty: &Ty, linear: bool, visited: &mut BTreeSet<TypeId>) -> bool {
         match ty {
-            Ty::Array { elem, .. } => return self.type_flag(elem, linear, visited),
+            Ty::Array { elem, .. } | Ty::Slice { elem, .. } => {
+                return self.type_flag(elem, linear, visited);
+            }
             Ty::Option(inner) => return self.type_flag(inner, linear, visited),
+            Ty::Tuple(elements) => {
+                return elements
+                    .iter()
+                    .any(|element| self.type_flag(element, linear, visited));
+            }
             Ty::Unit { backing, .. } | Ty::AffineUnit { backing, .. } => {
                 return self.type_flag(backing, linear, visited);
             }
@@ -398,12 +422,16 @@ impl Checker<'_> {
                 let Some(info) = self.enums.get(*id) else {
                     return false;
                 };
-                return info.variants.iter().any(|variant| {
-                    variant
-                        .fields
-                        .iter()
-                        .any(|field| field != ty && self.type_flag(field, linear, visited))
-                });
+                return info
+                    .common_fields
+                    .iter()
+                    .any(|(_, field)| field != ty && self.type_flag(field, linear, visited))
+                    || info.variants.iter().any(|variant| {
+                        variant
+                            .fields
+                            .iter()
+                            .any(|field| field != ty && self.type_flag(field, linear, visited))
+                    });
             }
             _ => {}
         }
@@ -416,6 +444,9 @@ impl Checker<'_> {
                     return false;
                 };
                 if linear && info.kind == TypeDeclKind::LinearClass {
+                    return true;
+                }
+                if !linear && info.kind != TypeDeclKind::Struct {
                     return true;
                 }
                 let fields = crate::ty::substitute_fields(&info.fields, args);
