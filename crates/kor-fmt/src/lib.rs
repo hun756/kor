@@ -188,6 +188,7 @@ impl<'a> Formatter<'a> {
                     SyntaxKind::InterfaceMethod | SyntaxKind::FuncDecl
                 ),
                 SyntaxKind::EnumDecl => node.kind() == SyntaxKind::EnumVariant,
+                SyntaxKind::UnionDecl => node.kind() == SyntaxKind::FieldDecl,
                 SyntaxKind::SwitchExpr => node.kind() == SyntaxKind::SwitchArm,
                 _ => false,
             };
@@ -439,6 +440,7 @@ impl<'a> Formatter<'a> {
             && matches!(
                 previous,
                 SyntaxKind::Ident
+                    | SyntaxKind::Assert
                     | SyntaxKind::RParen
                     | SyntaxKind::RBracket
                     | SyntaxKind::Gt
@@ -931,6 +933,33 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("    return shortCall(a, b)\n"), "{text}");
+        assert_eq!(
+            formatted(&text).unwrap_or_default(),
+            text,
+            "second pass must be a no-op"
+        );
+    }
+
+    #[test]
+    fn v024_productions_format_idempotently() {
+        let source = "export sealed interface IRepr {\nfunc bits<N: u32>(): u32\n}\nexport union SsoRepr {\nsmall: u8[3]\nheap: u32\n}\nexport meta type CompactLen<Cap: u32> = u8 in 0..=127\nmeta assert(sizeOf<SsoRepr>() == 4)\nfunc init(byte: u8 in 0..=127): u8 where byte > 0 requires byte != 0 ensures true {\nreturn byte\n}\n";
+        let text = formatted(source).unwrap_or_default();
+        assert!(text.contains("export sealed interface IRepr {"), "{text}");
+        assert!(text.contains("export union SsoRepr {"), "{text}");
+        assert!(text.contains("    small: u8[3]"), "{text}");
+        assert!(text.contains("    heap: u32"), "{text}");
+        assert!(
+            text.contains("export meta type CompactLen<Cap: u32> = u8 in 0..=127"),
+            "{text}"
+        );
+        assert!(
+            text.contains("meta assert(sizeOf<SsoRepr>() == 4)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("func init(byte: u8 in 0..=127): u8 where byte > 0 requires byte != 0 ensures true {"),
+            "{text}"
+        );
         assert_eq!(
             formatted(&text).unwrap_or_default(),
             text,
