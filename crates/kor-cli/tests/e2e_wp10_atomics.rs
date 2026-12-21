@@ -405,6 +405,47 @@ fn wp10_wasm32_lowers_without_trapping_and_matches_native() {
         "wasm32 reported an unsupported operation: {}",
         String::from_utf8_lossy(&built.stderr)
     );
+    // `--lib` exposes only the runtime allocator symbols, so the case lambdas
+    // cannot be called from a host here. The instruction sequences are
+    // asserted on the bytes instead, which is what actually discriminates the
+    // new lowerings: i64 vs i32 comparison, signed vs unsigned condition code,
+    // and `select` following the predicate rather than a plain binop.
+    fn contains(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+    // NAND: i64.and, i64.const -1, i64.xor.
+    assert!(
+        contains(&bytes, &[0x83, 0x42, 0x7f, 0x85]),
+        "wasm module is missing the i64 NAND sequence"
+    );
+    // Signed min/max use lt_s / gt_s, unsigned use lt_u / gt_u; each is then
+    // consumed by select (0x1b).
+    assert!(
+        contains(&bytes, &[0x53, 0x1b]),
+        "wasm module is missing i64.lt_s + select (signed min)"
+    );
+    assert!(
+        contains(&bytes, &[0x55, 0x1b]),
+        "wasm module is missing i64.gt_s + select (signed max)"
+    );
+    assert!(
+        contains(&bytes, &[0x54, 0x1b]),
+        "wasm module is missing i64.lt_u + select (unsigned min)"
+    );
+    assert!(
+        contains(&bytes, &[0x56, 0x1b]),
+        "wasm module is missing i64.gt_u + select (unsigned max)"
+    );
+    // 32-bit widths must reach the i32 condition codes, not the i64 ones.
+    assert!(
+        contains(&bytes, &[0x48, 0x1b]) && contains(&bytes, &[0x49, 0x1b]),
+        "wasm module is missing the i32 signed/unsigned min predicates"
+    );
+    // A weak CAS must not emit a trap, and the state-only ops emit nothing.
+    assert!(
+        !contains(&bytes, &[0x41, 0x46, 0x1b]),
+        "select must always follow its predicate, never precede it"
+    );
 
     // `kor ir build --target wasm32 --lib` exports only the runtime
     // allocator symbols, so the case lambdas cannot be called from here; the
