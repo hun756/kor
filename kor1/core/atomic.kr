@@ -130,8 +130,25 @@ export class Atomic<T> {
         trap()
     }
 
+    // LoadOrd/StoreOrd adapters switch on the runtime enum so each
+    // intercepted call receives a statically known Ordering literal
+    // (sema E0620 and KIR ordering extraction both require one).
+    export func loadOrd(ord: LoadOrd): T => switch ord {
+        case.Relaxed => this.load(Ordering.Relaxed)
+        case.Acquire => this.load(Ordering.Acquire)
+        case.SeqCst => this.load(Ordering.SeqCst)
+    }
+
     export inout func store(v: T, ord: Ordering) {
         trap()
+    }
+
+    export inout func storeOrd(v: T, ord: StoreOrd) {
+        switch ord {
+            case.Relaxed => { this.store(v, Ordering.Relaxed) }
+            case.Release => { this.store(v, Ordering.Release) }
+            case.SeqCst => { this.store(v, Ordering.SeqCst) }
+        }
     }
 
     export inout func fetchAdd(v: T, ord: Ordering): T {
@@ -160,5 +177,125 @@ export class Atomic<T> {
 
     export inout func compareExchange(expected: T, desired: T, ord: Ordering): T {
         trap()
+    }
+
+    // Internal CAS dispatch: the switch keeps every intercepted
+    // compareExchange call's ordering argument a literal variant.
+    inout func casOrd(expected: T, desired: T, ord: Ordering): T => switch ord {
+        case.Relaxed => this.compareExchange(expected, desired, Ordering.Relaxed)
+        case.Acquire => this.compareExchange(expected, desired, Ordering.Acquire)
+        case.Release => this.compareExchange(expected, desired, Ordering.Release)
+        case.AcqRel => this.compareExchange(expected, desired, Ordering.AcqRel)
+        case.SeqCst => this.compareExchange(expected, desired, Ordering.SeqCst)
+    }
+
+    export inout func compareExchangeResult(expected: T, desired: T, ord: Ordering): CasResult<T> {
+        const old = this.casOrd(expected, desired, ord)
+        if old == expected {
+            return CasResult<T>.exchanged(old)
+        }
+        return CasResult<T>.mismatched(old)
+    }
+
+    export inout func fetchAddSat(delta: T, ord: Ordering): T {
+        let cur = this.load(Ordering.Relaxed)
+        let backoff = SpinBackoff.new()
+        loop {
+            const next = cur +| delta
+            const old = this.casOrd(cur, next, ord)
+            if old == cur {
+                return old
+            }
+            cur = old
+            backoff.spin()
+        }
+    }
+
+    export inout func fetchSubSat(delta: T, ord: Ordering): T {
+        let cur = this.load(Ordering.Relaxed)
+        let backoff = SpinBackoff.new()
+        loop {
+            const next = cur -| delta
+            const old = this.casOrd(cur, next, ord)
+            if old == cur {
+                return old
+            }
+            cur = old
+            backoff.spin()
+        }
+    }
+
+    export inout func fetchAddChecked(delta: T, ord: Ordering): CasResult<T> {
+        let cur = this.load(Ordering.Relaxed)
+        let backoff = SpinBackoff.new()
+        // Returning a generic aggregate directly from inside `loop` trips a
+        // KIR return-copy verifier bug; materialize it into a local instead.
+        let out = CasResult<T>.mismatched(cur)
+        loop {
+            if const next = cur +? delta {
+                const old = this.casOrd(cur, next, ord)
+                if old == cur {
+                    out = CasResult<T>.exchanged(old)
+                    break
+                }
+                cur = old
+                backoff.spin()
+            } else {
+                out = CasResult<T>.mismatched(cur)
+                break
+            }
+        }
+        return out
+    }
+
+    export inout func fetchSubChecked(delta: T, ord: Ordering): CasResult<T> {
+        let cur = this.load(Ordering.Relaxed)
+        let backoff = SpinBackoff.new()
+        let out = CasResult<T>.mismatched(cur)
+        loop {
+            if const next = cur -? delta {
+                const old = this.casOrd(cur, next, ord)
+                if old == cur {
+                    out = CasResult<T>.exchanged(old)
+                    break
+                }
+                cur = old
+                backoff.spin()
+            } else {
+                out = CasResult<T>.mismatched(cur)
+                break
+            }
+        }
+        return out
+    }
+
+    // Bit helpers target integer element types. They return whether the
+    // addressed bit was already set before the operation.
+    export inout func fetchSetBit(bit: u8, ord: Ordering): bool {
+        const mask = (1 as T) << bit.toU32()
+        let cur = this.load(Ordering.Relaxed)
+        let backoff = SpinBackoff.new()
+        loop {
+            const old = this.casOrd(cur, cur | mask, ord)
+            if old == cur {
+                return (old & mask) != 0
+            }
+            cur = old
+            backoff.spin()
+        }
+    }
+
+    export inout func fetchClearBit(bit: u8, ord: Ordering): bool {
+        const mask = (1 as T) << bit.toU32()
+        let cur = this.load(Ordering.Relaxed)
+        let backoff = SpinBackoff.new()
+        loop {
+            const old = this.casOrd(cur, cur & ~mask, ord)
+            if old == cur {
+                return (old & mask) != 0
+            }
+            cur = old
+            backoff.spin()
+        }
     }
 }
