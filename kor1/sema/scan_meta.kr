@@ -802,3 +802,145 @@ export func scanLayoutAttrs(
         explicitAlign = 0
     }
 }
+// `meta const NAME: Type = expr` members inside a struct/class body are parsed
+// as MetaConstDecl CST children; HIR does not emit a MetaConst HirItem for
+// them, so sema folds them here and records the value in the meta table.
+export func scanContainerMetaConsts(
+    src: Str,
+    toks: Token[],
+    bodyStart: usize,
+    modSym: u32,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout prog: SemaProgram
+) uses { Alloc.Heap } {
+    if bodyStart >= toks.len || !tokIs(src, toks, bodyStart, "{") {
+        return
+    }
+    const close = matchDelim(src, toks, bodyStart, toks.len, "{", "}")
+    const stop = if close < toks.len {
+        close
+    } else {
+        toks.len
+    }
+    let depth: i32 = 1
+    let i = bodyStart + 1
+    while i < stop {
+        if tokIs(src, toks, i, "{") {
+            depth += 1
+            i += 1
+            continue
+        }
+        if tokIs(src, toks, i, "}") {
+            depth -= 1
+            i += 1
+            continue
+        }
+        if depth == 1 && tokIs(src, toks, i, "meta") {
+            const kw = nextSig(toks, i + 1)
+            if kw < stop && tokIs(src, toks, kw, "const") {
+                const nameTok = nextSig(toks, kw + 1)
+                if nameTok < stop && toks[nameTok].kind == .Ident {
+                    let j = nameTok + 1
+                    let pd: i32 = 0
+                    let seenEq = false
+                    while j < stop {
+                        const tj = toks[j]
+                        if tokIs(src, toks, j, "(") || tokIs(src, toks, j, "[") || tokIs(src, toks, j, "{") {
+                            pd += 1
+                            j += 1
+                            continue
+                        }
+                        if tokIs(src, toks, j, ")") || tokIs(src, toks, j, "]") || tokIs(src, toks, j, "}") {
+                            if pd > 0 {
+                                pd -= 1
+                            }
+                            j += 1
+                            continue
+                        }
+                        if pd == 0 {
+                            if tokIs(src, toks, j, "=") {
+                                seenEq = true
+                                j += 1
+                                continue
+                            }
+                            if tj.kind == .Newline {
+                                if seenEq {
+                                    let cont = false
+                                    const pv = prevSig(toks, j)
+                                    if pv < toks.len && (tokIs(src, toks, pv, "=") || tokIs(src, toks, pv, "+") || tokIs(src, toks, pv, "-") || tokIs(src, toks, pv, "*") || tokIs(src, toks, pv, "/") || tokIs(src, toks, pv, "%") || tokIs(src, toks, pv, "|") || tokIs(src, toks, pv, "&") || tokIs(src, toks, pv, "^") || tokIs(src, toks, pv, "<<") || tokIs(src, toks, pv, ">>")) {
+                                        cont = true
+                                    }
+                                    if !cont {
+                                        break
+                                    }
+                                }
+                            } else if tokIs(src, toks, j, ";") || tokIs(src, toks, j, ",") {
+                                break
+                            }
+                        }
+                        j += 1
+                    }
+                    let visiting = List<u32>.new()
+                    defer {
+                        (move visiting).free()
+                    }
+                    visiting.push(toks[nameTok].sym)
+                    let st = MetaEval {
+                        ok: true,
+                        divZero: false,
+                        evalErr: false
+                    }
+                    const v = evalMetaExprSpan(
+                        prog,
+                        src,
+                        toks,
+                        i,
+                        j,
+                        modSyms,
+                        modStarts,
+                        modEnds,
+                        inout visiting,
+                        inout st
+                    )
+                    if !st.ok {
+                        prog.deferred.push(SemaDiag { msgSym: 0,
+                                kind: .NonConstantMetaExpr,
+                                modSym,
+                                subjectSym: toks[nameTok].sym,
+                                tokStart: toks[nameTok].start
+                                tokLen: 0,
+                            })
+                    } else if st.divZero || st.evalErr {
+                        prog.deferred.push(SemaDiag { msgSym: 0,
+                                kind: .MetaConstEvalError,
+                                modSym,
+                                subjectSym: toks[nameTok].sym,
+                                tokStart: toks[nameTok].start
+                                tokLen: 0,
+                            })
+                    } else {
+                        let exists = false
+                        for k in 0..prog.metaSyms.len() {
+                            if prog.metaSyms.asSlice()[k] == toks[nameTok].sym {
+                                exists = true
+                            }
+                        }
+                        if !exists {
+                            prog.metaSyms.push(toks[nameTok].sym)
+                            prog.metaVals.push(v)
+                        }
+                    }
+                    i = if j > i {
+                        j
+                    } else {
+                        i + 1
+                    }
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+}
