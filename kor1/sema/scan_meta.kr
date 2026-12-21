@@ -34,6 +34,7 @@ import syntax.kind {
 }
 import syntax.tree { findChildKind, firstChildOf, nextSiblingOf }
 import sema.scan {
+    MetaEval,
     isTypeTok,
     tokText,
     isTrivia,
@@ -46,7 +47,14 @@ import sema.scan {
     skipFxBrace
 }
 import sema.scan_spec { pushTypeSpec }
-import sema.scan_decl { isFuncSigEnd, findKeyword }
+import sema.scan_decl { isFuncSigEnd, findKeyword, metaLookupValue, evalMetaExprSpan }
+import std.list { List }
+
+// `@layout(.transparent)` marker. It shares the `layoutKind` u8 slot with the
+// `LAYOUT_*` values in hir.types (0..4); KIR treats any kind other than packed
+// or optimal as ordinary field-order layout, which gives a single-field wrapper
+// the same size and alignment as its field.
+export meta const LAYOUT_TRANSPARENT: u8 = 5
 
 export func findRetColon(src: Str, toks: Token[], from: usize, to: usize): usize {
     const stop = if to > toks.len {
@@ -588,7 +596,10 @@ export func scanLayoutAttrs(
     inout bfBackingSpec: u32,
     inout explicitAlign: u32,
     inout prog: SemaProgram,
-    modSym: u32
+    modSym: u32,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[]
 ) uses { Alloc.Heap } {
     let alignTokStart: usize = 0
     let alignVal: u32 = 0
@@ -640,19 +651,23 @@ export func scanLayoutAttrs(
         let aname = tokText(src, toks[nameIdx])
         if strEq(aname, "cacheAligned") {
             cacheAligned = true
-        } else if strEq(aname, "align") && open < argsEnd {
-            let t = open + 1
-            while t < argsEnd {
-                if toks[t].kind == .IntLit {
-                    let txt = tokText(src, toks[t])
-                    let val: u32 = 0
-                    let bad = false
+        } else if strEq(aname, "align") {
+            let bad = false
+            let val: u32 = 0
+            if open == nameIdx || open >= argsEnd {
+                bad = true
+            } else {
+                const t = nextSig(toks, open + 1)
+                if t >= argsEnd || nextSig(toks, t + 1) < argsEnd {
+                    bad = true
+                } else if toks[t].kind == .IntLit {
+                    const txt = tokText(src, toks[t])
                     let ci: usize = 0
                     if txt.len > 2 && txt[0] == b'0' && (txt[1] == b'x' || txt[1] == b'X') {
                         ci = 2
                         while ci < txt.len {
-                            let ch = txt[ci]
-                            let digit: u32 = if ch >= b'0' && ch <= b'9' {
+                            const ch = txt[ci]
+                            const digit: u32 = if ch >= b'0' && ch <= b'9' {
                                 (ch - b'0').toU32()
                             } else if ch >= b'a' && ch <= b'f' {
                                 (ch - b'a' + 10).toU32()
@@ -667,7 +682,7 @@ export func scanLayoutAttrs(
                         }
                     } else {
                         while ci < txt.len {
-                            let ch = txt[ci]
+                            const ch = txt[ci]
                             if ch >= b'0' && ch <= b'9' {
                                 val = val *% 10 +% (ch - b'0').toU32()
                             } else if ch != b'_' {
@@ -676,22 +691,43 @@ export func scanLayoutAttrs(
                             ci += 1
                         }
                     }
-                    if bad || val == 0 || val > 4096 || (val & (val - 1)) != 0 {
-                        prog.deferred.push(SemaDiag { msgSym: 0,
-                                kind: .InvalidAlign,
-                                modSym,
-                                subjectSym: 0,
-                                tokStart: toks[nameIdx].start
-                                tokLen: 0,
-                            })
-                    } else {
-                        explicitAlign = val
-                        alignVal = val
-                        alignTokStart = toks[nameIdx].start
+                } else if toks[t].kind == .Ident || toks[t].kind == .Keyword {
+                    let st = MetaEval {
+                        ok: true,
+                        divZero: false,
+                        evalErr: false
                     }
-                    break
+                    const mv = metaLookupValue(
+                        prog,
+                        src,
+                        toks,
+                        toks[t].sym,
+                        modSyms,
+                        modStarts,
+                        modEnds,
+                        inout st
+                    )
+                    if !st.ok || st.divZero || st.evalErr || mv <= 0 || mv > 4096 {
+                        bad = true
+                    } else {
+                        val = mv.toU32()
+                    }
+                } else {
+                    bad = true
                 }
-                t += 1
+            }
+            if bad || val == 0 || val > 4096 || (val & (val - 1)) != 0 {
+                prog.deferred.push(SemaDiag { msgSym: 0,
+                        kind: .InvalidAlign,
+                        modSym,
+                        subjectSym: 0,
+                        tokStart: toks[nameIdx].start
+                        tokLen: 0,
+                    })
+            } else {
+                explicitAlign = val
+                alignVal = val
+                alignTokStart = toks[nameIdx].start
             }
         } else if strEq(aname, "layout") && open < argsEnd {
             let t = open + 1
@@ -704,6 +740,8 @@ export func scanLayoutAttrs(
                             layoutKind = LAYOUT_OPTIMAL
                         } else if strEq(vn, "c") {
                             layoutKind = LAYOUT_C_STAMPED
+                        } else if strEq(vn, "transparent") {
+                            layoutKind = LAYOUT_TRANSPARENT
                         } else if strEq(vn, "packed") {
                             layoutKind = LAYOUT_PACKED
                         } else if strEq(vn, "bitfield") {
@@ -771,4 +809,302 @@ export func scanLayoutAttrs(
             })
         explicitAlign = 0
     }
+}
+
+// `meta const NAME: Type = expr` members inside a struct/class body are parsed
+// as MetaConstDecl CST children; HIR does not emit a MetaConst HirItem for
+// them, so sema folds them here and records the value in the meta table.
+export func scanContainerMetaConsts(
+    src: Str,
+    toks: Token[],
+    bodyStart: usize,
+    modSym: u32,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout prog: SemaProgram
+) uses { Alloc.Heap } {
+    if bodyStart >= toks.len || !tokIs(src, toks, bodyStart, "{") {
+        return
+    }
+    const close = matchDelim(src, toks, bodyStart, toks.len, "{", "}")
+    const stop = if close < toks.len {
+        close
+    } else {
+        toks.len
+    }
+    let depth: i32 = 1
+    let i = bodyStart + 1
+    while i < stop {
+        if tokIs(src, toks, i, "{") {
+            depth += 1
+            i += 1
+            continue
+        }
+        if tokIs(src, toks, i, "}") {
+            depth -= 1
+            i += 1
+            continue
+        }
+        if depth == 1 && tokIs(src, toks, i, "meta") {
+            const kw = nextSig(toks, i + 1)
+            if kw < stop && tokIs(src, toks, kw, "const") {
+                const nameTok = nextSig(toks, kw + 1)
+                if nameTok < stop && toks[nameTok].kind == .Ident {
+                    let j = nameTok + 1
+                    let pd: i32 = 0
+                    let seenEq = false
+                    while j < stop {
+                        const tj = toks[j]
+                        if tokIs(src, toks, j, "(") || tokIs(src, toks, j, "[") || tokIs(src, toks, j, "{") {
+                            pd += 1
+                            j += 1
+                            continue
+                        }
+                        if tokIs(src, toks, j, ")") || tokIs(src, toks, j, "]") || tokIs(src, toks, j, "}") {
+                            if pd > 0 {
+                                pd -= 1
+                            }
+                            j += 1
+                            continue
+                        }
+                        if pd == 0 {
+                            if tokIs(src, toks, j, "=") {
+                                seenEq = true
+                                j += 1
+                                continue
+                            }
+                            if tj.kind == .Newline {
+                                if seenEq {
+                                    let cont = false
+                                    const pv = prevSig(toks, j)
+                                    if pv < toks.len && (tokIs(src, toks, pv, "=") || tokIs(src, toks, pv, "+") || tokIs(src, toks, pv, "-") || tokIs(src, toks, pv, "*") || tokIs(src, toks, pv, "/") || tokIs(src, toks, pv, "%") || tokIs(src, toks, pv, "|") || tokIs(src, toks, pv, "&") || tokIs(src, toks, pv, "^") || tokIs(src, toks, pv, "<<") || tokIs(src, toks, pv, ">>")) {
+                                        cont = true
+                                    }
+                                    if !cont {
+                                        break
+                                    }
+                                }
+                            } else if tokIs(src, toks, j, ";") || tokIs(src, toks, j, ",") {
+                                break
+                            }
+                        }
+                        j += 1
+                    }
+                    let visiting = List<u32>.new()
+                    defer {
+                        (move visiting).free()
+                    }
+                    visiting.push(toks[nameTok].sym)
+                    let st = MetaEval {
+                        ok: true,
+                        divZero: false,
+                        evalErr: false
+                    }
+                    const v = evalMetaExprSpan(
+                        prog,
+                        src,
+                        toks,
+                        i,
+                        j,
+                        modSyms,
+                        modStarts,
+                        modEnds,
+                        inout visiting,
+                        inout st
+                    )
+                    if !st.ok {
+                        prog.deferred.push(SemaDiag { msgSym: 0,
+                                kind: .NonConstantMetaExpr,
+                                modSym,
+                                subjectSym: toks[nameTok].sym,
+                                tokStart: toks[nameTok].start
+                                tokLen: 0,
+                            })
+                    } else if st.divZero || st.evalErr {
+                        prog.deferred.push(SemaDiag { msgSym: 0,
+                                kind: .MetaConstEvalError,
+                                modSym,
+                                subjectSym: toks[nameTok].sym,
+                                tokStart: toks[nameTok].start
+                                tokLen: 0,
+                            })
+                    } else {
+                        let exists = false
+                        for k in 0..prog.metaSyms.len() {
+                            if prog.metaSyms.asSlice()[k] == toks[nameTok].sym {
+                                exists = true
+                            }
+                        }
+                        if !exists {
+                            prog.metaSyms.push(toks[nameTok].sym)
+                            prog.metaVals.push(v)
+                        }
+                    }
+                    i = if j > i {
+                        j
+                    } else {
+                        i + 1
+                    }
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+export struct IntrinsicAttrInfo {
+    export present: bool
+    export malformed: bool
+    export atTok: usize
+}
+
+export struct InteriorMutAttrInfo {
+    export present: bool
+    export malformed: bool
+    export atTok: usize
+}
+
+// Scans `@intrinsic("name")` attributes preceding one declaration. The
+// argument must be exactly one non-empty string literal token.
+export func scanIntrinsicAttrs(src: Str, toks: Token[], declStart: usize): IntrinsicAttrInfo {
+    let out = IntrinsicAttrInfo {
+        present: false,
+        malformed: false,
+        atTok: toks.len
+    }
+    let end = declStart
+    while end > 0 {
+        const i = prevSig(toks, end)
+        if i >= toks.len {
+            break
+        }
+        let argsEnd = i
+        let open: usize = toks.len
+        let nameIdx: usize = toks.len
+        if tokIs(src, toks, i, ")") {
+            let depth: i32 = 1
+            let k: usize = i
+            while k > 0 {
+                const p0 = prevSig(toks, k)
+                if p0 >= toks.len {
+                    break
+                }
+                if tokIs(src, toks, p0, ")") {
+                    depth += 1
+                } else if tokIs(src, toks, p0, "(") {
+                    depth -= 1
+                    if depth == 0 {
+                        open = p0
+                        break
+                    }
+                }
+                k = p0
+            }
+            if open >= toks.len {
+                break
+            }
+            nameIdx = prevSig(toks, open)
+        } else if toks[i].kind == .Ident || toks[i].kind == .Keyword {
+            nameIdx = i
+            open = i
+        } else {
+            break
+        }
+        if nameIdx >= toks.len {
+            break
+        }
+        const atIdx = prevSig(toks, nameIdx)
+        if atIdx >= toks.len || !tokIs(src, toks, atIdx, "@") {
+            break
+        }
+        if strEq(tokText(src, toks[nameIdx]), "intrinsic") {
+            if out.present {
+                out.malformed = true
+            } else {
+                out.present = true
+                out.atTok = atIdx
+            }
+            if open == nameIdx || open >= argsEnd {
+                out.malformed = true
+            } else {
+                const argTok = nextSig(toks, open + 1)
+                if argTok >= argsEnd || toks[argTok].kind != .StringLit || nextSig(toks, argTok + 1) < argsEnd || toks[argTok].len <= 2 {
+                    out.malformed = true
+                }
+            }
+        }
+        end = atIdx
+    }
+    return out
+}
+
+// Scans `@interior_mut` attributes preceding one declaration: a bare marker,
+// no arguments, no duplicates.
+export func scanInteriorMutAttrs(src: Str, toks: Token[], declStart: usize): InteriorMutAttrInfo {
+    let out = InteriorMutAttrInfo {
+        present: false,
+        malformed: false,
+        atTok: toks.len
+    }
+    let end = declStart
+    while end > 0 {
+        const i = prevSig(toks, end)
+        if i >= toks.len {
+            break
+        }
+        let argsEnd = i
+        let open: usize = toks.len
+        let nameIdx: usize = toks.len
+        if tokIs(src, toks, i, ")") {
+            let depth: i32 = 1
+            let k: usize = i
+            while k > 0 {
+                const p0 = prevSig(toks, k)
+                if p0 >= toks.len {
+                    break
+                }
+                if tokIs(src, toks, p0, ")") {
+                    depth += 1
+                } else if tokIs(src, toks, p0, "(") {
+                    depth -= 1
+                    if depth == 0 {
+                        open = p0
+                        break
+                    }
+                }
+                k = p0
+            }
+            if open >= toks.len {
+                break
+            }
+            nameIdx = prevSig(toks, open)
+        } else if toks[i].kind == .Ident || toks[i].kind == .Keyword {
+            nameIdx = i
+            open = i
+        } else {
+            break
+        }
+        if nameIdx >= toks.len {
+            break
+        }
+        const atIdx = prevSig(toks, nameIdx)
+        if atIdx >= toks.len || !tokIs(src, toks, atIdx, "@") {
+            break
+        }
+        if strEq(tokText(src, toks[nameIdx]), "interior_mut") {
+            if out.present {
+                out.malformed = true
+            } else {
+                out.present = true
+                out.atTok = atIdx
+            }
+            if open != nameIdx || open != argsEnd {
+                out.malformed = true
+            }
+        }
+        end = atIdx
+    }
+    return out
 }

@@ -1,6 +1,6 @@
 module sema.body_stmt
 
-import hir.types { FN_ITER }
+import hir.types { FN_ITER, HirItemKind }
 import sema.effects {
     channelOfName,
     familyOfChannel,
@@ -96,7 +96,8 @@ import sema.effect_audit {
     childList,
     collectionElemTy,
     countNamedFields,
-    firstSigTok
+    firstSigTok,
+    substIfaceTy
 }
 import sema.body_ops {
     handlerNameSymOf,
@@ -112,6 +113,46 @@ import sema.body_expr {
 }
 import sema.call_check { walkBecomeNode, walkVarNode }
 import sema.body_walk { walkReturnNode, walkStructPatNode, walkStructPatSub, walkWithBindingExpr }
+
+func switchEnumItem(c: BCtx, scrutTy: TyId): u32 {
+    if kindOf(c, scrutTy) == TyKind.Enum {
+        return poolGet(c, scrutTy).data
+    }
+    if kindOf(c, scrutTy) == TyKind.GenericApp {
+        const n = poolGet(c, scrutTy)
+        if n.data.toUsize() < c.items.len && c.items[n.data.toUsize()].kind == HirItemKind.Enum {
+            return n.data
+        }
+    }
+    return NO_ITEM
+}
+
+func enumScrutFieldTy(
+    inout prog: SemaProgram,
+    inout c: BCtx,
+    scrutTy: TyId,
+    rawTy: TyId
+): TyId uses { Alloc.Heap } {
+    if rawTy == TY_UNKNOWN || rawTy == TY_NONE {
+        return rawTy
+    }
+    const n = poolGet(c, scrutTy)
+    if n.kind != TyKind.GenericApp {
+        return rawTy
+    }
+    const cnt = prog.pool.genericArgCount(scrutTy)
+    if cnt == 0 {
+        return rawTy
+    }
+    let args = List<TyId>.withCapacity(cnt)
+    defer {
+        (move args).free()
+    }
+    for i in 0..cnt {
+        args.push(prog.pool.genericArgAt(scrutTy, i))
+    }
+    return substIfaceTy(inout prog, inout c, rawTy, args.asSlice())
+}
 
 // ------------------------------------------------------------------ statements
 export func walkBlockNode(
@@ -880,8 +921,9 @@ export func walkSwitchNode(
     }
     let scrutKind: u32 = 0
     let enumItem: u32 = NO_ITEM
-    if kindOf(c, scrut.ty) == TyKind.Enum {
-        enumItem = poolGet(c, scrut.ty).data
+    const enumCandidate = switchEnumItem(c, scrut.ty)
+    if enumCandidate != NO_ITEM {
+        enumItem = enumCandidate
         scrutKind = 1
     } else if scrut.ty == TY_BOOL {
         scrutKind = 2
@@ -1152,7 +1194,7 @@ export func walkSwitchNode(
                                         if nameTok2 < c.toks.len {
                                             nameSym2 = c.toks[nameTok2].sym
                                         }
-                                        const fTy = enumVariantFieldTy(c, enumItem, vi, nameSym2)
+                                        const fTy = enumScrutFieldTy(inout prog, inout c, scrut.ty, enumVariantFieldTy(c, enumItem, vi, nameSym2))
                                         if fTy == TY_UNKNOWN && nameSym2 != 0 {
                                             emitTok(inout c, .TypeMismatch, nameSym2, nameTok2)
                                         }
@@ -1181,7 +1223,7 @@ export func walkSwitchNode(
                             }
                         }
                     }
-                    if ps.kind == SP_VARIANT && enumItem != NO_ITEM {
+                    if ps.kind == SP_VARIANT && enumItem != NO_ITEM && pk != NodeKind.StructPattern {
                         const vi = enumVariantIndexOf(c, enumItem, ps.variantSym)
                         if vi != NO_ITEM {
                             if !hasGuard {
@@ -1209,11 +1251,16 @@ export func walkSwitchNode(
                                 if !discarded {
                                     c.patBinds.push(bindSym)
                                 }
-                                const fldTy = enumVariantPayloadTy(
+                                const fldTy = enumScrutFieldTy(
+                                    inout prog,
+                                    inout c,
+                                    scrut.ty,
+                                    enumVariantPayloadTy(
                                     c,
                                     enumItem,
                                     vi,
                                     bi.toU32()
+                                    )
                                 )
                                 if fldTy == TY_NONE || fldTy == TY_UNKNOWN {
                                     continue

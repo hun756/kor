@@ -42,6 +42,65 @@ import std.list { List }
 import std.str { Str, StrBuf, strEq }
 import sema.check { backingWidthOf, bitfieldWidthOf, bitfieldAccessTy }
 import sema.bctx { emptyTyArgs }
+import sema.scan_meta { LAYOUT_TRANSPARENT }
+
+// Conservative zero-sized probe for layout validation: scalars, pointers,
+// slices, strings, options and enums are non-zero; aggregates recurse.
+func layoutTyIsZeroSized(prog: SemaProgram, ty: TyId, depth: u32): bool {
+    if depth > 16 || ty == TY_NONE || ty == TY_UNKNOWN {
+        return false
+    }
+    const n = prog.pool.get(ty)
+    if n.kind == .Void {
+        return true
+    }
+    if n.kind == .Array {
+        if (n.data & ARRAY_LEN_PARAM) != 0 {
+            return false
+        }
+        if n.data == 0 {
+            return true
+        }
+        return layoutTyIsZeroSized(prog, n.inner, depth + 1)
+    }
+    if n.kind == .Tuple {
+        const tc = prog.pool.tupleLen(ty)
+        for ti in 0..tc {
+            if !layoutTyIsZeroSized(prog, prog.pool.tupleAt(ty, ti), depth + 1) {
+                return false
+            }
+        }
+        return true
+    }
+    if n.kind == .Aggregate {
+        const idx = n.data.toUsize()
+        if idx >= prog.items.len() {
+            return false
+        }
+        const it = prog.items.asSlice()[idx]
+        if it.kind == .Enum || it.kind == .SealedStruct {
+            return false
+        }
+        if it.kind != .Struct && it.kind != .ViewStruct && it.kind != .DistinctStruct {
+            return false
+        }
+        const end = if it.fieldStart + it.fieldCount > prog.fields.len() {
+            prog.fields.len()
+        } else {
+            it.fieldStart + it.fieldCount
+        }
+        if end <= it.fieldStart {
+            return true
+        }
+        for f in it.fieldStart..end {
+            if !layoutTyIsZeroSized(prog, prog.fields.asSlice()[f].tyId, depth + 1) {
+                return false
+            }
+        }
+        return true
+    }
+    return false
+}
 
 // Bitfield fields keep their declared spelling (`u4`, `bits(6)`, `bool`) in the
 // type spec; resolve them to a width, an offset and the smallest standard
@@ -53,6 +112,26 @@ export func checkLayouts(
 ) uses { Alloc.Heap } {
     for i in 0..prog.items.len() {
         let it = prog.items.asSlice()[i]
+        if it.layoutKind == LAYOUT_TRANSPARENT {
+            const kindOk: bool = it.kind == HirItemKind.Struct || it.kind == HirItemKind.Class || it.kind == HirItemKind.LinearClass || it.kind == HirItemKind.ViewStruct || it.kind == HirItemKind.DistinctStruct
+            let bad = !kindOk || it.fieldCount != 1
+            if !bad && it.fieldStart < prog.fields.len() {
+                const fld = prog.fields.asSlice()[it.fieldStart]
+                if layoutTyIsZeroSized(prog, fld.tyId, 0) {
+                    bad = true
+                }
+            }
+            if bad {
+                diags.push(SemaDiag { msgSym: 0,
+                        kind: .MalformedAttribute,
+                        modSym: modSymOfItem(prog, it),
+                        subjectSym: it.nameSym,
+                        tokStart: it.tokStart
+                        tokLen: 0,
+                    })
+            }
+            continue
+        }
         if it.layoutKind != LAYOUT_BITFIELD {
             continue
         }

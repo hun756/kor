@@ -535,19 +535,76 @@ export func plainStructTyOf(inout m: KirModule, nameSym: u32, fields: List<u32>)
     return id
 }
 
-export func enumStructTyOf(inout m: KirModule, inout c: LCtx, itemIdx: u32): u32 uses { Alloc.Heap } {
-    if const hit = c.itemInfo.aggByItem.get(itemIdx) {
-        return hit
+func monoEnumStructFor(c: LCtx, itemIdx: u32): u32 {
+    const hint = c.flow.declHint
+    if hint != TY_NONE && hint.toUsize() < c.types.pool.nodes.len() {
+        const hn = c.types.pool.get(hint)
+        if hn.kind == TyKind.GenericApp && hn.data == itemIdx {
+            const stH = genericAppStructKir(c, hint)
+            if stH != NO_TY {
+                return stH
+            }
+        }
     }
+    let count: u32 = 0
+    let first = NO_TY
+    let matched = NO_TY
+    const types = c.types.mono.types.asSlice()
+    const argsFlat = c.types.mono.monoArgs.asSlice()
+    const active = c.types.activeSubst.asSlice()
+    for ti in 0..types.len {
+        const me = types[ti.toUsize()]
+        if me.baseItemIdx != itemIdx {
+            continue
+        }
+        count += 1
+        if first == NO_TY {
+            first = me.kirStructTy
+        }
+        if me.argCount > 0 && active.len >= me.argCount.toUsize() {
+            let same = true
+            for ai in 0..me.argCount.toUsize() {
+                const flatAt = me.argStart.toUsize() + ai
+                if flatAt >= argsFlat.len || argsFlat[flatAt] != active[ai] {
+                    same = false
+                    break
+                }
+            }
+            if same {
+                matched = me.kirStructTy
+            }
+        }
+    }
+    if matched != NO_TY {
+        return matched
+    }
+    if count > 0 {
+        return first
+    }
+    return NO_TY
+}
+
+export func enumStructTyOf(inout m: KirModule, inout c: LCtx, itemIdx: u32): u32 uses { Alloc.Heap } {
     const itIdx = itemIdx.toUsize()
     if itIdx >= c.module.items.len {
         return voidOf(c)
     }
-    const it = c.module.items[itIdx] // Reserve the id before touching any payload: a payload that names this enum
+    const it = c.module.items[itIdx]
+    if it.genericCount > 0 {
+        const monoSt = monoEnumStructFor(c, itemIdx)
+        if monoSt != NO_TY {
+            return monoSt
+        }
+    }
+    if const hit = c.itemInfo.aggByItem.get(itemIdx) {
+        return hit
+    } // Reserve the id before touching any payload: a payload that names this enum
     // again (through Option<T> or a pointer) reads the memo and finds it.
     const id = pushUnindexedType(inout m, baseRec(KTY_STRUCT, 0, 0, 0, 0, 0, it.nameSym))
-    const _ = c.itemInfo.aggByItem.insert(itemIdx, id)
-    const _ = c.itemInfo.aggByKirTy.insert(id, itemIdx)
+    if it.genericCount == 0 {
+        const _ = c.itemInfo.aggByItem.insert(itemIdx, id)
+        const _ = c.itemInfo.aggByKirTy.insert(id, itemIdx)
+    }
     let fields = List<u32>.new()
     defer {
         (move fields).free()
@@ -781,6 +838,9 @@ export func fieldTyKir(inout m: KirModule, inout c: LCtx, id: TyId, depth: u32):
         if isSimdAppTy(c, resolved) {
             return simdAppKir(inout m, inout c, resolved)
         }
+        if n.data.toUsize() < c.module.items.len && c.module.items[n.data.toUsize()].kind == HirItemKind.Enum && !enumIsTagged(c, n.data) {
+            return u8Of(c)
+        }
         return genericAppStructKir(c, resolved)
     }
     if n.kind == TyKind.Enum {
@@ -841,6 +901,9 @@ export func valueTyKir(inout m: KirModule, inout c: LCtx, id: TyId, depth: u32):
         }
         if isSimdAppTy(c, resolved) {
             return simdAppKir(inout m, inout c, resolved)
+        }
+        if n.data.toUsize() < c.module.items.len && c.module.items[n.data.toUsize()].kind == HirItemKind.Enum && !enumIsTagged(c, n.data) {
+            return u8Of(c)
         }
         const st = genericAppStructKir(c, resolved)
         if st == NO_TY {
@@ -933,6 +996,9 @@ export func declKind(c: LCtx, id: TyId): u32 uses { Alloc.Heap } {
     }
     if isTupleTy(c, resolved) {
         return D_AGGREGATE
+    }
+    if n.kind == .GenericApp && n.data.toUsize() < c.module.items.len && c.module.items[n.data.toUsize()].kind == HirItemKind.Enum {
+        return D_ENUM
     }
     return switch n.kind {
         .Aggregate,
