@@ -1600,3 +1600,69 @@ fn reserved_names_rejected_as_field_and_parameter_names() {
     assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
     assert_eq!(root.to_string(), source);
 }
+
+#[test]
+fn parses_tuple_enum_common_forward_and_variant_patterns_losslessly() {
+    let source = "module s77.syntax\n\nexport interface IFoo {\n    pure inout func f(in delta: Vec2)\n}\n\nexport struct Vec2 { export x: f32, export y: f32 }\n\nexport enum UiNode {\n    common {\n        export id: u32\n    }\n    Label { textId: u32 }\n    Custom { widgetId: u32 }\n}\n\nexport struct Entity {\n    private transform: Vec2 forward IFoo, IBar\n    private bare: Vec2 forward\n}\n\nexport func pick(in node: UiNode): u32 {\n    const t: (i32, f32) = (1, 2.0)\n    const first = t.0\n    switch node {\n        Label { textId } => return textId + first\n        Custom { .. } => return 0\n    }\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let entity = source_file
+        .items()
+        .filter_map(|item| item.struct_decl())
+        .find(|decl| {
+            decl.field_decls()
+                .any(|field| field.forward_clause().is_some())
+        })
+        .unwrap();
+    let fields = entity.field_decls().collect::<Vec<_>>();
+    assert_eq!(fields.len(), 2);
+    let forward = fields[0].forward_clause().unwrap();
+    assert_eq!(forward.type_refs().count(), 2);
+    let bare = fields[1].forward_clause().unwrap();
+    assert_eq!(bare.type_refs().count(), 0);
+    let function = source_file
+        .items()
+        .find_map(|item| item.func_decl())
+        .unwrap();
+    let block = function.body().unwrap();
+    let binding = block
+        .stmts()
+        .find_map(|statement| statement.const_stmt())
+        .unwrap();
+    let ty = binding.ty().unwrap();
+    assert_eq!(ty.tuple_type().unwrap().type_refs().count(), 2);
+    let value = binding.value().unwrap();
+    assert_eq!(value.tuple_expr().unwrap().exprs().count(), 2);
+}
+
+#[test]
+fn retired_sprint77_syntax_is_rejected_losslessly() {
+    for source in [
+        "open class Base {}\n",
+        "final class Locked {}\n",
+        "mixin Mix { x: i32 }\n",
+        "sealed struct Old { case A }\n",
+        "virtual func f() {}\n",
+        "override func g() {}\n",
+    ] {
+        let mut diagnostics = DiagnosticBag::default();
+        let root = parse(source, FileId(0), &mut diagnostics);
+        assert_eq!(root.to_string(), source, "lossless for {source:?}");
+        assert!(
+            diagnostics.has_errors(),
+            "expected rejection for {source:?}"
+        );
+    }
+}
+
+#[test]
+fn delta_is_contextual_so_parameters_may_use_it() {
+    let source = "struct Vec2 {\n    x: f32\n}\ninterface I {\n    pure inout func moveBy(in delta: Vec2)\n}\nfunc f(in delta: Vec2): f32 => delta.x\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+}
