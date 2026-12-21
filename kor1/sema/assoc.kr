@@ -28,6 +28,7 @@ import sema.model {
 
 export meta const ASSOC_KIND_EFFECTS: u8 = 1
 export meta const ASSOC_KIND_FORBIDS: u8 = 2
+export meta const ASSOC_KIND_ERROR: u8 = 3
 
 export struct AssocMask {
     export eff: u64
@@ -360,6 +361,20 @@ export func parseDelimitedList(
     return out
 }
 
+func inferredAssocKind(src: Str, nameTok: Token): u8 {
+    const nm = src[nameTok.start..nameTok.start + nameTok.len]
+    if strEq(nm, "Effects") {
+        return ASSOC_KIND_EFFECTS
+    }
+    if strEq(nm, "Forbids") {
+        return ASSOC_KIND_FORBIDS
+    }
+    if strEq(nm, "Err") {
+        return ASSOC_KIND_ERROR
+    }
+    return 0
+}
+
 export func scanAssociatedDecls(
     src: Str,
     toks: Token[],
@@ -393,69 +408,99 @@ export func scanAssociatedDecls(
         if depth == 1 && tokIs(src, toks, i, "type") {
             const nameTok = nextSigAssoc(toks, i + 1)
             if nameTok < stop && isNameKind(toks[nameTok].kind) {
-                const colon = nextSigAssoc(toks, nameTok + 1)
-                if colon < stop && tokIs(src, toks, colon, ":") {
-                    const kindTok = nextSigAssoc(toks, colon + 1)
+                const afterName = nextSigAssoc(toks, nameTok + 1)
+                let kind: u8 = 0
+                let hasValue = false
+                let valueFrom: usize = stop
+                let nextI: usize = i + 1
+                if afterName < stop && tokIs(src, toks, afterName, ":") {
+                    const kindTok = nextSigAssoc(toks, afterName + 1)
                     if kindTok < stop {
-                        let kind: u8 = 0
                         if tokIs(src, toks, kindTok, "effects") {
                             kind = ASSOC_KIND_EFFECTS
                         } else if tokIs(src, toks, kindTok, "forbids") {
                             kind = ASSOC_KIND_FORBIDS
+                        } else if tokIs(src, toks, kindTok, "error") {
+                            kind = ASSOC_KIND_ERROR
                         }
-                        if kind != 0 {
-                            let hasValue = false
-                            let eff: u64 = 0
-                            let prop: u32 = 0
-                            let after = nextSigAssoc(toks, kindTok + 1)
-                            if after < stop && tokIs(src, toks, after, "=") {
-                                hasValue = true
-                                let q = nextSigAssoc(toks, after + 1)
-                                if q < stop && tokIs(src, toks, q, "{") {
-                                    const innerClose = matchBraceAssoc(src, toks, q, stop)
-                                    const innerStop = if innerClose < stop {
-                                        innerClose
-                                    } else {
-                                        stop
-                                    }
-                                    let k = q + 1
-                                    while k < innerStop {
-                                        k = nextSigAssoc(toks, k)
-                                        if k >= innerStop {
-                                            break
-                                        }
-                                        if tokIs(src, toks, k, ",") {
-                                            k += 1
-                                            continue
-                                        }
-                                        let before = k
-                                        addConstraintAtom(src, toks, inout k, innerStop, kind, inout eff, inout prop)
-                                        if k <= before {
-                                            k = before + 1
-                                        }
-                                    }
-                                    q = if innerClose < stop {
-                                        innerClose + 1
-                                    } else {
-                                        stop
-                                    }
-                                } else if q < stop {
-                                    addConstraintAtom(src, toks, inout q, stop, kind, inout eff, inout prop)
-                                    q = nextSigAssoc(toks, q)
-                                }
-                                after = q
-                            }
-                            prog.assocOwner.push(ownerItem)
-                            prog.assocName.push(toks[nameTok].sym)
-                            prog.assocKind.push(kind)
-                            prog.assocEff.push(eff)
-                            prog.assocProp.push(prop)
-                            prog.assocHasValue.push(hasValue)
-                            added += 1
-                            i = after
-                            continue
+                        nextI = kindTok + 1
+                        const eqTok = nextSigAssoc(toks, kindTok + 1)
+                        if eqTok < stop && tokIs(src, toks, eqTok, "=") {
+                            hasValue = true
+                            valueFrom = nextSigAssoc(toks, eqTok + 1)
+                            nextI = eqTok + 1
                         }
                     }
+                } else if afterName < stop && tokIs(src, toks, afterName, "=") {
+                    kind = inferredAssocKind(src, toks[nameTok])
+                    if kind != 0 {
+                        hasValue = true
+                        valueFrom = nextSigAssoc(toks, afterName + 1)
+                        nextI = afterName + 1
+                    }
+                }
+                if kind != 0 {
+                    let eff: u64 = 0
+                    let prop: u32 = 0
+                    let errSym: u32 = 0
+                    if hasValue {
+                        let q = valueFrom
+                        if kind == ASSOC_KIND_ERROR {
+                            if q < stop && isNameKind(toks[q].kind) {
+                                errSym = toks[q].sym
+                            }
+                            let e = q
+                            while e < stop && toks[e].kind != .Newline {
+                                e += 1
+                            }
+                            nextI = e
+                        } else if q < stop && tokIs(src, toks, q, "{") {
+                            const innerClose = matchBraceAssoc(src, toks, q, stop)
+                            const innerStop = if innerClose < stop {
+                                innerClose
+                            } else {
+                                stop
+                            }
+                            let k = q + 1
+                            while k < innerStop {
+                                k = nextSigAssoc(toks, k)
+                                if k >= innerStop {
+                                    break
+                                }
+                                if tokIs(src, toks, k, ",") {
+                                    k += 1
+                                    continue
+                                }
+                                let before = k
+                                addConstraintAtom(src, toks, inout k, innerStop, kind, inout eff, inout prop)
+                                if k <= before {
+                                    k = before + 1
+                                }
+                            }
+                            nextI = if innerClose < stop {
+                                innerClose + 1
+                            } else {
+                                stop
+                            }
+                        } else if q < stop {
+                            addConstraintAtom(src, toks, inout q, stop, kind, inout eff, inout prop)
+                            nextI = q
+                        }
+                    }
+                    prog.assocOwner.push(ownerItem)
+                    prog.assocName.push(toks[nameTok].sym)
+                    prog.assocKind.push(kind)
+                    prog.assocEff.push(eff)
+                    prog.assocProp.push(prop)
+                    prog.assocHasValue.push(hasValue)
+                    prog.assocErrSym.push(errSym)
+                    added += 1
+                    if nextI <= i {
+                        i += 1
+                    } else {
+                        i = nextI
+                    }
+                    continue
                 }
             }
         }
@@ -517,6 +562,119 @@ func assocLookupDepth(
 export func looksLikeAssocEffectName(inout interner: Interner, sym: u32): bool {
     const n = interner.resolve(sym)
     return strEq(n, "Effects") || strEq(n, "Forbids")
+}
+
+export func looksLikeAssocErrorName(inout interner: Interner, sym: u32): bool {
+    return strEq(interner.resolve(sym), "Err")
+}
+
+export func assocKindFromName(inout interner: Interner, sym: u32): u8 {
+    const n = interner.resolve(sym)
+    if strEq(n, "Effects") {
+        return ASSOC_KIND_EFFECTS
+    }
+    if strEq(n, "Forbids") {
+        return ASSOC_KIND_FORBIDS
+    }
+    if strEq(n, "Err") {
+        return ASSOC_KIND_ERROR
+    }
+    return 0
+}
+
+// Canonical generic-argument slot for an associated kind on a poly
+// interface: generic type parameters come first, then Err, Effects,
+// Forbids in that fixed order regardless of declaration order.
+export func assocCanonicalSlot(kind: u8): i32 {
+    if kind == ASSOC_KIND_ERROR {
+        return 0
+    }
+    if kind == ASSOC_KIND_EFFECTS {
+        return 1
+    }
+    if kind == ASSOC_KIND_FORBIDS {
+        return 2
+    }
+    return -1
+}
+
+export func assocErrorSymOf(prog: SemaProgram, ctxItem: u32, nameSym: u32): u32 {
+    let ownerItem = ctxItem
+    if ownerItem != NONE_ITEM && ownerItem.toUsize() < prog.items.len() {
+        const ctxIt = prog.items.asSlice()[ownerItem.toUsize()]
+        if ctxIt.kind == HirItemKind.Func && ctxIt.ownerItemIdx != NONE_ITEM {
+            ownerItem = ctxIt.ownerItemIdx
+        }
+    }
+    const owners = prog.assocOwner.asSlice()
+    const names = prog.assocName.asSlice()
+    const kinds = prog.assocKind.asSlice()
+    const hasVals = prog.assocHasValue.asSlice()
+    const errSyms = prog.assocErrSym.asSlice()
+    for i in 0..owners.len {
+        if owners[i] == ownerItem && i < names.len && i < kinds.len && names[i] == nameSym && kinds[i] == ASSOC_KIND_ERROR {
+            if i < hasVals.len && hasVals[i] && i < errSyms.len {
+                return errSyms[i]
+            }
+        }
+    }
+    if ownerItem == NONE_ITEM || ownerItem.toUsize() >= prog.items.len() {
+        return 0
+    }
+    const modIdx = prog.items.asSlice()[ownerItem.toUsize()].modIdx
+    const cOwners = prog.conformOwner.asSlice()
+    const cIfaces = prog.conformIface.asSlice()
+    for i in 0..cOwners.len {
+        if cOwners[i] != ownerItem || i >= cIfaces.len {
+            continue
+        }
+        const ifaceItem = findAssocTypeItem(prog, modIdx, cIfaces[i])
+        if ifaceItem == NONE_ITEM {
+            continue
+        }
+        const s = assocErrorSymOf(prog, ifaceItem, nameSym)
+        if s != 0 {
+            return s
+        }
+    }
+    return 0
+}
+
+export func assocKindDeclared(prog: SemaProgram, ownerItem: u32, kind: u8): bool {
+    const owners = prog.assocOwner.asSlice()
+    const kinds = prog.assocKind.asSlice()
+    for i in 0..owners.len {
+        if owners[i] == ownerItem && i < kinds.len && kinds[i] == kind {
+            return true
+        }
+    }
+    return false
+}
+
+// Value mask of the owner's own associated declaration of `kind`
+// (only direct rows with a literal value; found=false when absent).
+export func assocDirectValue(prog: SemaProgram, ownerItem: u32, kind: u8): AssocMask {
+    const owners = prog.assocOwner.asSlice()
+    const kinds = prog.assocKind.asSlice()
+    const hasVals = prog.assocHasValue.asSlice()
+    for i in 0..owners.len {
+        if owners[i] == ownerItem && i < kinds.len && kinds[i] == kind {
+            if i < hasVals.len && hasVals[i] {
+                const e = if i < prog.assocEff.len() {
+                    prog.assocEff.asSlice()[i]
+                } else {
+                    0
+                }
+                const p = if i < prog.assocProp.len() {
+                    prog.assocProp.asSlice()[i]
+                } else {
+                    0
+                }
+                return AssocMask { eff: e, propBits: p, found: true }
+            }
+        }
+    }
+    return AssocMask { eff: 0, propBits: 0, found: false }
 }
 
 export func assocDeclExists(prog: SemaProgram, ownerItem: u32, nameSym: u32, kind: u8): bool {
