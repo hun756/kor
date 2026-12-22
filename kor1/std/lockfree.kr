@@ -1,0 +1,406 @@
+module std.lockfree
+
+import core.atomic { Atomic, Ordering, atomicFence }
+import core.intrinsics { trap }
+import std.list { List }
+import sys.pal { dealloc }
+import sys.sync { Thread }
+
+// =============================================================================
+// Sprint 80: lock-free building blocks in pure KOR over `core.atomic`.
+//
+//   Epoch / EpochGuard / EpochRetired   epoch-based reclamation (EBR)
+//   SpscRing<T, Cap>                    bounded SPSC ring (wait-free)
+//   MpmcQueue<T, Cap>                   bounded Vyukov MPMC ring
+//
+// Alpha contracts and non-goals:
+//   - One active `Epoch` domain per program. Slots are bound per thread
+//     through a single scalar `@thread_local`; a second concurrent domain is
+//     documented as unsupported (cooperative single-domain), not diagnosed.
+//   - `deferRetire<T>` accepts `Trivial`, movable, non-linear nodes only and
+//     reclaims them with eager structural deallocation. Type-erased
+//     destructor thunks are a non-goal; a nontrivial node is rejected with
+//     E0201 through the existing `staticAssert` evaluation.
+//   - Ring capacity must be a nonzero power of two; because `staticAssert`
+//     cannot evaluate arbitrary integer expressions, this is a deterministic
+//     runtime `trap()` (no new diagnostic code).
+//   - Operational methods are allocation-free and carry the exact
+//     `forbids { Blocking, Unbounded, Foreign }` contract; the convenience
+//     `push`/`pop` helpers spin with `Thread.yieldNow()` (`Suspend`) and are
+//     not part of that contract.
+//   - Ring storage is a fixed-capacity `List<T>` used through raw slot
+//     pointers; the list count stays zero so only the ring destructor drops
+//     the elements that were actually written.
+// =============================================================================
+
+export meta const EPOCH_MAX_SLOTS: usize = 64
+
+export meta const EPOCH_INACTIVE: u64 = 0xFFFFFFFFFFFFFFFF
+
+private meta const EPOCH_RETIRE_INIT_CAP: usize = 8
+
+private meta const MPMC_CAS_SPINS: usize = 8
+
+private func ringAssert<T>() {
+    staticAssert(!isPinned<T>(), "ring element must not be pinned")
+    staticAssert(!isLinear<T>(), "ring element must not be linear")
+}
+
+// Per-thread announced epoch slot ("slot + 1", 0 means unbound). Sprint 79
+// `@thread_local` is scalar, zero-initialized, per-thread and destructor-free.
+@thread_local
+private static mut TLS_EPOCH_SLOT_PLUS_ONE: u64 = 0
+
+// -----------------------------------------------------------------------------
+// Epoch-based reclamation.
+// -----------------------------------------------------------------------------
+
+export struct EpochRetired {
+    ptr: u8*
+    bytes: usize
+    align: usize
+    tagEpoch: u64
+}
+
+// Linear guard: forgetting to unpin is E0303 UnconsumedLinearResource.
+export linear class EpochGuard {
+    private slot: u32
+    private epoch: u64
+
+    export inout func slotId(): u32 => this.slot
+
+    export inout func pinnedEpoch(): u64 => this.epoch
+}
+
+export class Epoch {
+    private global: Atomic<u64>
+    private nextSlot: Atomic<u32>
+    private slots: List<Atomic<u64>>
+    private retired: List<EpochRetired>
+
+    export static func new(): Epoch uses { Alloc.Heap } {
+        let slots = List<Atomic<u64>>.withCapacity(EPOCH_MAX_SLOTS)
+        for _ in 0..EPOCH_MAX_SLOTS {
+            slots.pushMove(Atomic<u64>.new(EPOCH_INACTIVE))
+        }
+        return Epoch {
+            global: Atomic<u64>.new(0),
+            nextSlot: Atomic<u32>.new(0),
+            slots,
+            retired: List<EpochRetired>.withCapacity(EPOCH_RETIRE_INIT_CAP)
+        }
+    }
+
+    export static func pin(inout ep: Epoch): EpochGuard {
+        if TLS_EPOCH_SLOT_PLUS_ONE == 0 {
+            const slot = ep.nextSlot.fetchAdd(1, Ordering.AcqRel)
+            if slot >= EPOCH_MAX_SLOTS.toU32() {
+                trap()
+            }
+            TLS_EPOCH_SLOT_PLUS_ONE = slot.toU64() + 1
+        }
+        const slot = (TLS_EPOCH_SLOT_PLUS_ONE - 1).toU32()
+        loop {
+            const e1 = ep.global.load(Ordering.Acquire)
+            ep.slots.atMut(slot.toUsize()).store(e1, Ordering.Release)
+            atomicFence(Ordering.SeqCst)
+            const e2 = ep.global.load(Ordering.Acquire)
+            if e1 == e2 {
+                return EpochGuard { slot, epoch: e1 }
+            }
+            ep.slots.atMut(slot.toUsize()).store(EPOCH_INACTIVE, Ordering.Release)
+        }
+    }
+
+    export static func unpin(inout ep: Epoch, move g: EpochGuard) {
+        ep.slots.atMut(g.slot.toUsize()).store(EPOCH_INACTIVE, Ordering.Release)
+        consume(move g)
+    }
+
+    export static func deferRetire<T>(inout ep: Epoch, inout g: EpochGuard, move ptr: T*) uses { Alloc.Heap } {
+        staticAssert(!needsDrop<T>(), "Epoch.deferRetire requires a Trivial node")
+        staticAssert(!isPinned<T>(), "Epoch.deferRetire requires a movable node")
+        staticAssert(!isLinear<T>(), "Epoch.deferRetire requires a non-linear node")
+        const rawPtr: u8* = raw {
+            ptrCast<u8>(ptr)
+        }
+        ep.retired.push(EpochRetired {
+                ptr: rawPtr,
+                bytes: sizeOf<T>(),
+                align: alignOf<T>(),
+                tagEpoch: g.epoch
+            })
+    }
+
+    // Reclaims retired nodes strictly older than every active guard epoch.
+    // Readers that pin after this call observe the advanced global epoch, so
+    // future retirements always carry a higher tag.
+    export static func collect(inout ep: Epoch): usize {
+        let minActive: u64 = EPOCH_INACTIVE
+        for i in 0..EPOCH_MAX_SLOTS {
+            const v = ep.slots.atMut(i).load(Ordering.Acquire)
+            if v != EPOCH_INACTIVE && v < minActive {
+                minActive = v
+            }
+        }
+        if minActive == EPOCH_INACTIVE {
+            minActive = ep.global.load(Ordering.Acquire) + 1
+        }
+        const _advanced = ep.global.fetchAdd(1, Ordering.AcqRel)
+        let reclaimed: usize = 0
+        let keep: usize = 0
+        const total = ep.retired.len()
+        let read: usize = 0
+        while read < total {
+            if const e = ep.retired.get(read) {
+                if e.tagEpoch >= minActive {
+                    const _stored = ep.retired.set(keep, e)
+                    keep += 1
+                } else {
+                    deallocRetired(e)
+                    reclaimed += 1
+                }
+            }
+            read += 1
+        }
+        ep.retired.truncate(keep)
+        return reclaimed
+    }
+
+    export static func epochOf(inout ep: Epoch): u64 =>
+    ep.global.load(Ordering.Acquire)
+
+    export static func activeReaders(inout ep: Epoch): usize {
+        let count: usize = 0
+        for i in 0..EPOCH_MAX_SLOTS {
+            if ep.slots.atMut(i).load(Ordering.Acquire) != EPOCH_INACTIVE {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    export move func free() uses { Alloc.Heap } {
+        (move this.slots).free()
+        (move this.retired).free()
+    }
+}
+
+// Eager structural release of a retired Trivial node through the PAL's pure
+// deallocator (no destructor thunk, documented alpha limit).
+private func deallocRetired(e: EpochRetired) {
+    dealloc(e.ptr, e.bytes, e.align)
+}
+
+// -----------------------------------------------------------------------------
+// SPSC ring: one producer owns `tail`, one consumer owns `head`; monotonic
+// u64 indices make the FIFO order wrap-safe without a CAS loop.
+// -----------------------------------------------------------------------------
+
+export class SpscRing<T, meta const Cap: usize> {
+    private buf: List<T>
+    private head: Atomic<u64>
+    private tail: Atomic<u64>
+
+    export static func new(): SpscRing<T, Cap> uses { Alloc.Heap } {
+        ringAssert<T>()
+        if Cap == 0 || (Cap & (Cap - 1)) != 0 {
+            trap()
+        }
+        return SpscRing<T, Cap> {
+            buf: List<T>.withCapacity(Cap),
+            head: Atomic<u64>.new(0),
+            tail: Atomic<u64>.new(0)
+        }
+    }
+
+    private func indexOf(pos: u64): usize => (pos & (Cap - 1).toU64()).toUsize()
+
+    export inout func tryPush(v: T): bool forbids { Blocking, Unbounded, Foreign } {
+        const t = this.tail.load(Ordering.Relaxed)
+        const h = this.head.load(Ordering.Acquire)
+        const capValue: u64 = Cap as u64
+        if t - h == capValue {
+            return false
+        }
+        raw {
+            ptrWrite(ptrAdd(this.buf.bufPtr(), this.indexOf(t)), v)
+        }
+        this.tail.store(t + 1, Ordering.Release)
+        return true
+    }
+
+    export inout func tryPop(): T?forbids { Blocking, Unbounded, Foreign } {
+        const h = this.head.load(Ordering.Relaxed)
+        const t = this.tail.load(Ordering.Acquire)
+        if h == t {
+            return null
+        }
+        const v = raw {
+            ptrRead(ptrAdd(this.buf.bufPtr(), this.indexOf(h)))
+        }
+        this.head.store(h + 1, Ordering.Release)
+        return v
+    }
+
+    export func len(): usize forbids { Blocking, Unbounded, Foreign } {
+        const t = this.tail.load(Ordering.Acquire)
+        const h = this.head.load(Ordering.Acquire)
+        const n = t - h
+        const capValue: u64 = Cap as u64
+        if n > capValue {
+            return Cap
+        }
+        return n.toUsize()
+    }
+
+    export func isEmpty(): bool forbids { Blocking, Unbounded, Foreign } =>
+    this.head.load(Ordering.Acquire) == this.tail.load(Ordering.Acquire)
+
+    export func isFull(): bool forbids { Blocking, Unbounded, Foreign } =>
+    this.tail.load(Ordering.Acquire) - this.head.load(Ordering.Acquire) == (Cap as u64)
+
+    export func capacity(): usize forbids { Blocking, Unbounded, Foreign } => Cap
+
+    destroy {
+        const h = this.head.load(Ordering.Relaxed)
+        const t = this.tail.load(Ordering.Relaxed)
+        if needsDrop<T>() {
+            let pos = h
+            while pos < t {
+                raw {
+                    dropInPlace<T>(ptrAdd(this.buf.bufPtr(), this.indexOf(pos)))
+                }
+                pos += 1
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Bounded MPMC queue (Vyukov sequence ring): per-slot sequence numbers publish
+// data; enqueue/dequeue tickets are claimed with compare-exchange.
+// -----------------------------------------------------------------------------
+
+export class MpmcQueue<T, meta const Cap: usize> {
+    private buf: List<T>
+    private seq: List<Atomic<u64>>
+    private enqueue: Atomic<u64>
+    private dequeue: Atomic<u64>
+
+    export static func new(): MpmcQueue<T, Cap> uses { Alloc.Heap } {
+        ringAssert<T>()
+        if Cap == 0 || (Cap & (Cap - 1)) != 0 {
+            trap()
+        }
+        let seq = List<Atomic<u64>>.withCapacity(Cap)
+        for i in 0..Cap {
+            seq.pushMove(Atomic<u64>.new(i.toU64()))
+        }
+        return MpmcQueue<T, Cap> {
+            buf: List<T>.withCapacity(Cap),
+            seq,
+            enqueue: Atomic<u64>.new(0),
+            dequeue: Atomic<u64>.new(0)
+        }
+    }
+
+    private func indexOf(pos: u64): usize => (pos & (Cap - 1).toU64()).toUsize()
+
+    export inout func tryPush(v: T): bool forbids { Blocking, Unbounded, Foreign } {
+        let spins: usize = 0
+        while spins < MPMC_CAS_SPINS {
+            const pos = this.enqueue.load(Ordering.Relaxed)
+            const slot = this.indexOf(pos)
+            const s = this.seq.atMut(slot).load(Ordering.Acquire)
+            if s != pos {
+                return false
+            }
+            const prev = this.enqueue.compareExchange(pos, pos + 1, Ordering.AcqRel)
+            if prev == pos {
+                raw {
+                    ptrWrite(ptrAdd(this.buf.bufPtr(), slot), v)
+                }
+                this.seq.atMut(slot).store(pos + 1, Ordering.Release)
+                return true
+            }
+            spins += 1
+        }
+        return false
+    }
+
+    export inout func tryPop(): T?forbids { Blocking, Unbounded, Foreign } {
+        let spins: usize = 0
+        while spins < MPMC_CAS_SPINS {
+            const pos = this.dequeue.load(Ordering.Relaxed)
+            const slot = this.indexOf(pos)
+            const s = this.seq.atMut(slot).load(Ordering.Acquire)
+            if s != pos + 1 {
+                return null
+            }
+            const prev = this.dequeue.compareExchange(pos, pos + 1, Ordering.AcqRel)
+            if prev == pos {
+                const v = raw {
+                    ptrRead(ptrAdd(this.buf.bufPtr(), slot))
+                }
+                this.seq.atMut(slot).store(pos + (Cap as u64), Ordering.Release)
+                return v
+            }
+            spins += 1
+        }
+        return null
+    }
+
+    export func len(): usize forbids { Blocking, Unbounded, Foreign } {
+        const e = this.enqueue.load(Ordering.Acquire)
+        const d = this.dequeue.load(Ordering.Acquire)
+        const n = e - d
+        const capValue: u64 = Cap as u64
+        if n > capValue {
+            return Cap
+        }
+        return n.toUsize()
+    }
+
+    export func isEmpty(): bool forbids { Blocking, Unbounded, Foreign } =>
+    this.enqueue.load(Ordering.Acquire) == this.dequeue.load(Ordering.Acquire)
+
+    export func isFull(): bool forbids { Blocking, Unbounded, Foreign } =>
+    this.enqueue.load(Ordering.Acquire) - this.dequeue.load(Ordering.Acquire) == (Cap as u64)
+
+    export func capacity(): usize forbids { Blocking, Unbounded, Foreign } => Cap
+
+    // Convenience helpers: spin with a cooperative yield; not part of the
+    // allocation-free `forbids` contract above.
+    export inout func push(v: T) uses { Suspend } {
+        loop {
+            if this.tryPush(v) {
+                return
+            }
+            Thread.yieldNow()
+        }
+    }
+
+    export inout func pop(): T?uses { Suspend } {
+        loop {
+            if const got = this.tryPop() {
+                return got
+            }
+            Thread.yieldNow()
+        }
+    }
+
+    destroy {
+        const d = this.dequeue.load(Ordering.Relaxed)
+        const e = this.enqueue.load(Ordering.Relaxed)
+        if needsDrop<T>() {
+            let pos = d
+            while pos < e {
+                raw {
+                    dropInPlace<T>(ptrAdd(this.buf.bufPtr(), this.indexOf(pos)))
+                }
+                pos += 1
+            }
+        }
+    }
+}
