@@ -1,0 +1,112 @@
+// #expect_result(42)
+module main
+
+import core.atomic { Atomic, Ordering }
+import std.sharded_map { ShardedMap }
+import sys.sync { CancelErr, Thread }
+
+// Sprint 80 (WT-D): ShardedMap is a lock-sharded map (one Mutex per
+// shard, never two held at once). Four workers claim disjoint key
+// ranges through one shared atomic cursor, insert/get, and the main
+// thread verifies exact len/sum afterwards. Proves the Send/Share
+// structural rules and single-lock operation shape.
+
+meta const SHARDS: usize = 4
+meta const PER_SHARD: usize = 8
+meta const WORKERS: usize = 4
+meta const PER_WORKER: usize = PER_SHARD
+meta const TOTAL: usize = PER_WORKER * WORKERS
+meta const EXPECTED_SUM: i64 = 992
+
+export class MapShared {
+    export m: ShardedMap<u64, i64>
+    export next: Atomic<u64>
+}
+
+func worker(inout shared: MapShared) uses { Thread, Alloc.Heap, Suspend, Lock } {
+    const base = shared.next.fetchAdd(PER_WORKER.toU64(), Ordering.Relaxed)
+    for i in 0..PER_WORKER {
+        const key = base + i.toU64()
+        const inserted = shared.m.insert(key, key.toI64() * 2) catch (e) => switch e {
+            CancelErr => false
+        }
+        if !inserted {
+            return
+        }
+        const got = shared.m.get(key) catch (e) => switch e {
+            CancelErr => -1
+        }
+        if const v = got {
+            if v != key.toI64() * 2 {
+                return
+            }
+        } else {
+            return
+        }
+    }
+}
+
+export func main(): i32 uses { Thread, Alloc.Heap, Suspend, Lock } {
+    let shared = MapShared {
+        m: ShardedMap<u64, i64>.withCapacity(SHARDS, PER_SHARD),
+        next: Atomic<u64>.new(0)
+    }
+    let h0 = Thread.spawn(worker, shared)
+    let h1 = Thread.spawn(worker, shared)
+    let h2 = Thread.spawn(worker, shared)
+    let h3 = Thread.spawn(worker, shared)
+    if !(move h0).join() {
+        return -1
+    }
+    if !(move h1).join() {
+        return -2
+    }
+    if !(move h2).join() {
+        return -3
+    }
+    if !(move h3).join() {
+        return -4
+    }
+    const n = shared.m.len() catch (e) => switch e {
+        CancelErr => 0
+    }
+    if n != TOTAL {
+        return -5
+    }
+    let sum: i64 = 0
+    for k in 0..TOTAL {
+        const got = shared.m.get(k.toU64()) catch (e) => switch e {
+            CancelErr => -1
+        }
+        if const v = got {
+            sum += v
+        } else {
+            return -6
+        }
+    }
+    if sum != EXPECTED_SUM {
+        return -7
+    }
+    const present = shared.m.contains(0) catch (e) => switch e {
+        CancelErr => false
+    }
+    if !present {
+        return -8
+    }
+    if shared.m.shardOf(5) >= SHARDS {
+        return -9
+    }
+    const removed = shared.m.remove(0) catch (e) => switch e {
+        CancelErr => false
+    }
+    if !removed {
+        return -10
+    }
+    const after = shared.m.len() catch (e) => switch e {
+        CancelErr => 0
+    }
+    if after != TOTAL - 1 {
+        return -11
+    }
+    return 42
+}

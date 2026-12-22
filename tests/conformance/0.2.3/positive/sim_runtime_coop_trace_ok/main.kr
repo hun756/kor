@@ -1,0 +1,78 @@
+// #target(sim)
+// #expect_result(42)
+module main
+
+import std.sim { SimRuntime }
+import std.lockfree { MpmcQueue, SpscRing }
+import std.io { print, println }
+import std.fmt { FMT_HEX_LOW, FmtSpec, FixedWriter, makeSpec, writeU64 }
+
+// Sprint 80 (WT-D): cooperative scheduling over the virtual clock. Three
+// synthetic tasks (different work, different sleeps) are stepped one at a
+// time; every step drives a real SpscRing/MpmcQueue roundtrip and records
+// its result in the PAL trace. Same seed reproduces the trace hash, a new
+// seed diverges, and the final report accounts for all tasks.
+//
+// The `SIMTRACE <hex>` line is diagnostic: the exact literal gate is
+// pinned once WT-C lands `std.sim`/`sys/pal/sim.kr` (this worktree cannot
+// produce the hash yet), then it becomes `// #expect_stdout("SIMTRACE <hex>")`.
+
+meta const SEED: u64 = 0x1234
+meta const NO_TASK: u64 = 0xFFFFFFFF
+meta const MAX_STEPS: u64 = 100
+meta const TASKS: u64 = 3
+meta const RING_CAP: usize = 4
+
+func runOnce(seed: u64): u64 uses { Alloc.Heap } {
+    let rt = SimRuntime.seeded(seed)
+    rt.spawnWork(3, 2)
+    rt.spawnWork(2, 5)
+    rt.spawnWork(4, 0)
+    let ring = SpscRing<u64, RING_CAP>.new()
+    let queue = MpmcQueue<u64, RING_CAP>.new()
+    loop {
+        const id = rt.stepOnce()
+        if id == NO_TASK {
+            break
+        }
+        const _ = ring.tryPush(id)
+        if const popped = ring.tryPop() {
+            const _ = rt.record(id, popped)
+        }
+        const _ = queue.tryPush(id)
+        if const queued = queue.tryPop() {
+            const _ = rt.record(queued, 1)
+        }
+    }
+    const rep = rt.run(MAX_STEPS)
+    if rep.completedTasks != TASKS || rep.timedOut {
+        return 0
+    }
+    return rt.traceHash()
+}
+
+func printHex(v: u64) uses { Io.Console } {
+    let fw = FixedWriter.new()
+    const spec: FmtSpec = makeSpec(FMT_HEX_LOW, 0, 0, b'0', -1)
+    writeU64(inout fw, v, spec)
+    print(fw.asStr())
+}
+
+export func main(): i32 uses { Alloc.Heap, Io.Console } {
+    const h1 = runOnce(SEED)
+    if h1 == 0 {
+        return -1
+    }
+    const h2 = runOnce(SEED)
+    if h2 != h1 {
+        return -2
+    }
+    const h3 = runOnce(SEED + 1)
+    if h3 == h1 {
+        return -3
+    }
+    print("SIMTRACE ")
+    printHex(h1)
+    println("")
+    return 42
+}
