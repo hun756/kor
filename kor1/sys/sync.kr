@@ -123,6 +123,26 @@ export class Mutex<T> {
         trap()
     }
 
+    // Manual single-lock API (Sprint 80): exclusive borrow without a
+    // callback, for callers whose generic work cannot ride the current
+    // closure monomorphisation limit. `lock` acquires exactly one mutex
+    // (`Suspend + Lock`, the same contract as `withLock`); `borrow` yields
+    // the protected value and must only be called while the lock is held;
+    // `unlock` releases it. Callers must not suspend, block, call foreign
+    // code or take another lock between lock and unlock, and must unlock on
+    // every path (there is no guard object in KOR-1).
+    export inout func lock() uses { Suspend, Lock } {
+        mutexLock(PalHandle { rawId: this.handle })
+    }
+
+    export pure func unlock() {
+        mutexUnlock(PalHandle { rawId: this.handle })
+    }
+
+    export inout func borrow(): yield inout T {
+        yield inout this.value
+    }
+
     destroy {
         mutexDestroy(PalHandle { rawId: this.handle })
     }
@@ -380,9 +400,22 @@ export class TaskScope {
 // `countAtom`/`closedAtom` mirror the locked ring state so `len()` and
 // `isClosed()` are wait-free approximate snapshots; ring contents and
 // index updates remain serialized by the mutex.
+//
+// Sprint 80: `bounded(0)` is now a rendezvous channel (one handshake
+// cell) instead of being clamped to 1; `rendezvous()` spells it
+// explicitly. `sendCancelable`/`recvCancelable` take an explicit
+// `CancelToken` and report `CancelErr` through the error channel.
+// There is no ambient TLS token in KOR-1: spawned workers do not
+// inherit caller TLS, so the token travels as an ordinary parameter.
 // ------------------------------------------------------------------
 
-meta const CHANNEL_MIN_CAP: usize = 1
+meta const RENDEZVOUS_CAP: usize = 0
+
+func elemSizeOf<T>(): usize => if sizeOf<T>() == 0 {
+    1
+} else {
+    sizeOf<T>()
+}
 
 export class Channel<T> {
     private lockHandle: u64
@@ -391,38 +424,44 @@ export class Channel<T> {
     private countAtom: Atomic<usize>
     private cap: usize
     private closedAtom: Atomic<u8>
+    // Rendezvous handshake state (cap == 0): a single raw cell plus
+    // presence flags, all serialized by the same internal mutex.
+    private slot: T*
+    private senderPresent: bool
+    private receiverPresent: bool
+    private handoffSeq: u64
 
-    // Legacy infallible constructor: zero capacity clamps to 1 and any
-    // checked failure (bad layout, allocation, PAL mutex) traps.
+    // Infallible constructor: cap == 0 is rendezvous, cap >= 1 is the
+    // bounded ring, and any checked failure traps.
     export static func bounded(cap: usize): Channel<T> uses { Alloc.Heap } {
-        const wantCap: usize = if cap == 0 {
-            CHANNEL_MIN_CAP
+        return Channel<T>.boundedChecked(cap) catch (e) => trapSyncErr(e)
+    }
+
+    // Explicit rendezvous spelling: bounded(0).
+    export static func rendezvous(): Channel<T> uses { Alloc.Heap } {
+        return Channel<T>.boundedChecked(RENDEZVOUS_CAP) catch (e) => trapSyncErr(e)
+    }
+
+    // Fallible constructor: byte-layout overflow is InvalidCapacity,
+    // allocation failure is OutOfMemory, and PAL mutex creation failure
+    // releases the buffer before reporting InitFailed. ZST elements
+    // allocate one byte per slot so alloc/dealloc match.
+    export static func boundedChecked(cap: usize): Channel<T> ! SyncErr uses { Alloc.Heap } {
+        const elemSize = elemSizeOf<T>()
+        const slots: usize = if cap == 0 {
+            1
         } else {
             cap
         }
-        return Channel<T>.boundedChecked(wantCap) catch (e) => trapSyncErr(e)
-    }
-
-    // Fallible constructor: zero capacity and byte-layout overflow are
-    // InvalidCapacity, allocation failure is OutOfMemory, and PAL mutex
-    // creation failure releases the buffer before reporting InitFailed.
-    // ZST elements allocate one byte per slot so alloc/dealloc match.
-    export static func boundedChecked(cap: usize): Channel<T> ! SyncErr uses { Alloc.Heap } {
-        if cap == 0 {
+        if slots > USIZE_MAX / elemSize {
             throw SyncErr.InvalidCapacity
         }
-        const elemSize: usize = if sizeOf<T>() == 0 {
-            1
-        } else {
-            sizeOf<T>()
+        const bytes = slots * elemSize
+        let cellRaw: u8* = raw {
+            ptrNull<u8>()
         }
-        if cap > USIZE_MAX / elemSize {
-            throw SyncErr.InvalidCapacity
-        }
-        const bytes = cap * elemSize
-        let bufRaw: u8* = raw { ptrNull<u8>() }
         if const got = alloc(bytes, alignOf<T>()) {
-            bufRaw = got
+            cellRaw = got
         } else {
             throw SyncErr.OutOfMemory
         }
@@ -432,19 +471,23 @@ export class Channel<T> {
             PalHandle.invalid()
         }
         if mtxFailed {
-            dealloc(bufRaw, bytes, alignOf<T>())
+            dealloc(cellRaw, bytes, alignOf<T>())
             throw SyncErr.InitFailed
         }
-        const buf = raw {
-            ptrCast<T>(bufRaw)
+        const cell = raw {
+            ptrCast<T>(cellRaw)
         }
         return Channel<T> {
             lockHandle: mtx.rawId,
-            buf,
+            buf: if cap == 0 { raw { ptrNull<T>() } } else { cell },
             head: 0,
             countAtom: Atomic<usize>.new(0),
             cap,
-            closedAtom: Atomic<u8>.new(0)
+            closedAtom: Atomic<u8>.new(0),
+            slot: if cap == 0 { cell } else { raw { ptrNull<T>() } },
+            senderPresent: false,
+            receiverPresent: false,
+            handoffSeq: 0
         }
     }
 
@@ -456,7 +499,11 @@ export class Channel<T> {
         mutexUnlock(PalHandle { rawId: this.lockHandle })
     }
 
+    // Bounded ring only: one producer-side slot write.
     export inout func trySend(v: T): bool {
+        if this.cap == 0 {
+            return this.trySendRendezvous(v)
+        }
         this.acquire()
         const count = this.countAtom.load(Ordering.Relaxed)
         if this.closedAtom.load(Ordering.Relaxed) != 0 || count >= this.cap {
@@ -478,9 +525,43 @@ export class Channel<T> {
         return true
     }
 
+    // Rendezvous send: succeeds only when a receiver is already parked.
+    inout func trySendRendezvous(v: T): bool {
+        this.acquire()
+        if this.closedAtom.load(Ordering.Relaxed) != 0 || this.senderPresent || !this.receiverPresent {
+            this.release()
+            return false
+        }
+        raw {
+            ptrWrite(this.slot, v)
+        }
+        this.senderPresent = true
+        this.receiverPresent = false
+        this.release()
+        return true
+    }
+
     // Checked send: null means accepted; Full/Closed return the moved
     // item back so a rejected value is never silently lost.
     export inout func trySendChecked(move item: T): SendErr<T>? {
+        if this.cap == 0 {
+            this.acquire()
+            if this.closedAtom.load(Ordering.Relaxed) != 0 {
+                this.release()
+                return SendErr<T> { kind: SendErrKind.Closed, item: move item }
+            }
+            if this.senderPresent || !this.receiverPresent {
+                this.release()
+                return SendErr<T> { kind: SendErrKind.Full, item: move item }
+            }
+            raw {
+                ptrWrite(this.slot, move item)
+            }
+            this.senderPresent = true
+            this.receiverPresent = false
+            this.release()
+            return null
+        }
         this.acquire()
         const count = this.countAtom.load(Ordering.Relaxed)
         if this.closedAtom.load(Ordering.Relaxed) != 0 {
@@ -506,6 +587,10 @@ export class Channel<T> {
     }
 
     export inout func send(v: T) uses { Spawn, Suspend } {
+        if this.cap == 0 {
+            this.sendRendezvous(v)
+            return
+        }
         loop {
             if this.trySend(v) {
                 return
@@ -517,7 +602,102 @@ export class Channel<T> {
         }
     }
 
+    export inout func sendCancelable(in token: CancelToken, v: T): void ! CancelErr uses { Spawn, Suspend } {
+        if this.cap == 0 {
+            try this.sendRendezvousCancelable(in token, v)
+            return
+        }
+        loop {
+            try token.check()
+            if this.trySend(v) {
+                return
+            }
+            if this.isClosed() {
+                return
+            }
+            Thread.yieldNow()
+        }
+    }
+
+    // Publishes at most one value, then waits for the receiver (or close)
+    // without further cancellation points: a CancelErr never loses a
+    // message that was already handed over.
+    inout func sendRendezvous(v: T) uses { Spawn, Suspend } {
+        this.acquire()
+        while this.senderPresent && this.closedAtom.load(Ordering.Relaxed) == 0 {
+            this.release()
+            Thread.yieldNow()
+            this.acquire()
+        }
+        if this.closedAtom.load(Ordering.Relaxed) != 0 {
+            this.release()
+            return
+        }
+        raw {
+            ptrWrite(this.slot, v)
+        }
+        this.senderPresent = true
+        const seq = this.handoffSeq
+        this.release()
+        loop {
+            this.acquire()
+            const consumed = this.handoffSeq != seq
+            const closed = this.closedAtom.load(Ordering.Relaxed) != 0
+            this.release()
+            if consumed || closed {
+                return
+            }
+            Thread.yieldNow()
+        }
+    }
+
+    inout func sendRendezvousCancelable(in token: CancelToken, v: T): void ! CancelErr uses { Spawn, Suspend } {
+        this.acquire()
+        while this.senderPresent && this.closedAtom.load(Ordering.Relaxed) == 0 {
+            this.release()
+            try token.check()
+            Thread.yieldNow()
+            this.acquire()
+        }
+        if this.closedAtom.load(Ordering.Relaxed) != 0 {
+            this.release()
+            return
+        }
+        // Last cancellation point before the value is published.
+        try token.check()
+        raw {
+            ptrWrite(this.slot, v)
+        }
+        this.senderPresent = true
+        const seq = this.handoffSeq
+        this.release()
+        loop {
+            this.acquire()
+            const consumed = this.handoffSeq != seq
+            const closed = this.closedAtom.load(Ordering.Relaxed) != 0
+            this.release()
+            if consumed || closed {
+                return
+            }
+            Thread.yieldNow()
+        }
+    }
+
     export inout func tryRecv(): T? {
+        if this.cap == 0 {
+            this.acquire()
+            if this.senderPresent {
+                const v = raw {
+                    ptrRead(this.slot)
+                }
+                this.senderPresent = false
+                this.handoffSeq += 1
+                this.release()
+                return v
+            }
+            this.release()
+            return null
+        }
         this.acquire()
         const count = this.countAtom.load(Ordering.Relaxed)
         if count == 0 {
@@ -542,6 +722,24 @@ export class Channel<T> {
     // Checked receive: drains buffered items before reporting Closed and
     // distinguishes an empty open channel (Empty) from a closed one.
     export inout func tryRecvChecked(): T ! RecvErr {
+        if this.cap == 0 {
+            this.acquire()
+            if this.senderPresent {
+                const v = raw {
+                    ptrRead(this.slot)
+                }
+                this.senderPresent = false
+                this.handoffSeq += 1
+                this.release()
+                return v
+            }
+            const closed = this.closedAtom.load(Ordering.Relaxed) != 0
+            this.release()
+            if closed {
+                throw RecvErr.Closed
+            }
+            throw RecvErr.Empty
+        }
         this.acquire()
         const count = this.countAtom.load(Ordering.Relaxed)
         if count == 0 {
@@ -568,6 +766,9 @@ export class Channel<T> {
     }
 
     export inout func recv(): T?uses { Spawn, Suspend } {
+        if this.cap == 0 {
+            return this.recvRendezvous()
+        }
         loop {
             if const got = this.tryRecv() {
                 return got
@@ -575,6 +776,69 @@ export class Channel<T> {
             if this.isClosed() {
                 return this.tryRecv()
             }
+            Thread.yieldNow()
+        }
+    }
+
+    export inout func recvCancelable(in token: CancelToken): T? ! CancelErr uses { Spawn, Suspend } {
+        if this.cap == 0 {
+            return try this.recvRendezvousCancelable(in token)
+        }
+        loop {
+            try token.check()
+            if const got = this.tryRecv() {
+                return got
+            }
+            if this.isClosed() {
+                return this.tryRecv()
+            }
+            Thread.yieldNow()
+        }
+    }
+
+    inout func recvRendezvous(): T?uses { Spawn, Suspend } {
+        loop {
+            this.acquire()
+            if this.senderPresent {
+                const v = raw {
+                    ptrRead(this.slot)
+                }
+                this.senderPresent = false
+                this.receiverPresent = false
+                this.handoffSeq += 1
+                this.release()
+                return v
+            }
+            if this.closedAtom.load(Ordering.Relaxed) != 0 {
+                this.release()
+                return null
+            }
+            this.receiverPresent = true
+            this.release()
+            Thread.yieldNow()
+        }
+    }
+
+    inout func recvRendezvousCancelable(in token: CancelToken): T? ! CancelErr uses { Spawn, Suspend } {
+        loop {
+            try token.check()
+            this.acquire()
+            if this.senderPresent {
+                const v = raw {
+                    ptrRead(this.slot)
+                }
+                this.senderPresent = false
+                this.receiverPresent = false
+                this.handoffSeq += 1
+                this.release()
+                return v
+            }
+            if this.closedAtom.load(Ordering.Relaxed) != 0 {
+                this.release()
+                return null
+            }
+            this.receiverPresent = true
+            this.release()
             Thread.yieldNow()
         }
     }
@@ -591,13 +855,31 @@ export class Channel<T> {
 
     // Approximate wait-free snapshot: may observe a concurrent send or
     // recv in flight, but never blocks or races with the ring indices.
+    // Rendezvous channels report 0 (the handshake itself is the signal).
     export func len(): usize {
+        if this.cap == 0 {
+            return 0
+        }
         return this.countAtom.load(Ordering.Acquire)
     }
 
     export func capacity(): usize => this.cap
 
     destroy {
+        if this.cap == 0 {
+            if needsDrop<T>() && this.senderPresent {
+                raw {
+                    dropInPlace<T>(this.slot)
+                }
+            }
+            mutexDestroy(PalHandle { rawId: this.lockHandle })
+            if this.slot != raw { ptrNull<T>() } {
+                dealloc(raw { ptrCast<u8>(this.slot) }, elemSizeOf<T>(), alignOf<T>())
+                this.slot = raw { ptrNull<T>() }
+            }
+            this.senderPresent = false
+            return
+        }
         const live = this.countAtom.load(Ordering.Relaxed)
         if needsDrop<T>() && live > 0 {
             let i: usize = live
@@ -614,16 +896,7 @@ export class Channel<T> {
         }
         mutexDestroy(PalHandle { rawId: this.lockHandle })
         if this.cap > 0 && this.buf != raw { ptrNull<T>() } {
-            const elemSize: usize = if sizeOf<T>() == 0 {
-                1
-            } else {
-                sizeOf<T>()
-            }
-            dealloc(
-                raw { ptrCast<u8>(this.buf) },
-                this.cap * elemSize,
-                alignOf<T>()
-            )
+            dealloc(raw { ptrCast<u8>(this.buf) }, this.cap * elemSizeOf<T>(), alignOf<T>())
             this.cap = 0
         }
     }
