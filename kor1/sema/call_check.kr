@@ -55,10 +55,10 @@ import sema.bctx_preds {
     syncOwnerIs
 }
 import sema.check_top { resolveTypeRefNode }
-import sema.scan { tokText }
+import sema.scan { tokText, MetaEval, intLitU32 }
 import sema.scan_spec { pushTypeSpec }
 import sema.model { ParamMode, SemaProgram, fxCallKey, isAnyIface, isSubclassOf, ownerSpanOf }
-import sema.check_extra { resolveTypeRefSpecForItem }
+import sema.check_extra { resolveTypeRefSpecForItem, evalStoredExpr }
 import sema.ty {
     ARRAY_LEN_PARAM,
     TY_NONE,
@@ -542,6 +542,13 @@ export func walkCallNode(
                         (move carryF).free()
                     }
                     carryF.push(0)
+                    // Literal values of the explicit arguments, parallel to
+                    // callGenArgs: bare integer arguments resolve to TY_UNKNOWN
+                    // in resolveAssertTyCursor, but `where` needs their value.
+                    let callGenVals = List<i64>.new()
+                    defer {
+                        (move callGenVals).free()
+                    }
                     while true {
                         if carryF.asSlice()[0] > 0 {
                             let _ = carryF.set(0, carryF.asSlice()[0] - 1)
@@ -564,6 +571,13 @@ export func walkCallNode(
                         }
                         const atyF = resolveAssertTyCursor(inout prog, inout interner, inout c, inout posF, inout carryF, parseEndF)
                         callGenArgs.push(atyF)
+                        let litValF: i64 = 0
+                        const segStartF: usize = ppF
+                        const segEndF: usize = posF.asSlice()[0]
+                        if segEndF == segStartF + 1 && segStartF < c.toks.len && c.toks[segStartF].kind == .IntLit {
+                            litValF = intLitU32(c.src, c.toks, segStartF).toI64()
+                        }
+                        callGenVals.push(litValF)
                         if carryF.asSlice()[0] > 0 {
                             let _ = carryF.set(0, carryF.asSlice()[0] - 1)
                             break
@@ -600,6 +614,64 @@ export func walkCallNode(
                             },
                             at
                         )
+                        // Wave 3B (WP5 follow-up): the where clause of the
+                        // callee is checked at the call site with the actual
+                        // type/meta arguments substituted. Symbolic arguments
+                        // defer to monomorphization.
+                        if itemIdx.toUsize() < prog.items.len() {
+                            const cwi = prog.items.asSlice()[itemIdx.toUsize()]
+                            if cwi.whereTokEnd > cwi.whereTokStart && callGenArgs.len() >= cwi.genericCount {
+                                let allConcrete = true
+                                for giC in 0..cwi.genericCount {
+                                    const aC = callGenArgs.asSlice()[giC]
+                                    if prog.pool.get(aC).kind == .TypeParam {
+                                        allConcrete = false
+                                    }
+                                }
+                                if allConcrete {
+                                    const scC = prog.evalScopeSyms.len()
+                                    for giC in 0..cwi.genericCount {
+                                        const flatC = cwi.genericStart + giC
+                                        if flatC >= prog.genericParams.len() {
+                                            break
+                                        }
+                                        const argC = callGenArgs.asSlice()[giC]
+                                        let vC: i64 = 0
+                                        if argC != TY_NONE && argC != TY_UNKNOWN {
+                                            const ndC = prog.pool.get(argC)
+                                            if ndC.kind == .ConstIntArg {
+                                                vC = ndC.data.toI64()
+                                            }
+                                        }
+                                        if vC == 0 && giC < callGenVals.len() {
+                                            vC = callGenVals.asSlice()[giC]
+                                        }
+                                        prog.evalScopeSyms.push(prog.genericParams.asSlice()[flatC])
+                                        prog.evalScopeVals.push(vC)
+                                        prog.evalScopeTys.push(argC)
+                                    }
+                                    const savedModC = prog.evalModIdx
+                                    prog.evalModIdx = cwi.modIdx
+                                    let stC = MetaEval {
+                                        ok: true,
+                                        divZero: false,
+                                        evalErr: false,
+                                        boolResult: false,
+                                        nonBool: false
+                                    }
+                                    const vC = evalStoredExpr(inout prog, inout interner, cwi.whereTokStart, cwi.whereTokEnd, inout stC)
+                                    prog.evalModIdx = savedModC
+                                    prog.evalScopeSyms.truncate(scC)
+                                    prog.evalScopeVals.truncate(scC)
+                                    prog.evalScopeTys.truncate(scC)
+                                    if !stC.ok || stC.divZero || stC.evalErr {
+                                        emitTok(inout c, .NonConstantMetaExpr, cwi.nameSym, at)
+                                    } else if stC.nonBool || !stC.boolResult || vC == 0 {
+                                        emitTok(inout c, .UnsatisfiedWhereConstraint, cwi.nameSym, at)
+                                    }
+                                }
+                            }
+                        }
                         prog.instOwners.push(itemIdx)
                         prog.instKinds.push(1)
                         prog.instArgStart.push(prog.instArgs.len())
