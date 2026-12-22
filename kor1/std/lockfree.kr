@@ -9,7 +9,7 @@ import sys.sync { Thread }
 // =============================================================================
 // Sprint 80: lock-free building blocks in pure KOR over `core.atomic`.
 //
-//   Epoch / EpochGuard / EpochRetired   epoch-based reclamation (EBR)
+//   Epoch / EpochGuard                  epoch-based reclamation (EBR)
 //   SpscRing<T, Cap>                    bounded SPSC ring (wait-free)
 //   MpmcQueue<T, Cap>                   bounded Vyukov MPMC ring
 //
@@ -41,11 +41,6 @@ private meta const EPOCH_RETIRE_INIT_CAP: usize = 8
 
 private meta const MPMC_CAS_SPINS: usize = 8
 
-private func ringAssert<T>() {
-    staticAssert(!isPinned<T>(), "ring element must not be pinned")
-    staticAssert(!isLinear<T>(), "ring element must not be linear")
-}
-
 // Per-thread announced epoch slot ("slot + 1", 0 means unbound). Sprint 79
 // `@thread_local` is scalar, zero-initialized, per-thread and destructor-free.
 @thread_local
@@ -54,13 +49,6 @@ private static mut TLS_EPOCH_SLOT_PLUS_ONE: u64 = 0
 // -----------------------------------------------------------------------------
 // Epoch-based reclamation.
 // -----------------------------------------------------------------------------
-
-export struct EpochRetired {
-    ptr: u8*
-    bytes: usize
-    align: usize
-    tagEpoch: u64
-}
 
 // Linear guard: forgetting to unpin is E0303 UnconsumedLinearResource.
 export linear class EpochGuard {
@@ -76,7 +64,12 @@ export class Epoch {
     private global: Atomic<u64>
     private nextSlot: Atomic<u32>
     private slots: List<Atomic<u64>>
-    private retired: List<EpochRetired>
+    // Retired nodes are tracked field-wise in parallel scalar lists: only
+    // scalars cross the generic List ABI, never an aggregate entry value.
+    private retiredPtrs: List<u8*>
+    private retiredBytes: List<usize>
+    private retiredAligns: List<usize>
+    private retiredTags: List<u64>
 
     export static func new(): Epoch uses { Alloc.Heap } {
         let slots = List<Atomic<u64>>.withCapacity(EPOCH_MAX_SLOTS)
@@ -87,7 +80,10 @@ export class Epoch {
             global: Atomic<u64>.new(0),
             nextSlot: Atomic<u32>.new(0),
             slots,
-            retired: List<EpochRetired>.withCapacity(EPOCH_RETIRE_INIT_CAP)
+            retiredPtrs: List<u8*>.withCapacity(EPOCH_RETIRE_INIT_CAP),
+            retiredBytes: List<usize>.withCapacity(EPOCH_RETIRE_INIT_CAP),
+            retiredAligns: List<usize>.withCapacity(EPOCH_RETIRE_INIT_CAP),
+            retiredTags: List<u64>.withCapacity(EPOCH_RETIRE_INIT_CAP)
         }
     }
 
@@ -124,12 +120,10 @@ export class Epoch {
         const rawPtr: u8* = raw {
             ptrCast<u8>(ptr)
         }
-        ep.retired.push(EpochRetired {
-                ptr: rawPtr,
-                bytes: sizeOf<T>(),
-                align: alignOf<T>(),
-                tagEpoch: g.epoch
-            })
+        ep.retiredPtrs.push(rawPtr)
+        ep.retiredBytes.push(sizeOf<T>())
+        ep.retiredAligns.push(alignOf<T>())
+        ep.retiredTags.push(g.epoch)
     }
 
     // Reclaims retired nodes strictly older than every active guard epoch.
@@ -149,21 +143,31 @@ export class Epoch {
         const _advanced = ep.global.fetchAdd(1, Ordering.AcqRel)
         let reclaimed: usize = 0
         let keep: usize = 0
-        const total = ep.retired.len()
+        const total = ep.retiredPtrs.len()
         let read: usize = 0
         while read < total {
-            if const e = ep.retired.get(read) {
-                if e.tagEpoch >= minActive {
-                    const _stored = ep.retired.set(keep, e)
-                    keep += 1
-                } else {
-                    deallocRetired(e)
-                    reclaimed += 1
+            const tag = ep.retiredTags.asSlice()[read]
+            const nodePtr = ep.retiredPtrs.asSlice()[read]
+            const nodeBytes = ep.retiredBytes.asSlice()[read]
+            const nodeAlign = ep.retiredAligns.asSlice()[read]
+            if tag >= minActive {
+                if keep != read {
+                    const _kp = ep.retiredPtrs.writeRaw(keep, nodePtr)
+                    const _kb = ep.retiredBytes.writeRaw(keep, nodeBytes)
+                    const _ka = ep.retiredAligns.writeRaw(keep, nodeAlign)
+                    const _kt = ep.retiredTags.writeRaw(keep, tag)
                 }
+                keep += 1
+            } else {
+                dealloc(nodePtr, nodeBytes, nodeAlign)
+                reclaimed += 1
             }
             read += 1
         }
-        ep.retired.truncate(keep)
+        ep.retiredPtrs.truncate(keep)
+        ep.retiredBytes.truncate(keep)
+        ep.retiredAligns.truncate(keep)
+        ep.retiredTags.truncate(keep)
         return reclaimed
     }
 
@@ -182,14 +186,11 @@ export class Epoch {
 
     export move func free() uses { Alloc.Heap } {
         (move this.slots).free()
-        (move this.retired).free()
+        (move this.retiredPtrs).free()
+        (move this.retiredBytes).free()
+        (move this.retiredAligns).free()
+        (move this.retiredTags).free()
     }
-}
-
-// Eager structural release of a retired Trivial node through the PAL's pure
-// deallocator (no destructor thunk, documented alpha limit).
-private func deallocRetired(e: EpochRetired) {
-    dealloc(e.ptr, e.bytes, e.align)
 }
 
 // -----------------------------------------------------------------------------
@@ -203,7 +204,8 @@ export class SpscRing<T, meta const Cap: usize> {
     private tail: Atomic<u64>
 
     export static func new(): SpscRing<T, Cap> uses { Alloc.Heap } {
-        ringAssert<T>()
+        staticAssert(!isPinned<T>(), "ring element must not be pinned")
+        staticAssert(!isLinear<T>(), "ring element must not be linear")
         if Cap == 0 || (Cap & (Cap - 1)) != 0 {
             trap()
         }
@@ -289,7 +291,8 @@ export class MpmcQueue<T, meta const Cap: usize> {
     private dequeue: Atomic<u64>
 
     export static func new(): MpmcQueue<T, Cap> uses { Alloc.Heap } {
-        ringAssert<T>()
+        staticAssert(!isPinned<T>(), "ring element must not be pinned")
+        staticAssert(!isLinear<T>(), "ring element must not be linear")
         if Cap == 0 || (Cap & (Cap - 1)) != 0 {
             trap()
         }
