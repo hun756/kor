@@ -12,14 +12,26 @@ import hir.types {
     MOD_SEALED,
     Visibility
 }
+import sema.assoc {
+    ASSOC_KIND_ERROR,
+    ASSOC_KIND_FORBIDS,
+    ASSOC_KIND_TYPE,
+    AssocMask,
+    assocDeclExists,
+    assocDirectValue,
+    findInterfaceMethodDeep
+}
 import sema.diag { SemaDiag }
+import sema.effects.mask { FXM_FXF_FORBIDS_PROJ }
 import sema.model {
     NONE_ITEM,
+    NO_SPEC,
     SemaItem,
     SemaProgram,
     TypeRefSpec,
     findMethodOf,
     findTypeItem,
+    genKindAt,
     isContainerKind,
     modSymOfItem
 }
@@ -37,6 +49,7 @@ import sema.ty {
     TY_VOID,
     TyId,
     TyKind,
+    errUnionSubset,
     isFloatKind,
     isIntKind,
     tyCompatible
@@ -158,13 +171,352 @@ export func sliceHasU32(vals: u32[], v: u32): bool {
     return false
 }
 
+// Associated Effects/Forbids value visible from `ownerItem`: its own
+// declaration wins, otherwise the first conformed interface that declares one.
+func ifaceAssocMask(prog: SemaProgram, ownerItem: u32, kind: u8, depth: u32): AssocMask {
+    if depth > 8 || ownerItem == NONE_ITEM || ownerItem.toUsize() >= prog.items.len() {
+        return AssocMask { eff: 0, propBits: 0, found: false }
+    }
+    const direct = assocDirectValue(prog, ownerItem, kind)
+    if direct.found {
+        return direct
+    }
+    const modIdx = prog.items.asSlice()[ownerItem.toUsize()].modIdx
+    const owners = prog.conformOwner.asSlice()
+    const ifaces = prog.conformIface.asSlice()
+    let eff: u64 = 0
+    let prop: u32 = 0
+    let found = false
+    for i in 0..owners.len {
+        if owners[i] != ownerItem || i >= ifaces.len {
+            continue
+        }
+        const parent = findTypeItem(prog, modIdx, ifaces[i])
+        if parent == NONE_ITEM {
+            continue
+        }
+        const r = ifaceAssocMask(prog, parent, kind, depth + 1)
+        if r.found {
+            eff = eff | r.eff
+            prop = prop | r.propBits
+            found = true
+        }
+    }
+    return AssocMask { eff: eff, propBits: prop, found: found }
+}
+
+// Named type value of an associated type (`type Repr: type = i32`), looked up
+// on the owner and then its conformed interfaces.
+func ifaceAssocTypeSym(prog: SemaProgram, ownerItem: u32, nameSym: u32, depth: u32): u32 {
+    if depth > 8 || ownerItem == NONE_ITEM || ownerItem.toUsize() >= prog.items.len() {
+        return 0
+    }
+    const owners = prog.assocOwner.asSlice()
+    const names = prog.assocName.asSlice()
+    const kinds = prog.assocKind.asSlice()
+    const hasVals = prog.assocHasValue.asSlice()
+    const tySyms = prog.assocTySym.asSlice()
+    for i in 0..owners.len {
+        if owners[i] == ownerItem && i < names.len && i < kinds.len && names[i] == nameSym && kinds[i] == ASSOC_KIND_TYPE {
+            if i < hasVals.len && hasVals[i] && i < tySyms.len {
+                return tySyms[i]
+            }
+        }
+    }
+    const modIdx = prog.items.asSlice()[ownerItem.toUsize()].modIdx
+    const cOwners = prog.conformOwner.asSlice()
+    const cIfaces = prog.conformIface.asSlice()
+    for i in 0..cOwners.len {
+        if cOwners[i] != ownerItem || i >= cIfaces.len {
+            continue
+        }
+        const parent = findTypeItem(prog, modIdx, cIfaces[i])
+        if parent == NONE_ITEM {
+            continue
+        }
+        const s = ifaceAssocTypeSym(prog, parent, nameSym, depth + 1)
+        if s != 0 {
+            return s
+        }
+    }
+    return 0
+}
+
+func specMentionsAssoc(prog: SemaProgram, specIdx: u32, ownerItem: u32, kind: u8, depth: u32): bool {
+    if depth > 8 || specIdx == NO_SPEC || specIdx.toUsize() >= prog.typeSpecs.len() {
+        return false
+    }
+    const spec = prog.typeSpecs.asSlice()[specIdx.toUsize()]
+    if assocDeclExists(prog, ownerItem, spec.baseSym, kind) {
+        return true
+    }
+    const children = prog.typeArgSpecs.asSlice()
+    for ai in 0..spec.argCount {
+        const ci = spec.argStart + ai
+        if ci >= children.len {
+            break
+        }
+        if specMentionsAssoc(prog, children[ci], ownerItem, kind, depth + 1) {
+            return true
+        }
+    }
+    return false
+}
+
+// Interface method types may name an associated type (`Repr`). The resolved
+// TyId is TY_UNKNOWN there, so tyCompatible alone would silently accept any
+// implementor type; compare the associated-type placeholder against the
+// implementor's declared value instead.
+func specAssocOk(
+    prog: SemaProgram,
+    ifaceSpecIdx: u32,
+    implSpecIdx: u32,
+    ifaceItem: u32,
+    ownerItem: u32,
+    depth: u32
+): bool {
+    if depth > 8 || ifaceSpecIdx == NO_SPEC || implSpecIdx == NO_SPEC {
+        return true
+    }
+    const specs = prog.typeSpecs.asSlice()
+    if ifaceSpecIdx.toUsize() >= specs.len || implSpecIdx.toUsize() >= specs.len {
+        return true
+    }
+    const si = specs[ifaceSpecIdx.toUsize()]
+    const sm = specs[implSpecIdx.toUsize()]
+    if si.argCount == 0 && assocDeclExists(prog, ifaceItem, si.baseSym, ASSOC_KIND_TYPE) {
+        const expected = ifaceAssocTypeSym(prog, ownerItem, si.baseSym, 0)
+        if expected == 0 {
+            return true
+        }
+        let actual = sm.baseSym
+        if assocDeclExists(prog, ownerItem, actual, ASSOC_KIND_TYPE) {
+            const resolved = ifaceAssocTypeSym(prog, ownerItem, actual, 0)
+            if resolved != 0 {
+                actual = resolved
+            }
+        }
+        return actual == expected
+    }
+    if si.argCount != sm.argCount {
+        return true
+    }
+    const children = prog.typeArgSpecs.asSlice()
+    for ai in 0..si.argCount {
+        const ci = si.argStart + ai
+        const cm = sm.argStart + ai
+        if ci >= children.len || cm >= children.len {
+            continue
+        }
+        if !specAssocOk(prog, children[ci], children[cm], ifaceItem, ownerItem, depth + 1) {
+            return false
+        }
+    }
+    return true
+}
+
+func methodErrorOk(prog: SemaProgram, im: SemaItem, mm: SemaItem, ifaceItem: u32): bool {
+    // An associated `Err` is open: its concrete value comes from the
+    // implementor, so the interface side cannot be compared safely here.
+    if specMentionsAssoc(prog, im.errSpecIdx, ifaceItem, ASSOC_KIND_ERROR, 0) {
+        return true
+    }
+    return errUnionSubset(prog.pool, mm.errTy, im.errTy)
+}
+
+func methodEffectsOk(prog: SemaProgram, im: SemaItem, mm: SemaItem, ownerItem: u32): bool {
+    if (mm.declaredEff & ~im.declaredEff) != 0 {
+        return false
+    }
+    let requiredForbids = im.fxForbids
+    let requiredProps = im.fxForbidsProp
+    if requiredForbids != 0 || requiredProps != 0 || (im.fxFlags & FXM_FXF_FORBIDS_PROJ) != 0 {
+        const af = ifaceAssocMask(prog, ownerItem, ASSOC_KIND_FORBIDS, 0)
+        requiredForbids = requiredForbids | af.eff
+        requiredProps = requiredProps | af.propBits
+    }
+    if (requiredForbids & ~mm.fxForbids) != 0 {
+        return false
+    }
+    if (requiredProps & ~mm.fxForbidsProp) != 0 {
+        return false
+    }
+    return true
+}
+
+func methodGenericsOk(prog: SemaProgram, imIdx: u32, mmIdx: u32, ifaceItem: u32, ownerItem: u32): bool {
+    const im = prog.items.asSlice()[imIdx.toUsize()]
+    const mm = prog.items.asSlice()[mmIdx.toUsize()]
+    if im.genericCount != mm.genericCount {
+        return false
+    }
+    const gp = prog.genericParams.asSlice()
+    const bOwners = prog.boundOwner.asSlice()
+    const bIndices = prog.boundIndex.asSlice()
+    const bIfaces = prog.boundIfaceSym.asSlice()
+    for p in 0..im.genericCount {
+        const ii = im.genericStart + p
+        const mi = mm.genericStart + p
+        if ii >= gp.len || mi >= gp.len {
+            return false
+        }
+        if genKindAt(prog, ii) != genKindAt(prog, mi) {
+            return false
+        }
+        const ireq = ifaceItem.genericCount.toU32() + p.toU32()
+        const mreq = ownerItem.genericCount.toU32() + p.toU32()
+        for bi in 0..bOwners.len {
+            if bOwners[bi] != mmIdx || bi >= bIndices.len || bIndices[bi] != mreq || bi >= bIfaces.len {
+                continue
+            }
+            const sym = bIfaces[bi]
+            let found = false
+            for bj in 0..bOwners.len {
+                if bOwners[bj] == imIdx && bj < bIndices.len && bIndices[bj] == ireq && bj < bIfaces.len && bIfaces[bj] == sym {
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+func methodContractOk(
+    prog: SemaProgram,
+    im: SemaItem,
+    mm: SemaItem,
+    imIdx: u32,
+    mmIdx: u32,
+    ifaceItem: u32,
+    ownerItem: u32
+): bool {
+    if mm.isStatic != im.isStatic || mm.recvMode != im.recvMode || mm.paramCount != im.paramCount {
+        return false
+    }
+    const params = prog.params.asSlice()
+    for p in 0..im.paramCount {
+        const ipi = im.paramStart + p
+        const mpi = mm.paramStart + p
+        if ipi >= params.len || mpi >= params.len {
+            return false
+        }
+        const ip = params[ipi]
+        const mp = params[mpi]
+        if ip.mode != mp.mode {
+            return false
+        }
+        if !tyCompatible(prog.pool, ip.tyId, mp.tyId) {
+            return false
+        }
+        if !specAssocOk(prog, ip.specIdx, mp.specIdx, ifaceItem, ownerItem, 0) {
+            return false
+        }
+    }
+    if !tyCompatible(prog.pool, im.retTy, mm.retTy) {
+        return false
+    }
+    if !specAssocOk(prog, im.retSpecIdx, mm.retSpecIdx, ifaceItem, ownerItem, 0) {
+        return false
+    }
+    if !methodGenericsOk(prog, imIdx, mmIdx, ifaceItem, ownerItem) {
+        return false
+    }
+    if !methodErrorOk(prog, im, mm, ifaceItem) {
+        return false
+    }
+    if !methodEffectsOk(prog, im, mm, ownerItem) {
+        return false
+    }
+    return true
+}
+
+func checkIfaceMethods(
+    prog: SemaProgram,
+    owner: u32,
+    iface: u32,
+    depth: u32,
+    inout visited: List<u32>,
+    inout diags: List<SemaDiag>
+) uses { Alloc.Heap } {
+    if depth > 16 || iface == NONE_ITEM || iface.toUsize() >= prog.items.len() {
+        return
+    }
+    if sliceHasU32(visited.asSlice(), iface) {
+        return
+    }
+    visited.push(iface)
+    const items = prog.items.asSlice()
+    const oit = items[owner.toUsize()]
+    let missing = false
+    let mismatch = false
+    for ii in 0..items.len {
+        const im = items[ii]
+        if im.ownerItemIdx != iface || im.kind != HirItemKind.Func {
+            continue
+        }
+        let m = NONE_ITEM
+        if oit.kind == HirItemKind.Interface {
+            m = findInterfaceMethodDeep(prog, owner, im.nameSym, 0)
+            // Inherited method: the interface is checking itself against its
+            // own parent, nothing to compare.
+            if m == ii.toU32() {
+                continue
+            }
+        } else {
+            m = findMethodOf(prog, owner, im.nameSym)
+        }
+        if m == NONE_ITEM {
+            if !im.hasBody {
+                missing = true
+            }
+            continue
+        }
+        if !methodContractOk(prog, im, items[m.toUsize()], ii.toU32(), m, iface, owner) {
+            mismatch = true
+        }
+    }
+    if mismatch {
+        diags.push(SemaDiag { msgSym: 0,
+                kind: .TypeMismatch,
+                modSym: modSymOfItem(prog, oit),
+                subjectSym: oit.nameSym,
+                tokStart: oit.tokStart
+                tokLen: 0,
+            })
+    } else if missing {
+        diags.push(SemaDiag { msgSym: 0,
+                kind: .InterfaceMethodMissing,
+                modSym: modSymOfItem(prog, oit),
+                subjectSym: oit.nameSym,
+                tokStart: oit.tokStart
+                tokLen: 0,
+            })
+    }
+    const modIdx = items[iface.toUsize()].modIdx
+    const owners = prog.conformOwner.asSlice()
+    const ifaces = prog.conformIface.asSlice()
+    for ci in 0..owners.len {
+        if owners[ci] != iface || ci >= ifaces.len {
+            continue
+        }
+        const parent = findTypeItem(prog, modIdx, ifaces[ci])
+        if parent != NONE_ITEM && items[parent.toUsize()].kind == HirItemKind.Interface {
+            checkIfaceMethods(prog, owner, parent, depth + 1, inout visited, inout diags)
+        }
+    }
+}
+
 // A type that declares it conforms to an interface must define every method
-// that interface requires.
+// that interface requires, with a matching contract, and must also satisfy
+// every super-interface of the target.
 export func checkInterfaces(prog: SemaProgram, inout diags: List<SemaDiag>) uses { Alloc.Heap } {
     const owners = prog.conformOwner.asSlice()
     const ifaces = prog.conformIface.asSlice()
     const items = prog.items.asSlice()
-    const fields = prog.fields.asSlice()
     for i in 0..owners.len {
         if i >= ifaces.len {
             break
@@ -174,15 +526,15 @@ export func checkInterfaces(prog: SemaProgram, inout diags: List<SemaDiag>) uses
             continue
         }
         const oit = items[owner]
-        if oit.kind == HirItemKind.Interface {
-            continue
-        }
         const target = findTypeItem(prog, oit.modIdx, ifaces[i])
         if target == NONE_ITEM {
             continue
         }
         const tit = items[target.toUsize()]
         if tit.kind != HirItemKind.Interface {
+            if oit.kind == HirItemKind.Interface {
+                continue
+            }
             if tit.kind == HirItemKind.Class || tit.kind == HirItemKind.LinearClass || tit.kind == HirItemKind.Struct || tit.kind == HirItemKind.ViewStruct || tit.kind == HirItemKind.SealedStruct {
                 diags.push(SemaDiag { msgSym: 0,
                         kind: .InheritFromFinalClass,
@@ -194,56 +546,9 @@ export func checkInterfaces(prog: SemaProgram, inout diags: List<SemaDiag>) uses
             }
             continue
         }
-        let missing = false
-        let mismatch = false
-        for ii in 0..items.len {
-            let im = items[ii]
-            if im.ownerItemIdx != target || im.kind != HirItemKind.Func {
-                continue
-            }
-            let m = findMethodOf(prog, owner.toU32(), im.nameSym)
-            if m == NONE_ITEM {
-                if !im.hasBody {
-                    missing = true
-                }
-                continue
-            }
-            let mm = items[m.toUsize()]
-            if mm.isStatic != im.isStatic || mm.recvMode != im.recvMode || mm.paramCount != im.paramCount {
-                mismatch = true
-                continue
-            }
-            for p in 0..im.paramCount {
-                let ip = prog.params.asSlice()[im.paramStart + p].tyId
-                let mp = prog.params.asSlice()[mm.paramStart + p].tyId
-                if !tyCompatible(prog.pool, ip, mp) {
-                    mismatch = true
-                }
-            }
-            if !tyCompatible(prog.pool, im.retTy, mm.retTy) {
-                mismatch = true
-            }
-            if (mm.declaredEff & ~im.declaredEff) != 0 {
-                mismatch = true
-            }
-        }
-        if mismatch {
-            diags.push(SemaDiag { msgSym: 0,
-                    kind: .TypeMismatch,
-                    modSym: modSymOfItem(prog, oit),
-                    subjectSym: oit.nameSym,
-                    tokStart: oit.tokStart
-                    tokLen: 0,
-                })
-        } else if missing {
-            diags.push(SemaDiag { msgSym: 0,
-                    kind: .InterfaceMethodMissing,
-                    modSym: modSymOfItem(prog, oit),
-                    subjectSym: oit.nameSym,
-                    tokStart: oit.tokStart
-                    tokLen: 0,
-                })
-        }
+        let visited = List<u32>.withCapacity(4)
+        checkIfaceMethods(prog, owner.toU32(), target, 0, inout visited, inout diags)
+        (move visited).free()
     }
 }
 
