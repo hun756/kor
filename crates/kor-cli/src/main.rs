@@ -799,6 +799,12 @@ fn run_one_test_file(
     let stdout_text = String::from_utf8_lossy(&output.stdout).to_string();
     let outcomes = parse_test_outcomes(&stdout_text);
     let (passed, failed, filtered, has_summary) = parse_test_summary(&stdout_text);
+    if !has_summary && sim && output.status.success() {
+        // The simulation PAL records console output in its own trace instead
+        // of writing host stdout, so the harness summary is never observable
+        // here; the harness exit code still carries pass/fail.
+        return Ok((passed, failed, filtered, true, outcomes));
+    }
     let ok = output.status.success() && has_summary && failed == 0;
     if !has_summary {
         // The harness died mid-run (trap/assert exit): report failure.
