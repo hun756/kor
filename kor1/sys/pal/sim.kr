@@ -1,0 +1,1244 @@
+module sys.pal
+
+// =============================================================================
+// Simulation PAL (Sprint 80): pure KOR, zero externs.
+//
+// This is the fifth PAL target (`targets { sim = "sys.pal.sim" }` in kor.ws)
+// and declares `module sys.pal` exactly like pal.kr / pal_windows.kr /
+// pal_linux.kr / pal_wasm.kr, so the import `sys.pal` resolves to it at
+// compile time when KOR_TARGET=sim. It is never loaded into a production
+// build: target selection is compile-time only and production targets keep
+// their own PAL file.
+//
+// The implementation is a deterministic, single-threaded machine over
+// static `.bss` state:
+//   - bump allocator with deterministic OOM injection;
+//   - virtual clock (no real time is read or waited on);
+//   - in-memory virtual filesystem (no host file is touched);
+//   - SplitMix64 seeded random stream;
+//   - FNV-1a-64 trace hash over fixed integer records (never raw addresses);
+//   - fault injection counters for OOM / filesystem / generic faults.
+//
+// Non-goals (explicit): no heap snapshot or rewind; no `Foreign` host FFI
+// (this file has zero externs and sim-target code is expected to stay under
+// `forbids { Foreign }`); no stackful/stackless fiber context switch and no
+// OS thread/mutex blocking simulation (Thread.spawn is unsupported here;
+// cooperative scheduling is std.sim.SimRuntime's explicit step tasks); no
+// floating-point/FMA/libm bit-identity promise; no ASLR or raw-address
+// replay (the trace hashes only integers and content); no network PAL; no
+// wasm32 simulator target.
+//
+// Cross-OS determinism: only integer arithmetic, virtual paths compared by
+// content, virtual time and sequential logical handles enter the trace, so
+// the same source and operation sequence produce the same trace hash on
+// every 64-bit host. 32-bit pointer-width targets are not claimed.
+// =============================================================================
+
+import core.intrinsics { trap }
+import sys.pal.contract {
+    PalErr,
+    PalHandle,
+    SIM_READY_MAGIC,
+    SIM_OP_RESET,
+    SIM_OP_TRACE_HASH,
+    SIM_OP_EVENT_COUNT,
+    SIM_OP_CLOCK_READ,
+    SIM_OP_CLOCK_ADVANCE,
+    SIM_OP_RAND_NEXT,
+    SIM_OP_RECORD,
+    SIM_OP_INJECT_OOM,
+    SIM_OP_INJECT_FS,
+    SIM_OP_INJECT_FAULT,
+    SIM_OP_SET_ENV
+}
+
+export type Str = u8[]
+
+// -----------------------------------------------------------------------------
+// Named constants (no magic numbers).
+//
+// Type-level array lengths must stay integer literals for the KOR-1 array
+// bound checker, so the `u8[...]` field lengths below repeat the values of
+// SIM_HEAP_BYTES / SIM_FS_PATH_BYTES / SIM_FS_DATA_BYTES with a comment.
+// -----------------------------------------------------------------------------
+
+private meta const SIM_HEAP_BYTES: usize = 262144
+private meta const SIM_FS_MAX_FILES: usize = 32
+private meta const SIM_FS_PATH_BYTES: usize = 4096
+private meta const SIM_FS_DATA_BYTES: usize = 65536
+private meta const SIM_MAX_PATH: usize = 255
+private meta const SIM_TLS_SLOTS: u32 = 64
+private meta const SIM_ENV_SLOTS: u32 = 8
+private meta const SIM_NO_ENTRY: usize = 0xFFFFFFFFFFFFFFFF
+private meta const USIZE_MAX: usize = 0xFFFFFFFFFFFFFFFF
+private meta const SIM_NS_PER_MS: u64 = 1000000
+private meta const SIM_DEFAULT_NOW_NS: u64 = 1000000000
+private meta const SIM_DEFAULT_WALL_MS: u64 = 1700000000000
+
+private meta const SIM_FNV_OFFSET: u64 = 0xCBF29CE484222325
+private meta const SIM_FNV_PRIME: u64 = 0x100000001B3
+private meta const SIM_BYTE_BITS: u64 = 8
+private meta const SIM_BYTE_MASK: u64 = 0xFF
+private meta const SIM_WORD_BYTES: usize = 8
+
+private meta const SIM_SM_ADD: u64 = 0x9E3779B97F4A7C15
+private meta const SIM_SM_MUL1: u64 = 0xBF58476D1CE4E5B9
+private meta const SIM_SM_MUL2: u64 = 0x94D049BB133111EB
+private meta const SIM_SM_SHIFT1: u64 = 30
+private meta const SIM_SM_SHIFT2: u64 = 27
+private meta const SIM_SM_SHIFT3: u64 = 31
+
+// Trace event tags. They are stable integers, never addresses.
+private meta const EV_ALLOC_OK: u32 = 1
+private meta const EV_ALLOC_FAIL: u32 = 2
+private meta const EV_DEALLOC: u32 = 3
+private meta const EV_WRITE: u32 = 4
+private meta const EV_ENV_READ: u32 = 5
+private meta const EV_FS_OP: u32 = 6
+private meta const EV_FS_FAULT: u32 = 7
+private meta const EV_CLOCK_ADVANCE: u32 = 8
+private meta const EV_RAND: u32 = 9
+private meta const EV_USER: u32 = 10
+private meta const EV_THREAD: u32 = 11
+private meta const EV_YIELD: u32 = 12
+private meta const EV_MUTEX: u32 = 13
+private meta const EV_EXIT: u32 = 14
+private meta const EV_FAULT: u32 = 15
+
+// -----------------------------------------------------------------------------
+// Static machine state.
+// -----------------------------------------------------------------------------
+
+private struct SimPalState {
+    magic: u32
+    nowNs: u64
+    wallMs: u64
+    seed: u64
+    rngState: u64
+    traceHash: u64
+    eventCount: u64
+    heapHead: usize
+    allocCount: u64
+    oomAfter: u64
+    oomArmed: u8
+    fsCount: u64
+    fsFaultAfter: u64
+    fsFaultArmed: u8
+    fsFaultCode: u32
+    faultMask: u32
+    faultCountdown: u64
+    tlsLegacy: u64
+    tlsKeyNext: u32
+    tlsSlots: u64[64]
+    nextMutexId: u64
+    mutexHeld: u64
+    envValues: u64[8]
+    fsUsed: u8[32]
+    fsIsDir: u8[32]
+    fsPathOff: u32[32]
+    fsPathLen: u32[32]
+    fsDataOff: u32[32]
+    fsDataLen: u32[32]
+    fsDataCap: u32[32]
+    fsPathHead: u32
+    fsDataHead: u32
+    fsPathArena: u8[4096]
+    fsDataArena: u8[65536]
+    heap: u8[262144]
+}
+
+private static mut SIM_STATE: SimPalState = SimPalState {
+    magic: 0,
+    nowNs: 0,
+    wallMs: 0,
+    seed: 0,
+    rngState: 0,
+    traceHash: 0,
+    eventCount: 0,
+    heapHead: 0,
+    allocCount: 0,
+    oomAfter: 0,
+    oomArmed: 0,
+    fsCount: 0,
+    fsFaultAfter: 0,
+    fsFaultArmed: 0,
+    fsFaultCode: 0,
+    faultMask: 0,
+    faultCountdown: 0,
+    tlsLegacy: 0,
+    tlsKeyNext: 1,
+    tlsSlots: [0; 64],
+    nextMutexId: 1,
+    mutexHeld: 0,
+    envValues: [0; 8],
+    fsUsed: [0; 32],
+    fsIsDir: [0; 32],
+    fsPathOff: [0; 32],
+    fsPathLen: [0; 32],
+    fsDataOff: [0; 32],
+    fsDataLen: [0; 32],
+    fsDataCap: [0; 32],
+    fsPathHead: 0,
+    fsDataHead: 0,
+    fsPathArena: [0; 4096],
+    fsDataArena: [0; 65536],
+    heap: [0; 262144]
+}
+
+// -----------------------------------------------------------------------------
+// Trace hash: FNV-1a-64 over 8-byte little-endian words.
+// -----------------------------------------------------------------------------
+
+private pure func mixWord(v: u64) {
+    let i: usize = 0
+    while i<SIM_WORD_BYTES {
+        const byte: u64 = (v >> (i.toU64() * SIM_BYTE_BITS)) & SIM_BYTE_MASK
+        SIM_STATE.traceHash = (SIM_STATE.traceHash ^ byte) *% SIM_FNV_PRIME
+        i += 1
+    }
+}
+
+private pure func faultTick(tag: u32) {
+    if SIM_STATE.faultMask == 0 {
+        return
+    }
+    const bit: u32 = 1 u32 << (tag & 31)
+    if (SIM_STATE.faultMask & bit) == 0 {
+        return
+    }
+    if SIM_STATE.faultCountdown == 0 {
+        raw {
+            trap()
+        }
+    }
+    SIM_STATE.faultCountdown -= 1
+}
+
+private pure func recordEvent(tag: u32, a: u64, b: u64, extra: u64) {
+    faultTick(tag)
+    mixWord(tag.toU64())
+    mixWord(a)
+    mixWord(b)
+    mixWord(extra)
+    SIM_STATE.eventCount += 1
+}
+
+// SplitMix64: wraps mod 2^64 by definition (wrapping operators only).
+private pure func splitMixNext(): u64 {
+    SIM_STATE.rngState = SIM_STATE.rngState +% SIM_SM_ADD
+    let z: u64 = SIM_STATE.rngState
+    z = (z ^ (z >> SIM_SM_SHIFT1)) *% SIM_SM_MUL1
+    z = (z ^ (z >> SIM_SM_SHIFT2)) *% SIM_SM_MUL2
+    return z ^ (z >> SIM_SM_SHIFT3)
+}
+
+// -----------------------------------------------------------------------------
+// Small pure helpers.
+// -----------------------------------------------------------------------------
+
+@inline(.always)
+private pure func isValidAlign(align: usize): bool =>
+align != 0 && (align & (align - 1)) == 0
+
+@inline(.always)
+private pure func minUsize(a: usize, b: usize): usize =>
+if a <b { a } else { b }
+
+@inline(.always)
+private pure func maxU64(a: u64, b: u64): u64 =>
+if a> b { a } else { b }
+
+private pure func alignUp(v: usize, align: usize): usize {
+    const rem = v % align
+    if rem == 0 {
+        return v
+    }
+    const add = align - rem
+    if v > USIZE_MAX - add {
+        return USIZE_MAX
+    }
+    return v + add
+}
+
+private pure func sliceEqLit(s: u8[], lit: u8[]): bool {
+    if s.len != lit.len {
+        return false
+    }
+    let i: usize = 0
+    while i < s.len {
+        if s[i] != lit[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+private pure func copyOut(src: u8[], inout out: u8[]): usize ! PalErr {
+    if src.len > out.len {
+        throw PalErr.BufferTooSmall
+    }
+    let i: usize = 0
+    while i < src.len {
+        out[i] = src[i]
+        i += 1
+    }
+    return src.len
+}
+
+// Decimal formatting of a u64 into a caller buffer; returns the digit count
+// written at buf[0..n].
+private pure func formatU64Dec(v0: u64, inout buf: u8[32]): usize {
+    let v = v0
+    if v == 0 {
+        buf[0] = b'0'
+        return 1
+    }
+    let tail: usize = 32
+    while v > 0 {
+        tail -= 1
+        buf[tail] = b'0' + (v % 10).toU8()
+        v /= 10
+    }
+    const n = 32 - tail
+    let i: usize = 0
+    while i < n {
+        buf[i] = buf[tail + i]
+        i += 1
+    }
+    return n
+}
+
+// -----------------------------------------------------------------------------
+// Virtual filesystem helpers.
+// -----------------------------------------------------------------------------
+
+private pure func fsEntryEq(idx: usize, path: u8[]): bool {
+    const len = SIM_STATE.fsPathLen[idx].toUsize()
+    if len != path.len {
+        return false
+    }
+    const off = SIM_STATE.fsPathOff[idx].toUsize()
+    let i: usize = 0
+    while i < len {
+        if SIM_STATE.fsPathArena[off + i] != path[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+private pure func fsFind(path: u8[]): usize {
+    let i: usize = 0
+    while i < SIM_FS_MAX_FILES {
+        if SIM_STATE.fsUsed[i] != 0 && fsEntryEq(i, path) {
+            return i
+        }
+        i += 1
+    }
+    return SIM_NO_ENTRY
+}
+
+private pure func fsFreeSlot(): usize {
+    let i: usize = 0
+    while i < SIM_FS_MAX_FILES {
+        if SIM_STATE.fsUsed[i] == 0 {
+            return i
+        }
+        i += 1
+    }
+    return SIM_NO_ENTRY
+}
+
+private func fsStorePath(path: u8[]): u32 ! PalErr {
+    if path.len == 0 || path.len > SIM_MAX_PATH {
+        throw PalErr.InvalidInput
+    }
+    const off = SIM_STATE.fsPathHead.toUsize()
+    if off + path.len > SIM_FS_PATH_BYTES {
+        throw PalErr.OutOfMemory
+    }
+    let i: usize = 0
+    while i < path.len {
+        SIM_STATE.fsPathArena[off + i] = path[i]
+        i += 1
+    }
+    SIM_STATE.fsPathHead = (off + path.len).toU32()
+    return off.toU32()
+}
+
+private func fsDataAlloc(bytes: usize): u32 ! PalErr {
+    const off = SIM_STATE.fsDataHead.toUsize()
+    if off + bytes > SIM_FS_DATA_BYTES {
+        throw PalErr.OutOfMemory
+    }
+    SIM_STATE.fsDataHead = (off + bytes).toU32()
+    return off.toU32()
+}
+
+// Creates one entry (file or directory) for an exact path.
+private func fsCreate(path: u8[], isDir: bool): usize ! PalErr {
+    const existing = fsFind(path)
+    if existing != SIM_NO_ENTRY {
+        if isDir {
+            SIM_STATE.fsIsDir[existing] = 1
+        }
+        return existing
+    }
+    const slot = fsFreeSlot()
+    if slot == SIM_NO_ENTRY {
+        throw PalErr.OutOfMemory
+    }
+    const off = try fsStorePath(path)
+    SIM_STATE.fsUsed[slot] = 1
+    SIM_STATE.fsIsDir[slot] = if isDir { 1 } else { 0 }
+    SIM_STATE.fsPathOff[slot] = off
+    SIM_STATE.fsPathLen[slot] = path.len.toU32()
+    SIM_STATE.fsDataOff[slot] = 0
+    SIM_STATE.fsDataLen[slot] = 0
+    SIM_STATE.fsDataCap[slot] = 0
+    return slot
+}
+
+// Ensures every "/"-separated prefix of `path` exists as a directory.
+private func fsEnsureDirChain(path: u8[]) ! PalErr {
+    let i: usize = 1
+    while i < path.len {
+        if path[i] == b'/' {
+            const prefix = path[0..i]
+            const slot = fsFind(prefix)
+            if slot == SIM_NO_ENTRY {
+                const _ = try fsCreate(prefix, true)
+            } else if SIM_STATE.fsIsDir[slot] == 0 {
+                throw PalErr.AlreadyExists
+            }
+        }
+        i += 1
+    }
+}
+
+private func fsEnsureDir(path: u8[]) ! PalErr {
+    try fsEnsureDirChain(path)
+    const slot = fsFind(path)
+    if slot == SIM_NO_ENTRY {
+        const _ = try fsCreate(path, true)
+    } else if SIM_STATE.fsIsDir[slot] == 0 {
+        throw PalErr.AlreadyExists
+    }
+}
+
+private func fsInjectTick() ! PalErr {
+    SIM_STATE.fsCount += 1
+    if SIM_STATE.fsFaultArmed == 0 {
+        return
+    }
+    if SIM_STATE.fsFaultAfter == 0 {
+        SIM_STATE.fsFaultArmed = 0
+        return
+    }
+    SIM_STATE.fsFaultAfter -= 1
+    if SIM_STATE.fsFaultAfter == 0 {
+        SIM_STATE.fsFaultArmed = 0
+        recordEvent(EV_FS_FAULT, SIM_STATE.fsFaultCode.toU64(), 0, 0)
+        throw palErrOfCode(SIM_STATE.fsFaultCode)
+    }
+}
+
+private pure func palErrOfCode(code: u32): PalErr {
+    if code == 1 {
+        return PalErr.NotFound
+    }
+    if code == 2 {
+        return PalErr.PermissionDenied
+    }
+    if code == 3 {
+        return PalErr.AlreadyExists
+    }
+    if code == 4 {
+        return PalErr.InvalidInput
+    }
+    if code == 5 {
+        return PalErr.BufferTooSmall
+    }
+    if code == 6 {
+        return PalErr.WouldBlock
+    }
+    if code == 7 {
+        return PalErr.Io
+    }
+    if code == 8 {
+        return PalErr.OutOfMemory
+    }
+    if code == 9 {
+        return PalErr.Unsupported
+    }
+    return PalErr.Io
+}
+
+// Parent directory slice of an absolute path ("/sim/a" -> "/sim").
+private pure func parentOf(path: u8[]): u8[] {
+    let i: usize = path.len
+    while i > 0 {
+        i -= 1
+        if path[i] == b'/' {
+            if i == 0 {
+                return path[0..1]
+            }
+            return path[0..i]
+        }
+    }
+    return path[0..0]
+}
+
+// -----------------------------------------------------------------------------
+// Deterministic reset (SIM_OP_RESET).
+// -----------------------------------------------------------------------------
+
+private pure func resetSim(seed: u64, flags: u64) {
+    const _ = flags
+    SIM_STATE.magic = SIM_READY_MAGIC.toU32()
+    SIM_STATE.nowNs = SIM_DEFAULT_NOW_NS
+    SIM_STATE.wallMs = SIM_DEFAULT_WALL_MS
+    SIM_STATE.seed = seed
+    SIM_STATE.rngState = seed
+    SIM_STATE.traceHash = SIM_FNV_OFFSET
+    SIM_STATE.eventCount = 0
+    SIM_STATE.heapHead = 0
+    SIM_STATE.allocCount = 0
+    SIM_STATE.oomAfter = 0
+    SIM_STATE.oomArmed = 0
+    SIM_STATE.fsCount = 0
+    SIM_STATE.fsFaultAfter = 0
+    SIM_STATE.fsFaultArmed = 0
+    SIM_STATE.fsFaultCode = 0
+    SIM_STATE.faultMask = 0
+    SIM_STATE.faultCountdown = 0
+    SIM_STATE.tlsLegacy = 0
+    SIM_STATE.tlsKeyNext = 1
+    let i: usize = 0
+    while i < 64 {
+        SIM_STATE.tlsSlots[i] = 0
+        i += 1
+    }
+    SIM_STATE.nextMutexId = 1
+    SIM_STATE.mutexHeld = 0
+    let e: usize = 0
+    while e < 8 {
+        SIM_STATE.envValues[e] = 0
+        e += 1
+    }
+    let f: usize = 0
+    while f < SIM_FS_MAX_FILES {
+        SIM_STATE.fsUsed[f] = 0
+        SIM_STATE.fsIsDir[f] = 0
+        SIM_STATE.fsPathOff[f] = 0
+        SIM_STATE.fsPathLen[f] = 0
+        SIM_STATE.fsDataOff[f] = 0
+        SIM_STATE.fsDataLen[f] = 0
+        SIM_STATE.fsDataCap[f] = 0
+        f += 1
+    }
+    SIM_STATE.fsPathHead = 0
+    SIM_STATE.fsDataHead = 0
+    // Root and cwd exist from the start.
+    SIM_STATE.fsUsed[0] = 1
+    SIM_STATE.fsIsDir[0] = 1
+    SIM_STATE.fsPathArena[0] = b'/'
+    SIM_STATE.fsPathLen[0] = 1
+    SIM_STATE.fsPathHead = 1
+    SIM_STATE.fsUsed[1] = 1
+    SIM_STATE.fsIsDir[1] = 1
+    SIM_STATE.fsPathArena[1] = b'/'
+    SIM_STATE.fsPathArena[2] = b's'
+    SIM_STATE.fsPathArena[3] = b'i'
+    SIM_STATE.fsPathArena[4] = b'm'
+    SIM_STATE.fsPathOff[1] = 1
+    SIM_STATE.fsPathLen[1] = 4
+    SIM_STATE.fsPathHead = 5
+}
+
+// -----------------------------------------------------------------------------
+// PAL control surface: the one canonical extension shared by all targets.
+// -----------------------------------------------------------------------------
+
+export pure func simControl(op: u32, a: u64, b: u64): u64 {
+    if op == SIM_OP_RESET {
+        resetSim(a, b)
+        return SIM_READY_MAGIC
+    }
+    if op == SIM_OP_TRACE_HASH {
+        return SIM_STATE.traceHash
+    }
+    if op == SIM_OP_EVENT_COUNT {
+        return SIM_STATE.eventCount
+    }
+    if op == SIM_OP_CLOCK_READ {
+        return SIM_STATE.nowNs
+    }
+    if op == SIM_OP_CLOCK_ADVANCE {
+        SIM_STATE.nowNs = maxU64(SIM_STATE.nowNs, a)
+        recordEvent(EV_CLOCK_ADVANCE, a, SIM_STATE.nowNs, 0)
+        return SIM_STATE.nowNs
+    }
+    if op == SIM_OP_RAND_NEXT {
+        const v = splitMixNext()
+        recordEvent(EV_RAND, v, 0, 0)
+        return v
+    }
+    if op == SIM_OP_RECORD {
+        recordEvent(EV_USER, a, b, 0)
+        return 0
+    }
+    if op == SIM_OP_INJECT_OOM {
+        const prev: u64 = if SIM_STATE.oomArmed != 0 {
+            SIM_STATE.oomAfter
+        } else {
+            0
+        }
+        if a == 0 {
+            SIM_STATE.oomArmed = 0
+            SIM_STATE.oomAfter = 0
+        } else {
+            SIM_STATE.oomArmed = 1
+            SIM_STATE.oomAfter = a
+        }
+        return prev
+    }
+    if op == SIM_OP_INJECT_FS {
+        const prev: u64 = if SIM_STATE.fsFaultArmed != 0 {
+            SIM_STATE.fsFaultAfter
+        } else {
+            0
+        }
+        if a == 0 {
+            SIM_STATE.fsFaultArmed = 0
+            SIM_STATE.fsFaultAfter = 0
+        } else {
+            SIM_STATE.fsFaultArmed = 1
+            SIM_STATE.fsFaultAfter = a
+            SIM_STATE.fsFaultCode = b.toU32()
+        }
+        return prev
+    }
+    if op == SIM_OP_INJECT_FAULT {
+        const prev = SIM_STATE.faultCountdown
+        SIM_STATE.faultMask = a.toU32()
+        SIM_STATE.faultCountdown = b
+        return prev
+    }
+    if op == SIM_OP_SET_ENV {
+        const slot = a.toUsize()
+        if slot >= SIM_ENV_SLOTS.toUsize() {
+            return 0
+        }
+        const prev = SIM_STATE.envValues[slot]
+        SIM_STATE.envValues[slot] = b
+        return prev
+    }
+    return 0
+}
+
+// -----------------------------------------------------------------------------
+// Memory: bump allocator over static `.bss` with OOM injection.
+// -----------------------------------------------------------------------------
+
+export func alloc(bytes: usize, align: usize): u8*? uses { Alloc.Heap } {
+    if !isValidAlign(align) {
+        raw {
+            trap()
+        }
+    }
+    if bytes == 0 {
+        return null
+    }
+    if SIM_STATE.oomArmed != 0 {
+        if SIM_STATE.oomAfter == 0 {
+            SIM_STATE.oomArmed = 0
+        } else {
+            SIM_STATE.oomAfter -= 1
+            if SIM_STATE.oomAfter == 0 {
+                recordEvent(EV_ALLOC_FAIL, bytes.toU64(), align.toU64(), 0)
+                return null
+            }
+        }
+    }
+    const aligned = alignUp(SIM_STATE.heapHead, align)
+    if aligned > SIM_HEAP_BYTES || bytes > SIM_HEAP_BYTES - aligned {
+        recordEvent(EV_ALLOC_FAIL, bytes.toU64(), align.toU64(), 1)
+        return null
+    }
+    SIM_STATE.heapHead = aligned + bytes
+    SIM_STATE.allocCount += 1
+    recordEvent(EV_ALLOC_OK, bytes.toU64(), aligned.toU64(), 0)
+    const base: u8* = raw {
+        ptrAddrOf(inout SIM_STATE.heap[0])
+    }
+    return raw {
+        ptrAdd(base, aligned)
+    }
+}
+
+export func realloc(ptr: u8*, oldBytes: usize, newBytes: usize, align: usize): u8*? uses { Alloc.Heap } {
+    if !isValidAlign(align) {
+        raw {
+            trap()
+        }
+    }
+    if newBytes == 0 {
+        dealloc(ptr, oldBytes, align)
+        return null
+    }
+    if oldBytes == 0 {
+        return alloc(newBytes, align)
+    }
+    if const fresh = alloc(newBytes, align) {
+        const n = minUsize(oldBytes, newBytes)
+        let i: usize = 0
+        while i < n {
+            raw {
+                ptrWrite(ptrAdd(fresh, i), ptrRead(ptrAdd(ptr, i)))
+            }
+            i += 1
+        }
+        dealloc(ptr, oldBytes, align)
+        return fresh
+    }
+    return null
+}
+
+// Bump reclamation is not required: deallocation records the event and
+// leaves the arena untouched (reset reclaims everything). Raw addresses
+// never enter the trace.
+export pure func dealloc(ptr: u8*, bytes: usize, align: usize) {
+    const _ = ptr
+    if bytes == 0 {
+        return
+    }
+    recordEvent(EV_DEALLOC, bytes.toU64(), align.toU64(), 0)
+}
+
+// -----------------------------------------------------------------------------
+// Console and panic sinks (no real I/O).
+// -----------------------------------------------------------------------------
+
+export func stdoutWrite(data: u8[]): usize ! PalErr uses { Io.Console } {
+    if data.len == 0 {
+        return 0
+    }
+    recordEvent(EV_WRITE, 1, data.len.toU64(), 0)
+    return data.len
+}
+
+export func stderrWrite(data: u8[]): usize ! PalErr uses { Io.Console } {
+    if data.len == 0 {
+        return 0
+    }
+    recordEvent(EV_WRITE, 2, data.len.toU64(), 0)
+    return data.len
+}
+
+export func stdinRead(inout buf: u8[]): usize ! PalErr uses { Io.Console } {
+    const _ = buf
+    return 0
+}
+
+export pure func panicWrite(data: u8[]) {
+    if data.len > 0 {
+        recordEvent(EV_WRITE, 3, data.len.toU64(), 0)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Environment and arguments (fixed deterministic table).
+// -----------------------------------------------------------------------------
+
+private pure func envNameKnown(name: u8[]): bool {
+    if sliceEqLit(name, "KOR_SIM") || sliceEqLit(name, "KOR_TARGET") || sliceEqLit(name, "KOR_TEST_SEED") {
+        return true
+    }
+    let slot: usize = 0
+    while slot < SIM_ENV_SLOTS.toUsize() {
+        if envInjectedName(name, slot) {
+            return true
+        }
+        slot += 1
+    }
+    return false
+}
+
+// Injected names are KOR_SIM_ENV0 .. KOR_SIM_ENV7.
+private pure func envInjectedName(name: u8[], slot: usize): bool {
+    const prefix: u8[] = "KOR_SIM_ENV"
+    if name.len != prefix.len + 1 {
+        return false
+    }
+    let i: usize = 0
+    while i < prefix.len {
+        if name[i] != prefix[i] {
+            return false
+        }
+        i += 1
+    }
+    const digit = name[prefix.len]
+    return digit == b'0' + slot.toU8()
+}
+
+export func envIsSet(name: u8[]): bool uses { Env } => envNameKnown(name)
+
+export func envRead(name: u8[], inout out: u8[]): usize ! PalErr uses { Env } {
+    recordEvent(EV_ENV_READ, name.len.toU64(), 0, 0)
+    if sliceEqLit(name, "KOR_SIM") {
+        return try copyOut("1", inout out)
+    }
+    if sliceEqLit(name, "KOR_TARGET") {
+        return try copyOut("sim", inout out)
+    }
+    let buf: u8[32] = [0; 32]
+    let n: usize = 0
+    if sliceEqLit(name, "KOR_TEST_SEED") {
+        n = formatU64Dec(SIM_STATE.seed, inout buf)
+    } else {
+        let slot: usize = 0
+        let found = false
+        while slot < SIM_ENV_SLOTS.toUsize() && !found {
+            if envInjectedName(name, slot) {
+                n = formatU64Dec(SIM_STATE.envValues[slot], inout buf)
+                found = true
+            }
+            slot += 1
+        }
+        if !found {
+            throw PalErr.NotFound
+        }
+    }
+    if n > out.len {
+        throw PalErr.BufferTooSmall
+    }
+    let i: usize = 0
+    while i < n {
+        out[i] = buf[i]
+        i += 1
+    }
+    return n
+}
+
+export func saveArgs(count: i32, argv: u8*?) uses { Env } {
+    const _ = argv
+    recordEvent(EV_ENV_READ, count.toU64(), 1, 0)
+}
+
+export func argc(): usize uses { Env } => 0
+
+export func argvLen(idx: usize): usize uses { Env } {
+    const _ = idx
+    return 0
+}
+
+export func argvRead(idx: usize, inout out: u8[]): usize ! PalErr uses { Env } {
+    const _ = idx
+    const _ = out
+    throw PalErr.Unsupported
+}
+
+export func cpuCount(): u32 uses { Env } => 1
+
+export pure func hostName(): u8[] => "sim"
+
+// -----------------------------------------------------------------------------
+// Filesystem over the static virtual table (no host file is touched).
+// -----------------------------------------------------------------------------
+
+export func cwd(inout out: u8[]): usize ! PalErr uses { Fs.Read } {
+    const root: u8[] = "/sim"
+    if out.len < root.len {
+        throw PalErr.BufferTooSmall
+    }
+    let i: usize = 0
+    while i < root.len {
+        out[i] = root[i]
+        i += 1
+    }
+    return root.len
+}
+
+export func fileSize(path: u8[]): u64 ! PalErr uses { Fs.Read } {
+    try fsInjectTick()
+    recordEvent(EV_FS_OP, 1, path.len.toU64(), 0)
+    const slot = fsFind(path)
+    if slot == SIM_NO_ENTRY {
+        throw PalErr.NotFound
+    }
+    return SIM_STATE.fsDataLen[slot].toU64()
+}
+
+export func fileRead(path: u8[], inout out: u8[]): usize ! PalErr uses { Fs.Read } {
+    try fsInjectTick()
+    recordEvent(EV_FS_OP, 2, path.len.toU64(), out.len.toU64())
+    const slot = fsFind(path)
+    if slot == SIM_NO_ENTRY {
+        throw PalErr.NotFound
+    }
+    if SIM_STATE.fsIsDir[slot] != 0 {
+        throw PalErr.InvalidInput
+    }
+    const len = SIM_STATE.fsDataLen[slot].toUsize()
+    if len > out.len {
+        throw PalErr.BufferTooSmall
+    }
+    const off = SIM_STATE.fsDataOff[slot].toUsize()
+    let i: usize = 0
+    while i < len {
+        out[i] = SIM_STATE.fsDataArena[off + i]
+        i += 1
+    }
+    return len
+}
+
+export func fileWrite(path: u8[], data: u8[]): usize ! PalErr uses { Fs.Write } {
+    try fsInjectTick()
+    recordEvent(EV_FS_OP, 3, path.len.toU64(), data.len.toU64())
+    if path.len == 0 {
+        throw PalErr.InvalidInput
+    }
+    const parent = parentOf(path)
+    if parent.len > 0 {
+        try fsEnsureDir(parent)
+    }
+    const slot = try fsCreate(path, false)
+    if SIM_STATE.fsIsDir[slot] != 0 {
+        throw PalErr.InvalidInput
+    }
+    if data.len > SIM_STATE.fsDataCap[slot].toUsize() {
+        const off = try fsDataAlloc(data.len)
+        SIM_STATE.fsDataOff[slot] = off
+        SIM_STATE.fsDataCap[slot] = data.len.toU32()
+    }
+    const off = SIM_STATE.fsDataOff[slot].toUsize()
+    let i: usize = 0
+    while i < data.len {
+        SIM_STATE.fsDataArena[off + i] = data[i]
+        i += 1
+    }
+    SIM_STATE.fsDataLen[slot] = data.len.toU32()
+    return data.len
+}
+
+export func isDir(path: u8[]): bool ! PalErr uses { Fs.Read } {
+    try fsInjectTick()
+    recordEvent(EV_FS_OP, 4, path.len.toU64(), 0)
+    const slot = fsFind(path)
+    if slot == SIM_NO_ENTRY {
+        return false
+    }
+    return SIM_STATE.fsIsDir[slot] != 0
+}
+
+export func mkdirAll(path: u8[]): void ! PalErr uses { Fs.Write } {
+    try fsInjectTick()
+    recordEvent(EV_FS_OP, 5, path.len.toU64(), 0)
+    if path.len == 0 {
+        throw PalErr.InvalidInput
+    }
+    try fsEnsureDir(path)
+}
+
+export func listDir(path: u8[], inout out: u8[]): usize ! PalErr uses { Fs.Read } {
+    try fsInjectTick()
+    recordEvent(EV_FS_OP, 6, path.len.toU64(), out.len.toU64())
+    const dirSlot = fsFind(path)
+    if dirSlot == SIM_NO_ENTRY {
+        throw PalErr.NotFound
+    }
+    if SIM_STATE.fsIsDir[dirSlot] == 0 {
+        throw PalErr.InvalidInput
+    }
+    let written: usize = 0
+    let idx: usize = 0
+    while idx < SIM_FS_MAX_FILES {
+        if SIM_STATE.fsUsed[idx] != 0 && idx != dirSlot && fsChildBase(path, idx) && !fsHasEarlierChild(path, idx) {
+            const nameLen = fsChildLen(path, idx)
+            const nameStart = SIM_STATE.fsPathOff[idx].toUsize() + fsChildStart(path)
+            if written + nameLen + 1 > out.len {
+                throw PalErr.BufferTooSmall
+            }
+            let c: usize = 0
+            while c < nameLen {
+                out[written] = SIM_STATE.fsPathArena[nameStart + c]
+                written += 1
+                c += 1
+            }
+            out[written] = 10
+            written += 1
+        }
+        idx += 1
+    }
+    return written
+}
+
+// Child-name helpers: an entry is a child of `dir` when its stored path is
+// `dir + "/" + name` (directories may go deeper and are still reported once
+// by their immediate name). `/` is the one directory whose separator is
+// already its own last byte.
+private pure func fsChildStart(dir: u8[]): usize {
+    if dir.len == 1 && dir[0] == b'/' {
+        return 1
+    }
+    return dir.len + 1
+}
+
+private pure func fsChildBase(dir: u8[], idx: usize): bool {
+    const total = SIM_STATE.fsPathLen[idx].toUsize()
+    const base = SIM_STATE.fsPathOff[idx].toUsize()
+    if dir.len == 1 && dir[0] == b'/' {
+        return total >= 2 && SIM_STATE.fsPathArena[base] == b'/'
+    }
+    if total <= dir.len + 1 {
+        return false
+    }
+    let i: usize = 0
+    while i < dir.len {
+        if SIM_STATE.fsPathArena[base + i] != dir[i] {
+            return false
+        }
+        i += 1
+    }
+    return SIM_STATE.fsPathArena[base + dir.len] == b'/'
+}
+
+private pure func fsChildLen(dir: u8[], idx: usize): usize {
+    const total = SIM_STATE.fsPathLen[idx].toUsize()
+    const base = SIM_STATE.fsPathOff[idx].toUsize()
+    const start = fsChildStart(dir)
+    let end = start
+    while end < total {
+        if SIM_STATE.fsPathArena[base + end] == b'/' {
+            break
+        }
+        end += 1
+    }
+    return end - start
+}
+
+private pure func fsChildEq(dir: u8[], a: usize, b: usize): bool {
+    const la = fsChildLen(dir, a)
+    if la != fsChildLen(dir, b) {
+        return false
+    }
+    const start = fsChildStart(dir)
+    const ba = SIM_STATE.fsPathOff[a].toUsize() + start
+    const bb = SIM_STATE.fsPathOff[b].toUsize() + start
+    let i: usize = 0
+    while i < la {
+        if SIM_STATE.fsPathArena[ba + i] != SIM_STATE.fsPathArena[bb + i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+private pure func fsHasEarlierChild(dir: u8[], idx: usize): bool {
+    let prev: usize = 0
+    while prev < idx {
+        if SIM_STATE.fsUsed[prev] != 0 && fsChildBase(dir, prev) && fsChildEq(dir, prev, idx) {
+            return true
+        }
+        prev += 1
+    }
+    return false
+}
+
+export func rename(src: u8[], dst: u8[]): void ! PalErr uses { Fs.Write } {
+    try fsInjectTick()
+    recordEvent(EV_FS_OP, 7, src.len.toU64(), dst.len.toU64())
+    const slot = fsFind(src)
+    if slot == SIM_NO_ENTRY {
+        throw PalErr.NotFound
+    }
+    if fsFind(dst) != SIM_NO_ENTRY {
+        throw PalErr.AlreadyExists
+    }
+    const off = try fsStorePath(dst)
+    SIM_STATE.fsPathOff[slot] = off
+    SIM_STATE.fsPathLen[slot] = dst.len.toU32()
+}
+
+export func remove(path: u8[]): void ! PalErr uses { Fs.Write } {
+    try fsInjectTick()
+    recordEvent(EV_FS_OP, 8, path.len.toU64(), 0)
+    const slot = fsFind(path)
+    if slot == SIM_NO_ENTRY {
+        throw PalErr.NotFound
+    }
+    if SIM_STATE.fsIsDir[slot] != 0 {
+        let i: usize = 0
+        while i < SIM_FS_MAX_FILES {
+            if SIM_STATE.fsUsed[i] != 0 && i != slot && fsChildBase(path, i) {
+                throw PalErr.Io
+            }
+            i += 1
+        }
+    }
+    SIM_STATE.fsUsed[slot] = 0
+    SIM_STATE.fsPathLen[slot] = 0
+    SIM_STATE.fsDataLen[slot] = 0
+    SIM_STATE.fsDataCap[slot] = 0
+}
+
+// -----------------------------------------------------------------------------
+// Clock: one virtual monotonic domain (no real wait).
+// -----------------------------------------------------------------------------
+
+export func nowMonotonicNs(): u64 uses { Clock } => SIM_STATE.nowNs
+
+export func nowMonotonicMs(): u64 uses { Clock } => SIM_STATE.nowNs / SIM_NS_PER_MS
+
+export func nowWallMs(): u64 uses { Clock } => SIM_STATE.wallMs + SIM_STATE.nowNs / SIM_NS_PER_MS
+
+export func sleepMs(ms: u64) uses { Clock, Suspend } {
+    if ms == 0 {
+        return
+    }
+    SIM_STATE.nowNs = SIM_STATE.nowNs +% (ms *% SIM_NS_PER_MS)
+    recordEvent(EV_CLOCK_ADVANCE, ms, SIM_STATE.nowNs, 0)
+}
+
+export func bootNowNs(): u64 uses { Clock } => SIM_STATE.nowNs
+
+export func wallNowNs(): u64 uses { Clock } => nowWallMs() *% SIM_NS_PER_MS
+
+export func sleepNs(ns: u64) uses { Clock, Suspend } {
+    if ns == 0 {
+        return
+    }
+    SIM_STATE.nowNs = SIM_STATE.nowNs +% ns
+    recordEvent(EV_CLOCK_ADVANCE, ns, SIM_STATE.nowNs, 1)
+}
+
+export func processCpuNowNs(): u64 uses { Clock } => SIM_STATE.nowNs
+
+// -----------------------------------------------------------------------------
+// TLS: legacy single slot (rt.context) plus keyed slots (Sprint 79).
+// -----------------------------------------------------------------------------
+
+export pure func tlsGet(): u64 => SIM_STATE.tlsLegacy
+
+export pure func tlsSet(v: u64) {
+    SIM_STATE.tlsLegacy = v
+}
+
+export func tlsKeyCreate(): u32 ! PalErr {
+    // Key 0 is the "unset" sentinel: never hand it out, even if the static
+    // state was zeroed by a non-reset entry path.
+    let k = SIM_STATE.tlsKeyNext
+    if k == 0 {
+        k = 1
+    }
+    if k >= SIM_TLS_SLOTS {
+        throw PalErr.OutOfMemory
+    }
+    SIM_STATE.tlsKeyNext = k + 1
+    return k
+}
+
+export pure func tlsGetAt(key: u32): u64 {
+    if key == 0 || key >= SIM_TLS_SLOTS {
+        return 0
+    }
+    return SIM_STATE.tlsSlots[key.toUsize()]
+}
+
+export pure func tlsSetAt(key: u32, v: u64) {
+    if key == 0 || key >= SIM_TLS_SLOTS {
+        return
+    }
+    SIM_STATE.tlsSlots[key.toUsize()] = v
+}
+
+// -----------------------------------------------------------------------------
+// Process exit, threads and mutexes (single-threaded deterministic ids).
+// -----------------------------------------------------------------------------
+
+export pure func exitProcess(code: i32): never {
+    recordEvent(EV_EXIT, code.toU64(), 0, 0)
+    raw {
+        trap()
+    }
+}
+
+export func threadSpawn(entry: u8 ro*, arg: u8*?): PalHandle ! PalErr uses { Spawn, Alloc.Heap } {
+    const _ = entry
+    const _ = arg
+    recordEvent(EV_THREAD, 0, 0, 0)
+    throw PalErr.Unsupported
+}
+
+export func threadJoin(handle: PalHandle): i32 ! PalErr uses { Spawn, Suspend } {
+    const _ = handle
+    recordEvent(EV_THREAD, 1, 0, 0)
+    throw PalErr.Unsupported
+}
+
+export func threadYield() uses { Suspend } {
+    recordEvent(EV_YIELD, SIM_STATE.nowNs, 0, 0)
+}
+
+export func mutexCreate(): PalHandle ! PalErr uses { Alloc.Heap } {
+    const id = SIM_STATE.nextMutexId
+    SIM_STATE.nextMutexId += 1
+    recordEvent(EV_MUTEX, 0, id, 0)
+    return PalHandle { rawId: id }
+}
+
+// Single-threaded sim: a mutex is a deterministic logical id. Lock/unlock are
+// no-ops on one thread; the recursive shapes the real PAL mutex uses are not
+// needed and must not be emitted (they recurse under the sim target).
+export func mutexLock(handle: PalHandle) uses { Suspend } {
+    SIM_STATE.mutexHeld = handle.rawId
+}
+
+export pure func mutexUnlock(handle: PalHandle) {
+    const _ = handle
+    SIM_STATE.mutexHeld = 0
+}
+
+export pure func mutexDestroy(handle: PalHandle) {
+    const _ = handle
+}
+
+// Private u64 handle fast paths for the Thread.spawn / lock (...) lowering
+// interceptions. They mirror the exported ABI above but speak raw u64 ids.
+// Not part of the PAL export contract.
+func threadSpawnRaw(entry: u8 ro*, arg: u8 ro*): u64 uses { Spawn, Alloc.Heap } {
+    const _ = entry
+    const _ = arg
+    recordEvent(EV_THREAD, 2, 0, 0)
+    return 0
+}
+
+func mutexCreateRaw(): u64 uses { Alloc.Heap } {
+    const id = SIM_STATE.nextMutexId
+    SIM_STATE.nextMutexId += 1
+    recordEvent(EV_MUTEX, 4, id, 0)
+    return id
+}
+
+func mutexLockRaw(handle: u64) uses { Suspend } {
+    if handle == 0 {
+        raw {
+            trap()
+        }
+    }
+    recordEvent(EV_MUTEX, 5, handle, SIM_STATE.mutexHeld)
+    SIM_STATE.mutexHeld = handle
+}
+
+pure func mutexUnlockRaw(handle: u64) {
+    recordEvent(EV_MUTEX, 6, handle, SIM_STATE.mutexHeld)
+    SIM_STATE.mutexHeld = 0
+}
+
+pure func mutexDestroyRaw(handle: u64) {
+    recordEvent(EV_MUTEX, 7, handle, 0)
+}
