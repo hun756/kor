@@ -1,0 +1,84 @@
+// #expect_result(42)
+module main
+
+import std.lockfree { Epoch, EpochGuard }
+import sys.pal { alloc }
+
+// Sprint 80 (WT-D): one Epoch domain pins a reader slot through the
+// scalar @thread_local slot, retires a Trivial heap node, and proves
+// reclamation waits for the active guard: collect() while pinned
+// reclaims nothing, after unpin it reclaims exactly the retired node.
+// A second sequential domain reuses the announced slot and repeats the
+// retire/collect cycle.
+
+export struct Node {
+    export id: i64
+    export next: i64
+}
+
+func makeNode(id: i64): Node*? uses { Alloc.Heap } {
+    if const rawp = alloc(sizeOf<Node>(), alignOf<Node>()) {
+        let p: Node* = raw {
+            ptrCast<Node>(rawp)
+        }
+        raw {
+            ptrWrite(p, Node { id: id, next: 0 })
+        }
+        return p
+    }
+    return null
+}
+
+export func main(): i32 uses { Alloc.Heap } {
+    let ep = Epoch.new()
+    let g = Epoch.pin(inout ep)
+    if Epoch.activeReaders(inout ep) != 1 {
+        return -1
+    }
+    if Epoch.epochOf(inout ep) != g.pinnedEpoch() {
+        return -2
+    }
+    if const owned = makeNode(7) {
+        const node: Node* = owned
+        const before = raw {
+            ptrRead<Node>(node)
+        }
+        if before.id != 7 {
+            return -3
+        }
+        Epoch.deferRetire<Node>(inout ep, inout g, move node)
+    } else {
+        return -4
+    }
+    if Epoch.collect(inout ep) != 0 {
+        return -5
+    }
+    Epoch.unpin(inout ep, move g)
+    if Epoch.activeReaders(inout ep) != 0 {
+        return -6
+    }
+    if Epoch.collect(inout ep) != 1 {
+        return -7
+    }
+    let ep2 = Epoch.new()
+    let g2 = Epoch.pin(inout ep2)
+    if Epoch.activeReaders(inout ep2) != 1 {
+        return -8
+    }
+    if Epoch.epochOf(inout ep2) != g2.pinnedEpoch() {
+        return -9
+    }
+    if const owned2 = makeNode(9) {
+        const node2: Node* = owned2
+        Epoch.deferRetire<Node>(inout ep2, inout g2, move node2)
+    } else {
+        return -10
+    }
+    Epoch.unpin(inout ep2, move g2)
+    if Epoch.collect(inout ep2) != 1 {
+        return -11
+    }
+    (move ep2).free()
+    (move ep).free()
+    return 42
+}

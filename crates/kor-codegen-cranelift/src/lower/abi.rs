@@ -7,7 +7,7 @@ use kor_kir::{KirType, KirTypeId, KirValId};
 
 use crate::CodegenError;
 
-use super::{FunctionLowerer, LoweredVal};
+use super::{FunctionLowerer, LoweredVal, OkVal};
 
 impl FunctionLowerer<'_, '_, '_> {
     pub(super) fn runtime_component_types(
@@ -21,9 +21,7 @@ impl FunctionLowerer<'_, '_, '_> {
         match self.omega.types.get(ty) {
             Some(KirType::Result { ok, err }) => {
                 let mut components = vec![types::I8];
-                if let Some(ok_ty) = self.clif_type_id(*ok)? {
-                    components.push(ok_ty);
-                }
+                components.extend(self.ok_components(*ok)?);
                 let err_ty = self.clif_type_id(*err)?.ok_or_else(|| {
                     CodegenError::UnsupportedOp("Result error type is not a runtime type".into())
                 })?;
@@ -56,6 +54,21 @@ impl FunctionLowerer<'_, '_, '_> {
         }
     }
 
+    /// ABI components of a `Result` success payload. Options and slices
+    /// expand into several registers; everything else is one component.
+    fn ok_components(&self, ok: KirTypeId) -> Result<Vec<Type>, CodegenError> {
+        match self.omega.types.get(ok) {
+            Some(KirType::Option(inner)) => {
+                let mut components = vec![types::I8];
+                components.extend(self.option_payload_types(*inner)?);
+                Ok(components)
+            }
+            Some(KirType::Slice { .. }) => Ok(vec![self.pointer_type, self.pointer_type]),
+            Some(KirType::Linear(inner)) => self.ok_components(*inner),
+            _ => Ok(self.clif_type_id(ok)?.into_iter().collect()),
+        }
+    }
+
     pub(super) fn is_slice_like(&self, ty: KirTypeId) -> bool {
         match self.omega.types.get(ty) {
             Some(KirType::Slice { .. }) => true,
@@ -84,9 +97,7 @@ impl FunctionLowerer<'_, '_, '_> {
                     ));
                 }
                 let mut components = vec![types::I64];
-                if let Some(ok_ty) = self.clif_type_id(*ok)? {
-                    components.push(ok_ty);
-                }
+                components.extend(self.ok_components(*ok)?);
                 Ok(components)
             }
             Some(KirType::Option(inner)) => {
@@ -191,9 +202,7 @@ impl FunctionLowerer<'_, '_, '_> {
                 })?;
                 let tag = self.pack_result_tag(is_ok, err_val, err_ty);
                 let mut values = vec![tag];
-                if let Some(ok_val) = ok_val {
-                    values.push(ok_val);
-                }
+                values.extend(ok_val.flatten());
                 Ok(values)
             }
             LoweredVal::Option { is_some, val } => Ok(vec![is_some, val]),
@@ -214,8 +223,8 @@ impl FunctionLowerer<'_, '_, '_> {
             .ok_or_else(|| CodegenError::UnsupportedOp("value has no KIR type".into()))?;
         match self.omega.types.get(ty).cloned() {
             Some(KirType::Result { ok, err }) => {
-                let has_ok = self.clif_type_id(ok)?.is_some();
-                let expected = 1 + usize::from(has_ok);
+                let ok_count = self.ok_components(ok)?.len();
+                let expected = 1 + ok_count;
                 if components.len() != expected {
                     return Err(CodegenError::UnsupportedOp(
                         "result ABI component arity mismatch".into(),
@@ -225,9 +234,10 @@ impl FunctionLowerer<'_, '_, '_> {
                     CodegenError::UnsupportedOp("Result error type is not a runtime type".into())
                 })?;
                 let (is_ok, err_val) = self.unpack_result_tag(components[0], err_ty);
+                let ok_val = self.ok_val_from_components(ok, &components[1..])?;
                 Ok(LoweredVal::Result {
                     is_ok,
-                    ok_val: has_ok.then(|| components[1]),
+                    ok_val,
                     err_val,
                 })
             }
@@ -263,6 +273,32 @@ impl FunctionLowerer<'_, '_, '_> {
                 })
             }
             _ => self.lowered_from_components(value, components),
+        }
+    }
+
+    /// Rebuilds a `Result` success payload from its ABI components.
+    fn ok_val_from_components(
+        &self,
+        ok: KirTypeId,
+        components: &[Value],
+    ) -> Result<OkVal, CodegenError> {
+        match self.omega.types.get(ok) {
+            Some(KirType::Option(_)) if components.len() == 2 => Ok(OkVal::Option {
+                is_some: components[0],
+                val: components[1],
+            }),
+            Some(KirType::Slice { .. }) if components.len() == 2 => Ok(OkVal::Slice {
+                ptr: components[0],
+                len: components[1],
+            }),
+            Some(KirType::Linear(inner)) => self.ok_val_from_components(*inner, components),
+            _ => match components {
+                [] => Ok(OkVal::None),
+                [value] => Ok(OkVal::Scalar(*value)),
+                _ => Err(CodegenError::UnsupportedOp(
+                    "unexpected result success component count".into(),
+                )),
+            },
         }
     }
 
@@ -303,14 +339,14 @@ impl FunctionLowerer<'_, '_, '_> {
             .ok_or_else(|| CodegenError::UnsupportedOp("value has no KIR type".into()))?;
         match self.omega.types.get(ty) {
             Some(KirType::Result { ok, .. }) => {
-                let has_ok = self.clif_type_id(*ok)?.is_some();
-                let expected = 2 + usize::from(has_ok);
+                let ok_count = self.ok_components(*ok)?.len();
+                let expected = 2 + ok_count;
                 if components.len() != expected {
                     return Err(CodegenError::UnsupportedOp(
                         "result component arity mismatch".into(),
                     ));
                 }
-                let ok_val = if has_ok { Some(components[1]) } else { None };
+                let ok_val = self.ok_val_from_components(*ok, &components[1..1 + ok_count])?;
                 Ok(LoweredVal::Result {
                     is_ok: components[0],
                     ok_val,
@@ -371,9 +407,7 @@ impl FunctionLowerer<'_, '_, '_> {
                 err_val,
             } => {
                 let mut values = vec![is_ok];
-                if let Some(ok_val) = ok_val {
-                    values.push(ok_val);
-                }
+                values.extend(ok_val.flatten());
                 values.push(err_val);
                 values
             }

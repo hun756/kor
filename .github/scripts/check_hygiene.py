@@ -13,7 +13,13 @@ ROOT = Path(__file__).resolve().parents[2]
 KOR1 = ROOT / "kor1"
 RT_KR = KOR1 / "sys" / "rt.kr"
 GENERATED_EXEMPT = {"kor1/syntax/ast_gen.kr"}
-PAL_EXPORT_FILES = ("pal.kr", "pal_linux.kr", "pal_wasm.kr", "pal_windows.kr")
+PAL_EXPORT_FILES = (
+    "pal.kr",
+    "pal_linux.kr",
+    "pal_wasm.kr",
+    "pal_windows.kr",
+    "pal/sim.kr",
+)
 # Negative fixtures that intentionally spell the retired syntax to assert E0101.
 RETIRED_SYNTAX_EXEMPT = {
     "tests/conformance/0.0.4/compile_fail/profile_attr_removed_e0101/main.kr",
@@ -206,10 +212,12 @@ def main() -> None:
         fail("kor1/sys/rt.kr must declare zero runtime externs:\n" + "\n".join(bare))
 
     # 2b. Every OS ABI extern in a PAL file carries an explicit trust table;
-    # externs are counted per PAL file (portable vs each target PAL).
-    pal_files = sorted((KOR1 / "sys").glob("pal*.kr"))
-    pal_names_present = {path.name for path in pal_files}
-    missing_pal_files = [name for name in PAL_EXPORT_FILES if name not in pal_names_present]
+    # externs are counted per PAL file (portable vs each target PAL), and the
+    # sim PAL is pure KOR: its extern count must stay exactly zero.
+    pal_files = [KOR1 / "sys" / name for name in PAL_EXPORT_FILES]
+    missing_pal_files = [
+        path.relative_to(ROOT).as_posix() for path in pal_files if not path.is_file()
+    ]
     if missing_pal_files:
         fail("missing PAL implementation file(s): " + ", ".join(missing_pal_files))
     pal_extern_counts: dict[str, int] = {}
@@ -229,9 +237,10 @@ def main() -> None:
         "envGet",
     }
     for pal in pal_files:
+        pal_name = pal.relative_to(KOR1 / "sys").as_posix()
         pal_text = pal.read_text(encoding="utf-8")
         pal_lines = pal_text.splitlines()
-        pal_exports[pal.name] = extract_pal_exports(pal_text)
+        pal_exports[pal_name] = extract_pal_exports(pal_text)
         externs = 0
         for number, line in enumerate(pal_lines, 1):
             code = line.split("//", 1)[0]
@@ -267,9 +276,20 @@ def main() -> None:
                         "hostName must stay pure (no effect ceiling): "
                         f"{pal.relative_to(ROOT)}:{number}: {line.strip()}"
                     )
-        pal_extern_counts[pal.name] = externs
+        if pal_name == "pal/sim.kr":
+            sim_externs = [
+                f"{number}: {line.strip()}"
+                for number, line in enumerate(pal_lines, 1)
+                if 'extern "C"' in line or line.lstrip().startswith("extern ")
+            ]
+            if sim_externs:
+                fail(
+                    "kor1/sys/pal/sim.kr must declare zero externs "
+                    "(the sim PAL is pure KOR):\n" + "\n".join(sim_externs)
+                )
+        pal_extern_counts[pal_name] = externs
 
-    # 2b-ii. All four PAL implementations export the same function surface:
+    # 2b-ii. All five PAL implementations export the same function surface:
     # identical names, signatures (params, return, error channel) and effects.
     baseline_pal = PAL_EXPORT_FILES[0]
     baseline_exports = pal_exports[baseline_pal]

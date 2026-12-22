@@ -1,0 +1,144 @@
+module std.sharded_map
+
+import std.flat_map { FlatMap, keyHash }
+import std.list { List }
+import sys.pal { mutexCreate, mutexDestroy, mutexLock, mutexUnlock }
+import sys.pal.contract { PalHandle }
+import sys.sync { CancelErr }
+
+// =============================================================================
+// Sprint 80: lock-sharded hash map.
+//
+// This is deliberately NOT a wait-free hash map: the map stores N independent
+// shard mutexes (one `FlatMap` per shard) and every operation locks exactly
+// one shard. Shards are never nested, so there is no lock-ordering hazard and
+// no numeric rank; contention scales with the shard count. Strict
+// lock-freedom is claimed only by `std.lockfree` (SpscRing / MpmcQueue /
+// Epoch).
+//
+// Locking contract: each shard owns the same PAL mutex primitive `sys.sync`
+// wraps (`mutexCreate`/`mutexLock`/`mutexUnlock`/`mutexDestroy`), acquired for
+// one shard at a time with `Suspend + Lock` effects. The callback form
+// (`Mutex.withLock`) is not used because closure bodies inside generic
+// methods cannot yet monomorphise a generic parameter type on this compiler
+// generation; ordinary generic methods are used instead. Between lock and
+// unlock the code does not suspend, block, call foreign code or take a second
+// lock, and every path unlocks (FlatMap operations below never throw: OOM
+// traps by contract).
+//
+// The public signatures keep the `! CancelErr` channel from the design:
+// CancelErr is the cooperative-cancellation error of the locking layer and
+// callers already handle it explicitly. No ambient token is added in KOR-1
+// and the PAL mutex wait itself is not cancellable.
+//
+// Alpha notes:
+//   - `shardOf` hashes the key with `std.flat_map.keyHash` and reduces modulo
+//     the shard count; it is allocation-free.
+//   - Zero shards or a zero per-shard capacity is a deterministic runtime
+//     `trap()` (no new diagnostic code).
+//   - `K`/`V` follow FlatMap's existing bounds (not pinned, not linear).
+// =============================================================================
+
+export meta const SHARD_COUNT_DEFAULT: usize = 16
+
+export meta const SHARD_MIN_CAP: usize = 16
+
+export class Shard<K, V> {
+    export map: FlatMap<K, V>
+
+    export static func withCapacity(cap: usize): Shard<K, V> uses { Alloc.Heap } {
+        return Shard<K, V> { map: FlatMap<K, V>.withCapacity(cap) }
+    }
+}
+
+export class ShardedMap<K, V> {
+    private shards: List<Shard<K, V>>
+    private locks: List<u64>
+    private shardCount: usize
+
+    export static func new(): ShardedMap<K, V> uses { Alloc.Heap } =>
+    ShardedMap<K, V>.withCapacity(SHARD_COUNT_DEFAULT, SHARD_MIN_CAP)
+
+    export static func withCapacity(shards: usize, perShard: usize): ShardedMap<K, V> uses { Alloc.Heap } {
+        if shards == 0 || perShard == 0 {
+            trap()
+        }
+        let shardList = List<Shard<K, V>>.withCapacity(shards)
+        let lockList = List<u64>.withCapacity(shards)
+        for _ in 0..shards {
+            shardList.pushMove(Shard<K, V>.withCapacity(perShard))
+            let failed = false
+            const handle = mutexCreate() catch (e) => {
+                failed = true
+                PalHandle.invalid()
+            }
+            if failed {
+                trap()
+            }
+            lockList.push(handle.rawId)
+        }
+        return ShardedMap<K, V> {
+            shards: shardList,
+            locks: lockList,
+            shardCount: shards
+        }
+    }
+
+    export func shardCountOf(): usize => this.shardCount
+
+    export func shardOf(key: K): usize forbids { Blocking, Unbounded, Foreign } =>
+    (keyHash<K>(key) % (this.shardCount as u64)).toUsize()
+
+    export inout func len(): usize ! CancelErr uses { Suspend, Lock } {
+        let total: usize = 0
+        for i in 0..this.shardCount {
+            const handle = this.locks.asSlice()[i]
+            mutexLock(PalHandle { rawId: handle })
+            total += this.shards.atMut(i).map.len()
+            mutexUnlock(PalHandle { rawId: handle })
+        }
+        return total
+    }
+
+    export inout func insert(key: K, val: V): bool ! CancelErr uses { Suspend, Lock, Alloc.Heap } {
+        const idx = this.shardOf(key)
+        const handle = this.locks.asSlice()[idx]
+        mutexLock(PalHandle { rawId: handle })
+        const inserted = this.shards.atMut(idx).map.insert(key, move val)
+        mutexUnlock(PalHandle { rawId: handle })
+        return inserted
+    }
+
+    export inout func get(key: K): V? ! CancelErr uses { Suspend, Lock } {
+        const idx = this.shardOf(key)
+        const handle = this.locks.asSlice()[idx]
+        mutexLock(PalHandle { rawId: handle })
+        const out = this.shards.atMut(idx).map.get(key)
+        mutexUnlock(PalHandle { rawId: handle })
+        return out
+    }
+
+    export inout func contains(key: K): bool ! CancelErr uses { Suspend, Lock } {
+        const idx = this.shardOf(key)
+        const handle = this.locks.asSlice()[idx]
+        mutexLock(PalHandle { rawId: handle })
+        const found = this.shards.atMut(idx).map.contains(key)
+        mutexUnlock(PalHandle { rawId: handle })
+        return found
+    }
+
+    export inout func remove(key: K): bool ! CancelErr uses { Suspend, Lock } {
+        const idx = this.shardOf(key)
+        const handle = this.locks.asSlice()[idx]
+        mutexLock(PalHandle { rawId: handle })
+        const removed = this.shards.atMut(idx).map.remove(key)
+        mutexUnlock(PalHandle { rawId: handle })
+        return removed
+    }
+
+    destroy {
+        for i in 0..this.shardCount {
+            mutexDestroy(PalHandle { rawId: this.locks.asSlice()[i] })
+        }
+    }
+}

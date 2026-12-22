@@ -50,25 +50,24 @@ pub(super) fn sig_returns_via_sret(
     };
     let mut count = 0usize;
     for result in results {
-        count += result_abi_count(omega, *result, pointer_type)?;
+        count += abi_param_count(omega, *result, pointer_type)?;
     }
     Ok(count > 2)
 }
 
-fn result_abi_count(
+/// Number of ABI parameters `push_signature_types` emits for `ty`.
+fn abi_param_count(
     omega: &Omega,
     ty: KirTypeId,
     pointer_type: Type,
 ) -> Result<usize, CodegenError> {
     match omega.types.get(ty) {
-        Some(KirType::Result { ok, .. }) => {
-            Ok(1 + usize::from(clif_type(omega, *ok, pointer_type)?.is_some()))
-        }
+        Some(KirType::Result { ok, .. }) => Ok(1 + abi_param_count(omega, *ok, pointer_type)?),
         Some(KirType::Option(inner)) => {
             Ok(1 + option_payload_abi_count(omega, *inner, pointer_type)?)
         }
         Some(KirType::Slice { .. }) => Ok(2),
-        Some(KirType::Linear(inner)) => result_abi_count(omega, *inner, pointer_type),
+        Some(KirType::Linear(inner)) => abi_param_count(omega, *inner, pointer_type),
         _ => Ok(usize::from(clif_type(omega, ty, pointer_type)?.is_some())),
     }
 }

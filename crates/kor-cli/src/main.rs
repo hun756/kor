@@ -36,7 +36,9 @@ fn main() -> ExitCode {
         println!("  ir build <file.kbc> -o <file.wasm> --target wasm32 [--shared|--lib]");
         println!("  new <name> [--bin|--lib]");
         println!("  run <file.kr>");
-        println!("  test <file.kr | dir> [--filter <pat>] [--seed <u64|0x...>] [--json] [--aot]");
+        println!(
+            "  test <file.kr | dir> [--filter <pat>] [--seed <u64|0x...>] [--sim] [--json] [--aot]"
+        );
         println!("  build <file.kr> --emit-obj <path>");
         println!("  build <file.kr> -o <exe> [--release]");
         println!("  build <file.kr> -o <lib> [--shared|--static]");
@@ -603,6 +605,7 @@ fn run_test(arguments: &[String]) -> ExitCode {
     let mut seed: Option<u64> = None;
     let mut aot = false;
     let mut json = false;
+    let mut sim = false;
     let mut i = 0;
     while i < arguments.len() {
         let a = &arguments[i];
@@ -626,6 +629,9 @@ fn run_test(arguments: &[String]) -> ExitCode {
         } else if a == "--aot" {
             aot = true;
             i += 1;
+        } else if a == "--sim" {
+            sim = true;
+            i += 1;
         } else if a == "--json" {
             json = true;
             i += 1;
@@ -634,7 +640,7 @@ fn run_test(arguments: &[String]) -> ExitCode {
             i += 1;
         } else {
             eprintln!(
-                "usage: kor test <file.kr | dir> [--filter <pat>] [--seed <u64|0x...>] [--json] [--aot]"
+                "usage: kor test <file.kr | dir> [--filter <pat>] [--seed <u64|0x...>] [--sim] [--json] [--aot]"
             );
             return ExitCode::from(2);
         }
@@ -642,7 +648,7 @@ fn run_test(arguments: &[String]) -> ExitCode {
     let effective_seed = seed.unwrap_or(DEFAULT_TEST_SEED);
     let Some(target) = target else {
         eprintln!(
-            "usage: kor test <file.kr | dir> [--filter <pat>] [--seed <u64|0x...>] [--json] [--aot]"
+            "usage: kor test <file.kr | dir> [--filter <pat>] [--seed <u64|0x...>] [--sim] [--json] [--aot]"
         );
         return ExitCode::from(2);
     };
@@ -680,6 +686,7 @@ fn run_test(arguments: &[String]) -> ExitCode {
             filter.as_deref(),
             effective_seed,
             aot,
+            sim,
             multi && !json,
             json,
         ) {
@@ -717,6 +724,7 @@ fn run_one_test_file(
     filter: Option<&str>,
     seed: u64,
     aot: bool,
+    sim: bool,
     verbose_header: bool,
     quiet: bool,
 ) -> Result<(u64, u64, u64, bool, Vec<TestOutcome>), ExitCode> {
@@ -737,8 +745,9 @@ fn run_one_test_file(
             .unwrap_or_else(|| "test".to_string())
     ));
     let parent = file.parent().unwrap_or_else(|| Path::new("."));
-    let emitted = daemon::worker_command(&worker)
-        .arg("emit")
+    let test_target = if sim { "sim" } else { host_target() };
+    let mut emit = daemon::worker_command(&worker);
+    emit.arg("emit")
         .arg("--test")
         .arg(file)
         .arg("-o")
@@ -746,8 +755,12 @@ fn run_one_test_file(
         .current_dir(parent)
         .stdin(std::process::Stdio::null())
         .env("KOR1_NO_CACHE", "1")
-        .envs(kor_cli::workspace::target_env(host_target()))
-        .output();
+        .envs(kor_cli::workspace::target_env(test_target));
+    if sim {
+        // The kor1 test harness bakes `SimRuntime.reset(seed)` from this.
+        emit.env("KOR_TEST_SEED", seed.to_string());
+    }
+    let emitted = emit.output();
     match emitted {
         Ok(out) if out.status.success() => {}
         Ok(out) => {
@@ -770,9 +783,9 @@ fn run_one_test_file(
         }
     }
     let output = if aot {
-        run_test_aot(&temp_kbc, filter, seed)
+        run_test_aot(&temp_kbc, filter, seed, sim)
     } else {
-        run_test_jit_child(&temp_kbc, filter, seed)
+        run_test_jit_child(&temp_kbc, filter, seed, sim)
     };
     let _ = std::fs::remove_file(&temp_kbc);
     let output = output?;
@@ -786,6 +799,12 @@ fn run_one_test_file(
     let stdout_text = String::from_utf8_lossy(&output.stdout).to_string();
     let outcomes = parse_test_outcomes(&stdout_text);
     let (passed, failed, filtered, has_summary) = parse_test_summary(&stdout_text);
+    if !has_summary && sim && output.status.success() {
+        // The simulation PAL records console output in its own trace instead
+        // of writing host stdout, so the harness summary is never observable
+        // here; the harness exit code still carries pass/fail.
+        return Ok((passed, failed, filtered, true, outcomes));
+    }
     let ok = output.status.success() && has_summary && failed == 0;
     if !has_summary {
         // The harness died mid-run (trap/assert exit): report failure.
@@ -823,6 +842,7 @@ fn test_env_command(
     mut command: std::process::Command,
     filter: Option<&str>,
     seed: u64,
+    sim: bool,
 ) -> std::process::Command {
     match filter {
         Some(value) => {
@@ -833,6 +853,9 @@ fn test_env_command(
         }
     }
     command.env("KOR_TEST_SEED", seed.to_string());
+    if sim {
+        command.env("KOR_TARGET", "sim");
+    }
     command
 }
 
@@ -840,6 +863,7 @@ fn run_test_jit_child(
     kbc: &Path,
     filter: Option<&str>,
     seed: u64,
+    sim: bool,
 ) -> Result<std::process::Output, ExitCode> {
     let exe = std::env::current_exe().map_err(|_| ExitCode::from(1))?;
     let mut command = std::process::Command::new(exe);
@@ -847,7 +871,7 @@ fn run_test_jit_child(
         .arg("__kor_test_child")
         .arg(kbc)
         .stdin(std::process::Stdio::null());
-    test_env_command(command, filter, seed)
+    test_env_command(command, filter, seed, sim)
         .output()
         .map_err(|_| ExitCode::from(1))
 }
@@ -856,6 +880,7 @@ fn run_test_aot(
     kbc: &Path,
     filter: Option<&str>,
     seed: u64,
+    sim: bool,
 ) -> Result<std::process::Output, ExitCode> {
     let (mut omega, _decode_ms, _cap_mask) = load_decoded_kbc(&kbc.to_string_lossy())?;
     // The harness entry becomes the process entry; a user `main`
@@ -900,7 +925,7 @@ fn run_test_aot(
     let _ = timed;
     let mut command = std::process::Command::new(&exe);
     command.stdin(std::process::Stdio::null());
-    let output = test_env_command(command, filter, seed)
+    let output = test_env_command(command, filter, seed, sim)
         .output()
         .map_err(|_| ExitCode::from(1));
     let _ = std::fs::remove_file(&exe);
@@ -1456,7 +1481,8 @@ fn print_jit_cgu_line(compile_ms: u64) {
 
 /// Sprint 45: emit one entry file through the kor1 worker and load
 /// the resulting KBC module (shared by `kor run` default mode).
-fn emit_stage1_kbc(path: &str) -> Result<kor_kir::Omega, ExitCode> {
+/// `sim` selects the deterministic simulation PAL target at emit time.
+fn emit_stage1_kbc(path: &str, sim: bool) -> Result<kor_kir::Omega, ExitCode> {
     let Some(worker) = daemon::find_worker() else {
         eprintln!(
             "kor: kor1 worker binary not found; set KOR1_BIN or run `cargo xtask bootstrap` first"
@@ -1481,6 +1507,7 @@ fn emit_stage1_kbc(path: &str) -> Result<kor_kir::Omega, ExitCode> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    let target = if sim { "sim" } else { host_target() };
     let emitted = daemon::worker_command(&worker)
         .arg("emit")
         .arg(&entry_path)
@@ -1489,7 +1516,7 @@ fn emit_stage1_kbc(path: &str) -> Result<kor_kir::Omega, ExitCode> {
         .current_dir(parent)
         .stdin(std::process::Stdio::null())
         .env("KOR1_NO_CACHE", "1")
-        .envs(kor_cli::workspace::target_env(host_target()))
+        .envs(kor_cli::workspace::target_env(target))
         .output();
     let loaded = match emitted {
         Ok(out) if out.status.success() => load_decoded_kbc(&temp_kbc.to_string_lossy()),
@@ -1523,8 +1550,11 @@ fn run_source(arguments: &[String]) -> ExitCode {
     // Sprint 45: Stage-1 (kor1) is the default frontend for `kor run`;
     // --stage0 keeps the Rust Stage-0 frontend + lowering.
     let stage0 = source_arguments.iter().any(|a| a == "--stage0");
+    // --sim selects the deterministic simulation PAL target for the
+    // Stage-1 emit (ignored by the Stage-0 frontend).
+    let sim = source_arguments.iter().any(|a| a == "--sim");
     let Some(path) = source_path(source_arguments) else {
-        eprintln!("usage: kor run <file.kr> [--aot] [--stage0] [-- <args...>]");
+        eprintln!("usage: kor run <file.kr> [--aot] [--stage0] [--sim] [-- <args...>]");
         return ExitCode::from(2);
     };
     let mut program_args = vec![path.clone()];
@@ -1550,7 +1580,7 @@ fn run_source(arguments: &[String]) -> ExitCode {
         }
         (omega, verify_started.elapsed().as_millis() as u64, true)
     } else {
-        match emit_stage1_kbc(&path) {
+        match emit_stage1_kbc(&path, sim) {
             Ok(omega) => (omega, 0, false),
             Err(code) => return code,
         }

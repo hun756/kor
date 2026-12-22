@@ -1,0 +1,66 @@
+// #expect_result(42)
+module main
+
+import sys.sync { CancelErr, CancelToken, Channel, Mutex, TaskScope, Thread }
+
+// Sprint 80 (WT-D): explicit cooperative cancellation. A scoped worker
+// waits in recvCancelable on a bounded(1) channel; the main thread sends a
+// value, cancels the scope, and drains whatever the worker did not take, so
+// the message is never lost. sendCancelable with the cancelled token must
+// report CancelErr. No wildcard catch/switch over CancelErr is used.
+
+export class CancelArg {
+    export ch: Channel<i64>
+    export token: CancelToken
+    export got: Mutex<i64>
+}
+
+func cancelWorker(inout arg: CancelArg) uses { Thread, Alloc.Heap, Suspend, Lock } {
+    const v = arg.ch.recvCancelable(in arg.token) catch (e) => switch e {
+        CancelErr.Cancelled => -1
+    }
+    lock (g = arg.got) {
+        if const x = v {
+            g = x
+        } else {
+            g = -1
+        }
+    }
+}
+
+export func main(): i32 uses { Thread, Alloc.Heap, Suspend, Lock } {
+    let arg = CancelArg {
+        ch: Channel<i64>.bounded(1),
+        token: CancelToken.new(raw { ptrNull<u64>() }),
+        got: Mutex<i64>.new(-1)
+    }
+    let drained: i64 = -1
+    let sendCancelled = false
+    scope (s) {
+        arg.token = s.token()
+        s.spawn(cancelWorker, arg)
+        if !arg.ch.trySend(7) {
+            drained = -2
+        }
+        s.cancel()
+        if const left = arg.ch.tryRecv() {
+            drained = left
+        }
+        arg.ch.sendCancelable(in s.token(), 9) catch (e) => switch e {
+            CancelErr.Cancelled => {
+                sendCancelled = true
+            }
+        }
+    }
+    let observed: i64 = -1
+    lock (g = arg.got) {
+        observed = g
+    }
+    if observed != 7 && drained != 7 {
+        return -1
+    }
+    if !sendCancelled {
+        return -2
+    }
+    return 42
+}

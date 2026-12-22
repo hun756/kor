@@ -23,6 +23,17 @@ struct PreparedFixture {
     original: PathBuf,
     sanitized: PathBuf,
     expected: Option<BTreeSet<String>>,
+    /// `// #target(sim)` header: selects the PAL target for kor1 runs.
+    target: Option<String>,
+}
+
+/// Applies a fixture's `// #target(...)` header to a kor1 invocation.
+/// Only the sim target is meaningful today; production fixtures keep the
+/// ambient environment. `KOR1_NO_CACHE` avoids cross-target cache noise.
+fn apply_target_env(command: &mut Command, fixture: &PreparedFixture) {
+    if fixture.target.as_deref() == Some("sim") {
+        command.env("KOR_TARGET", "sim").env("KOR1_NO_CACHE", "1");
+    }
 }
 
 fn collect_files(directory: &Path, output: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -53,6 +64,7 @@ fn prepare_fixture(path: &Path, root: &Path, fixtures: &Path) -> Result<Prepared
     let source = fs::read_to_string(path)
         .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
     let mut expected = None;
+    let mut target = None;
     let mut sanitized_source = String::new();
     for line in source.lines() {
         if let Some(rest) = line.strip_prefix("#compile_fail(") {
@@ -79,6 +91,26 @@ fn prepare_fixture(path: &Path, root: &Path, fixtures: &Path) -> Result<Prepared
                 ));
             }
             expected = Some(std::mem::take(&mut codes));
+        } else if let Some(rest) = line.trim().strip_prefix("// #target(") {
+            // Harness header, not language syntax: only `sim` exists today.
+            let Some(name) = rest.strip_suffix(')') else {
+                return Err(format!("malformed #target header in {}", path.display()));
+            };
+            let name = name.trim();
+            if name != "sim" {
+                return Err(format!(
+                    "unknown #target `{name}` in {} (expected `sim`)",
+                    path.display()
+                ));
+            }
+            if let Some(previous) = &target
+                && previous != name
+            {
+                return Err(format!("conflicting #target headers in {}", path.display()));
+            }
+            target = Some(name.to_string());
+            sanitized_source.push_str(line);
+            sanitized_source.push('\n');
         } else {
             sanitized_source.push_str(line);
             sanitized_source.push('\n');
@@ -109,6 +141,7 @@ fn prepare_fixture(path: &Path, root: &Path, fixtures: &Path) -> Result<Prepared
         original: path.to_path_buf(),
         sanitized,
         expected,
+        target,
     })
 }
 
@@ -244,6 +277,7 @@ fn run_stage0(jobs: Option<usize>) -> Result<(), String> {
         "0.0.4",
         "0.2.2-alpha.2",
         "0.2.3-alpha.1",
+        "0.2.3",
         "0.2.4",
     ]
     .iter()
@@ -362,6 +396,7 @@ fn run_stage1(report: bool, positive_only: bool, jobs: Option<usize>) -> Result<
         "0.0.4",
         "0.2.2-alpha.2",
         "0.2.3-alpha.1",
+        "0.2.3",
         "0.2.4",
     ]
     .iter()
@@ -706,10 +741,13 @@ fn run_stage1_negative(
     fixture: &PreparedFixture,
     expected: &BTreeSet<String>,
 ) -> Result<(), String> {
-    let output = Command::new(kor1)
+    let mut command = Command::new(kor1);
+    command
         .arg("check")
         .arg("--machine")
-        .arg(&fixture.sanitized)
+        .arg(&fixture.sanitized);
+    apply_target_env(&mut command, fixture);
+    let output = command
         .output()
         .map_err(|error| format!("failed to run kor1: {error}"))?;
     let observed = kor1_diag_codes(&output.stdout);
@@ -782,11 +820,14 @@ fn run_v2_positive(kor1: &Path, root: &Path, fixture: &PreparedFixture) -> Resul
         }
     }
     if check_only {
-        let output = Command::new(kor1)
+        let mut command = Command::new(kor1);
+        command
             .current_dir(root)
             .arg("check")
             .arg("--machine")
-            .arg(&fixture.sanitized)
+            .arg(&fixture.sanitized);
+        apply_target_env(&mut command, fixture);
+        let output = command
             .output()
             .map_err(|error| format!("failed to run kor1: {error}"))?;
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -804,10 +845,10 @@ fn run_v2_positive(kor1: &Path, root: &Path, fixture: &PreparedFixture) -> Resul
             fixture.original.display()
         ));
     };
-    let output = Command::new(kor1)
-        .current_dir(root)
-        .arg("run")
-        .arg(&fixture.sanitized)
+    let mut command = Command::new(kor1);
+    command.current_dir(root).arg("run").arg(&fixture.sanitized);
+    apply_target_env(&mut command, fixture);
+    let output = command
         .output()
         .map_err(|error| format!("failed to run kor1: {error}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -862,4 +903,49 @@ fn unquote(text: &str) -> String {
         .replace("\\n", "\n")
         .replace("\\\"", "\"")
         .replace("\\\\", "\\")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "kor-xtask-conformance-{label}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn target_header_selects_sim_and_keeps_comment() {
+        let dir = scratch("target");
+        let fixture = dir.join("case.kr");
+        fs::write(
+            &fixture,
+            "#compile_fail(E0001)\n// #target(sim)\nmodule main\n",
+        )
+        .unwrap();
+        let prepared = prepare_fixture(&fixture, &dir, &dir).unwrap();
+        assert_eq!(prepared.target.as_deref(), Some("sim"));
+        assert!(prepared.expected.is_some());
+        let sanitized = fs::read_to_string(&prepared.sanitized).unwrap();
+        assert!(!sanitized.contains("#compile_fail"));
+        assert!(sanitized.contains("// #target(sim)"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_target_header_is_rejected() {
+        let dir = scratch("unknown");
+        let fixture = dir.join("case.kr");
+        fs::write(&fixture, "// #target(wasm32)\nmodule main\n").unwrap();
+        match prepare_fixture(&fixture, &dir, &dir) {
+            Ok(_) => panic!("unknown #target must be rejected"),
+            Err(error) => assert!(error.contains("unknown #target"), "{error}"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

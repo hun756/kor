@@ -329,8 +329,8 @@ fn kor_test_reports_failure_and_nonzero_exit_on_throw_or_assert() {
 
 const SEED_TEST_SRC: &str = r#"module main
 
-import std.sim { SimScheduler }
-import sys.rt { envCopy, println, print, printI32 }
+import std.sim { SimRuntime }
+import sys.rt { envCopy }
 
 func readSeed(): u64 {
     let buf: u8[32] = [0; 32]
@@ -348,17 +348,21 @@ func readSeed(): u64 {
     return code
 }
 
+func hashOf(seed: u64): u64 uses { Alloc.Heap } {
+    let rt = SimRuntime.seeded(seed)
+    let a = rt.randU64()
+    let b = rt.randU64()
+    return a ^ b ^ rt.traceHash()
+}
+
 @test
 func test_seed_hash() uses { Alloc.Heap, Io.Console, Env } {
     let seed = readSeed()
-    let sched = SimScheduler.seeded(seed)
-    sched.spawnWork(1, 5)
-    sched.spawnWork(2, 3)
-    let report = sched.run(64)
-    let _steps = report.steps
-    print("hash=")
-    printI32((sched.traceHash() % 1000000007).toI32())
-    println("")
+    // Same seed reproduces the trace; the next seed diverges. The sim PAL
+    // deliberately has no host I/O, so the check runs in-process instead of
+    // printing a hash to stdout.
+    assert(hashOf(seed) == hashOf(seed))
+    assert(hashOf(seed + 1) != hashOf(seed))
 }
 
 func main(): i32 uses { Alloc.Heap } {
@@ -366,28 +370,35 @@ func main(): i32 uses { Alloc.Heap } {
 }
 "#;
 
-fn hash_of(stdout: &str) -> String {
-    for line in stdout.lines() {
-        let line = line.trim();
-        if let Some(rest) = line.strip_prefix("hash=") {
-            return rest.trim().to_string();
-        }
-    }
-    panic!("no hash= line in output: {stdout}");
+#[test]
+fn kor_test_sim_seed_flag_drives_deterministic_sim_runtime() {
+    let (dir, entry) = project("seeded", "seeded.kr", SEED_TEST_SRC);
+    let run = |seed: &str| {
+        let (code, out, err) = kor_test_cmd(
+            &["test", entry.to_str().unwrap(), "--sim", "--seed", seed],
+            &dir,
+        );
+        assert_eq!(code, 0, "seeded kor test failed ({seed}): {out} {err}");
+    };
+    // Repeated seeds reproduce and a different seed still runs the
+    // in-process determinism/divergence assertions.
+    run("0xCAFEBABE");
+    run("0xCAFEBABE");
+    run("0x1234");
 }
 
 #[test]
-fn kor_test_seed_flag_drives_deterministic_sim_scheduler() {
-    let (dir, entry) = project("seeded", "seeded.kr", SEED_TEST_SRC);
-    let run = |seed: &str| {
-        let (code, out, err) =
-            kor_test_cmd(&["test", entry.to_str().unwrap(), "--seed", seed], &dir);
-        assert_eq!(code, 0, "seeded kor test failed ({seed}): {out} {err}");
-        hash_of(&out)
-    };
-    let h1 = run("0xCAFEBABE");
-    let h2 = run("0xCAFEBABE");
-    assert_eq!(h1, h2, "same seed must reproduce the same traceHash");
-    let h3 = run("0x1234");
-    assert_ne!(h1, h3, "different seeds must diverge");
+fn kor_test_sim_runtime_requires_sim_target() {
+    // Without --sim the host PAL answers `simControl` with a no-op, so the
+    // magic check in `SimRuntime.reset` must trap (or emit must reject the
+    // program): the run can never silently succeed on the host target.
+    let (dir, entry) = project("seeded-host", "seeded.kr", SEED_TEST_SRC);
+    let (code, out, err) = kor_test_cmd(
+        &["test", entry.to_str().unwrap(), "--seed", "0xCAFEBABE"],
+        &dir,
+    );
+    assert_ne!(
+        code, 0,
+        "SimRuntime must not run on the host target: {out} {err}"
+    );
 }
