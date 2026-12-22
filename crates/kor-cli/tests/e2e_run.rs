@@ -1672,8 +1672,8 @@ fn checks_workspaces_with_kor1_sema() {
     // joined the runtime auto-load path (sys.rt imports them).
     // 177 after v0.2.1-alpha.1: sys.pal.contract and app.fs_walk joined.
     // 178 after v0.2.1 Wave 2: std.io joined via app modules decoupled from sys.rt.
-    // 181 after core.atomic and sema.check_send_share joined (+2).
-    assert_eq!(tokens.get(1), Some(&"181"), "{stdout}");
+    // 183 after sema.intrinsics and kir.intrinsics joined (+2).
+    assert_eq!(tokens.get(1), Some(&"183"), "{stdout}");
     assert!(
         tokens
             .get(2)
