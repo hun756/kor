@@ -2571,6 +2571,206 @@ fn simd_shifts_jit_and_aot_execute() {
     assert_eq!(jit.call_i32_0("u32_lane_shru").unwrap(), 0x40 >> 4);
 }
 
+fn wide_integer_module() -> Omega {
+    let mut builder = KirBuilder::new("wide");
+    let i128_ty = builder.ty(KirType::I128);
+    let u128_ty = builder.ty(KirType::U128);
+    let i64_ty = builder.ty(KirType::I64);
+
+    // Signed arithmetic mix: add/sub/mul wrap, shift, signed div/rem, xor.
+    let a = builder.alloc_value(i128_ty);
+    let b = builder.alloc_value(i128_ty);
+    let root = builder.begin_region(vec![a, b]).unwrap();
+    let sum = builder
+        .emit_op(KirOp::AddWrap(a, b), vec![i128_ty])
+        .unwrap()[0];
+    let diff = builder
+        .emit_op(KirOp::SubWrap(a, b), vec![i128_ty])
+        .unwrap()[0];
+    let product = builder
+        .emit_op(KirOp::MulWrap(sum, diff), vec![i128_ty])
+        .unwrap()[0];
+    let three = builder.emit_const_int(i128_ty, 3).unwrap();
+    let shifted = builder
+        .emit_op(KirOp::ShlExact(product, three), vec![i128_ty])
+        .unwrap()[0];
+    let quotient = builder
+        .emit_op(KirOp::DivExact(shifted, b), vec![i128_ty])
+        .unwrap()[0];
+    let remainder = builder
+        .emit_op(KirOp::RemExact(shifted, b), vec![i128_ty])
+        .unwrap()[0];
+    let mixed = builder
+        .emit_op(KirOp::BitXor(quotient, remainder), vec![i128_ty])
+        .unwrap()[0];
+    let reduced = builder
+        .emit_op(
+            KirOp::IntCast {
+                val: mixed,
+                dst_ty: i64_ty,
+            },
+            vec![i64_ty],
+        )
+        .unwrap()[0];
+    builder.finish_region(root, vec![reduced]).unwrap();
+    let mix_sig = builder.ty_fn_sig(vec![i128_ty, i128_ty], vec![i64_ty]);
+    let mix_lambda = builder.begin_lambda("wide_mix", mix_sig, CallingConv::Kor);
+    builder.finish_lambda(mix_lambda, root);
+
+    // Unsigned division, remainder and shift.
+    let x = builder.alloc_value(u128_ty);
+    let y = builder.alloc_value(u128_ty);
+    let uroot = builder.begin_region(vec![x, y]).unwrap();
+    let udiv = builder
+        .emit_op(KirOp::DivExact(x, y), vec![u128_ty])
+        .unwrap()[0];
+    let urem = builder
+        .emit_op(KirOp::RemExact(x, y), vec![u128_ty])
+        .unwrap()[0];
+    let one = builder.emit_const_int(u128_ty, 1).unwrap();
+    let ushift = builder
+        .emit_op(KirOp::ShlExact(udiv, one), vec![u128_ty])
+        .unwrap()[0];
+    let umixed = builder
+        .emit_op(KirOp::BitOr(ushift, urem), vec![u128_ty])
+        .unwrap()[0];
+    let ureduced = builder
+        .emit_op(
+            KirOp::IntCast {
+                val: umixed,
+                dst_ty: i64_ty,
+            },
+            vec![i64_ty],
+        )
+        .unwrap()[0];
+    builder.finish_region(uroot, vec![ureduced]).unwrap();
+    let udiv_sig = builder.ty_fn_sig(vec![u128_ty, u128_ty], vec![i64_ty]);
+    let udiv_lambda = builder.begin_lambda("wide_udiv", udiv_sig, CallingConv::Kor);
+    builder.finish_lambda(udiv_lambda, uroot);
+
+    // Constant materialisation with the high half set.
+    let croot = builder.begin_region(vec![]).unwrap();
+    let wide = builder
+        .emit_const_int(i128_ty, (1i128 << 100) + 42)
+        .unwrap();
+    let hundred = builder.emit_const_int(i128_ty, 100).unwrap();
+    let shrunk = builder
+        .emit_op(KirOp::ShrExact(wide, hundred), vec![i128_ty])
+        .unwrap()[0];
+    let low = builder
+        .emit_op(
+            KirOp::IntCast {
+                val: shrunk,
+                dst_ty: i64_ty,
+            },
+            vec![i64_ty],
+        )
+        .unwrap()[0];
+    builder.finish_region(croot, vec![low]).unwrap();
+    let const_sig = builder.ty_fn_sig(vec![], vec![i64_ty]);
+    let const_lambda = builder.begin_lambda("wide_const", const_sig, CallingConv::Kor);
+    builder.finish_lambda(const_lambda, croot);
+
+    // A 128-bit result crossing an internal call boundary.
+    let p = builder.alloc_value(i128_ty);
+    let scale_root = builder.begin_region(vec![p]).unwrap();
+    let seven = builder.emit_const_int(i128_ty, 7).unwrap();
+    let scaled = builder
+        .emit_op(KirOp::MulWrap(p, seven), vec![i128_ty])
+        .unwrap()[0];
+    builder.finish_region(scale_root, vec![scaled]).unwrap();
+    let scale_sig = builder.ty_fn_sig(vec![i128_ty], vec![i128_ty]);
+    let scale_lambda = builder.begin_lambda("wide_scale", scale_sig, CallingConv::Kor);
+    let scale_id = builder.finish_lambda(scale_lambda, scale_root);
+
+    let call_root = builder.begin_region(vec![]).unwrap();
+    let input = builder.emit_const_int(i128_ty, (1i128 << 64) + 5).unwrap();
+    let called = builder
+        .emit_call(scale_id, vec![input], vec![i128_ty])
+        .unwrap();
+    let sixty_four = builder.emit_const_int(i128_ty, 64).unwrap();
+    let high = builder
+        .emit_op(KirOp::ShrExact(called[0], sixty_four), vec![i128_ty])
+        .unwrap()[0];
+    let high = builder
+        .emit_op(
+            KirOp::IntCast {
+                val: high,
+                dst_ty: i64_ty,
+            },
+            vec![i64_ty],
+        )
+        .unwrap()[0];
+    builder.finish_region(call_root, vec![high]).unwrap();
+    let call_sig = builder.ty_fn_sig(vec![], vec![i64_ty]);
+    let call_lambda = builder.begin_lambda("wide_call", call_sig, CallingConv::Kor);
+    builder.finish_lambda(call_lambda, call_root);
+    builder.finish()
+}
+
+fn split_wide(value: i128) -> (i64, i64) {
+    (value as u64 as i64, (value >> 64) as u64 as i64)
+}
+
+fn call_wide_pair(
+    module: &kor_codegen_cranelift::JitCompiledModule,
+    name: &str,
+    a: i128,
+    b: i128,
+) -> i64 {
+    let pointer = module.get_fn_ptr(name).unwrap();
+    // SAFETY: the lambda signature is (I128, I128) -> I64, which Cranelift
+    // lowers to four I64 argument registers and one I64 return.
+    let function: extern "C" fn(i64, i64, i64, i64) -> i64 =
+        unsafe { std::mem::transmute(pointer) };
+    let (a_lo, a_hi) = split_wide(a);
+    let (b_lo, b_hi) = split_wide(b);
+    function(a_lo, a_hi, b_lo, b_hi)
+}
+
+#[test]
+fn jit_128_bit_arithmetic_division_and_calls() {
+    let omega = wide_integer_module();
+    assert!(kor_kir::verify_module(&omega, u64::MAX).is_ok());
+    assert!(!emit_object(&omega).unwrap().is_empty());
+    let module = compile_jit(&omega).unwrap();
+
+    let cases = [
+        (
+            0x1234_5678_9abc_def0_1122_3344_5566_7788i128,
+            0x0fed_cba9_8765_4321_00ff_eedd_ccbb_aa99i128,
+        ),
+        (
+            -123_456_789_012_345_678_901_234_567_890i128,
+            98_765_432_109_876_543_210i128,
+        ),
+        (i128::MAX / 3, -987_654_321i128),
+    ];
+    for (a, b) in cases {
+        let sum = a.wrapping_add(b);
+        let diff = a.wrapping_sub(b);
+        let product = sum.wrapping_mul(diff);
+        let shifted = product << 3;
+        let expected = (shifted / b) ^ (shifted % b);
+        assert_eq!(
+            call_wide_pair(&module, "wide_mix", a, b),
+            expected as i64,
+            "wide_mix({a}, {b})"
+        );
+    }
+
+    let x = (1u128 << 100) + 42;
+    let y = 12_345_678_901_234_567_890u128;
+    let expected = ((x / y) << 1) | (x % y);
+    assert_eq!(
+        call_wide_pair(&module, "wide_udiv", x as i128, y as i128),
+        expected as i64
+    );
+
+    assert_eq!(module.call_i64_0("wide_const").unwrap(), 1);
+    assert_eq!(module.call_i64_0("wide_call").unwrap(), 7);
+}
+
 fn many_lambdas_module(count: usize) -> Omega {
     let mut builder = KirBuilder::new("many");
     let i32_ty = builder.ty_i32();
