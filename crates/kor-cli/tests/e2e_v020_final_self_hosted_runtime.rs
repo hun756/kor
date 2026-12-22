@@ -538,6 +538,7 @@ fn zero_kor_rt_externs_parser_decl_split_and_hygiene_verified() {
         "kor1/sys/pal_windows.kr",
         "kor1/sys/pal_linux.kr",
         "kor1/sys/pal_wasm.kr",
+        "kor1/sys/pal/sim.kr",
     ]
     .iter()
     .enumerate()
@@ -615,7 +616,7 @@ fn zero_kor_rt_externs_parser_decl_split_and_hygiene_verified() {
         "check_hygiene.py failed: {hygiene_text}"
     );
     assert!(
-        hygiene_text.contains("KOR1_SOURCE_HYGIENE_OK files=195 rt_externs=0"),
+        hygiene_text.contains("KOR1_SOURCE_HYGIENE_OK files=198 rt_externs=0"),
         "unexpected hygiene output: {hygiene_text}"
     );
 }
