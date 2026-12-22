@@ -47,6 +47,8 @@ import kir.ctx_lookup {
     resultErrTy,
     resultOkTy,
     scalarDecl,
+    setCloEnvTy,
+    setCloLambda,
     sigResult,
     sretOf,
     thisOf,
@@ -121,6 +123,9 @@ export func lowerSpecBody(
     if lam != NO_VAL && lam.toUsize() < m.lambdas.len() {
         let root0 = m.lambdas.asSlice()[lam.toUsize()].rootRegion
         if root0.toUsize() < m.regions.len() && m.regions.asSlice()[root0.toUsize()].resultCount > 0 {
+            if sidx < c.poly.specKey.len() {
+                let _ = c.poly.specKey.set(sidx, c.poly.specKey.asSlice()[sidx] | 0x80000000)
+            }
             return
         }
     }
@@ -235,8 +240,18 @@ export func lowerSpecBody(
             let bIdx = bStart + bindAt.toUsize()
             let bKind = c.poly.specBindKind.asSlice()[bIdx]
             let bTarget = c.poly.specBindTarget.asSlice()[bIdx]
-            let slot = if bKind == 0 {
-                let envTyB = envStructTyOf(inout m, inout c, bTarget)
+            let ent = if bKind == 2 {
+                (bTarget & 0x7FFFFFFF).toUsize()
+            } else {
+                0
+            }
+            let envTyB = NO_TY
+            if bKind == 0 {
+                envTyB = envStructTyOf(inout m, inout c, bTarget)
+            } else if bKind == 2 && ent < c.poly.cloMonoEnv.len() {
+                envTyB = c.poly.cloMonoEnv.asSlice()[ent]
+            }
+            let slot = if bKind == 0 || bKind == 2 {
                 bindAliasSlot(inout c, p.nameSym, envTyB, internPtr(inout m, envTyB, true), pv2, p.tyId, SK_AGGREGATE)
             } else {
                 // Sprint 59: bound named-fn slot holds the real FnType
@@ -249,6 +264,8 @@ export func lowerSpecBody(
             bindPush(inout c, p.nameSym, slot)
             let targetLam = if bKind == 0 {
                 cloLambdaOf(c, bTarget)
+            } else if bKind == 2 && ent < c.poly.cloMonoLam.len() {
+                c.poly.cloMonoLam.asSlice()[ent]
             } else {
                 lambdaOf(c, bTarget)
             }
@@ -563,6 +580,7 @@ export func lowerOneMonoMethod(
             }
         }
     }
+    const cloPendingStart = c.poly.cloMonoClo.len()
     lowerFunctionBodyWithPlan(
         inout m,
         inout c,
@@ -573,6 +591,19 @@ export func lowerOneMonoMethod(
         e.kirSretTy,
         e.kirThisTy,
         e.optSret, mv)
+    // Closure bodies specialized by this instantiation were queued while the
+    // method body lowered; the enclosing frame is complete now, so each one
+    // can install its own frame and lower under the same substitution.
+    let cpi = cloPendingStart
+    while cpi < c.poly.cloMonoClo.len() {
+        const clo = c.poly.cloMonoClo.asSlice()[cpi]
+        const lamP = c.poly.cloMonoLam.asSlice()[cpi]
+        const envP = c.poly.cloMonoEnv.asSlice()[cpi]
+        setCloLambda(inout c, clo, lamP)
+        setCloEnvTy(inout c, clo, envP)
+        lowerClosureBody(inout m, inout c, inout interner, clo, mv)
+        cpi += 1
+    }
     c.types.mono.curMonoIdx = 0xFFFFFFFF
     c.types.activeSubst.clear()
     c.types.activeGenSyms.clear()
@@ -606,6 +637,10 @@ export func lowerModuleMonoMethods(
     if modIdx.toUsize() < c.caches.monoCursor.len() {
         const _mc = c.caches.monoCursor.set(modIdx.toUsize(), i.toU32())
     }
+    // Specializations created while lowering mono bodies (HOF call sites)
+    // need their own bodies lowered too; they may enqueue more mono methods,
+    // which the caller's outer wave loop picks up.
+    lowerPendingSpecs(inout m, inout c, inout interner, modIdx, mv)
 }
 
 // ------------------------------------------------------------------ meta const folding
@@ -767,6 +802,24 @@ export func moduleHasUnloweredMono(inout ctx: KirEmitCtx, modIdx: u32): bool {
             }
         }
         i += 1
+    }
+    return specPendingIn(ctx.c, modIdx)
+}
+
+// True when `modIdx` still owns a spec body that was queued but not lowered
+// (HOF call sites reached only through a mono body).
+func specPendingIn(c: LCtx, modIdx: u32): bool {
+    for si in 0..c.poly.specCallee.len() {
+        if si < c.poly.specKey.len() && (c.poly.specKey.asSlice()[si] & 0x80000000) != 0 {
+            continue
+        }
+        if si < c.poly.specLambda.len() && c.poly.specLambda.asSlice()[si] == NO_VAL {
+            continue
+        }
+        const callee = c.poly.specCallee.asSlice()[si]
+        if callee.toUsize() < c.module.items.len && c.module.items[callee.toUsize()].bodyModIdx == modIdx {
+            return true
+        }
     }
     return false
 }
