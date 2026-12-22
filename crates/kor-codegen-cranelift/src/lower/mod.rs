@@ -1107,9 +1107,43 @@ enum LoweredVal {
     },
     Result {
         is_ok: Value,
-        ok_val: Option<Value>,
+        ok_val: OkVal,
         err_val: Value,
     },
+}
+
+/// The success payload of a `Result` value. Nested options (a fallible
+/// function returning `T?`) expand into a flag plus payload components, so
+/// the payload is kept in its expanded shape instead of one opaque register.
+#[derive(Copy, Clone)]
+enum OkVal {
+    None,
+    Scalar(Value),
+    Option {
+        is_some: Value,
+        val: Value,
+    },
+    OptionSlice {
+        is_some: Value,
+        ptr: Value,
+        len: Value,
+    },
+    Slice {
+        ptr: Value,
+        len: Value,
+    },
+}
+
+impl OkVal {
+    fn flatten(self) -> Vec<Value> {
+        match self {
+            OkVal::None => Vec::new(),
+            OkVal::Scalar(value) => vec![value],
+            OkVal::Option { is_some, val } => vec![is_some, val],
+            OkVal::OptionSlice { is_some, ptr, len } => vec![is_some, ptr, len],
+            OkVal::Slice { ptr, len } => vec![ptr, len],
+        }
+    }
 }
 
 struct NodeOutcome {

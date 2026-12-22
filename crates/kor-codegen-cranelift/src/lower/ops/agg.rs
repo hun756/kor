@@ -4,9 +4,34 @@ use cranelift_codegen::ir::{InstBuilder, types};
 use kor_kir::{KirOp, KirType, KirTypeId, KirValId};
 
 use crate::CodegenError;
-use crate::lower::{FunctionLowerer, LoweredVal, NodeOutcome};
+use crate::lower::{FunctionLowerer, LoweredVal, NodeOutcome, OkVal};
 
 use super::{single_lowered, single_scalar};
+
+fn ok_val_of(lowered: LoweredVal) -> Result<OkVal, CodegenError> {
+    match lowered {
+        LoweredVal::Void => Ok(OkVal::None),
+        LoweredVal::Scalar(value) => Ok(OkVal::Scalar(value)),
+        LoweredVal::Option { is_some, val } => Ok(OkVal::Option { is_some, val }),
+        LoweredVal::OptionSlice { is_some, ptr, len } => {
+            Ok(OkVal::OptionSlice { is_some, ptr, len })
+        }
+        LoweredVal::Slice { ptr, len } => Ok(OkVal::Slice { ptr, len }),
+        LoweredVal::Result { .. } => Err(CodegenError::UnsupportedOp(
+            "nested result success payload".into(),
+        )),
+    }
+}
+
+fn lowered_of_ok_val(ok: OkVal) -> LoweredVal {
+    match ok {
+        OkVal::None => LoweredVal::Void,
+        OkVal::Scalar(value) => LoweredVal::Scalar(value),
+        OkVal::Option { is_some, val } => LoweredVal::Option { is_some, val },
+        OkVal::OptionSlice { is_some, ptr, len } => LoweredVal::OptionSlice { is_some, ptr, len },
+        OkVal::Slice { ptr, len } => LoweredVal::Slice { ptr, len },
+    }
+}
 
 impl FunctionLowerer<'_, '_, '_> {
     pub(super) fn lower_agg(
@@ -31,10 +56,10 @@ impl FunctionLowerer<'_, '_, '_> {
                 }
             }
             KirOp::ResultUnwrapOk(value) => {
-                let result = self.single_result(results)?;
+                let _result = self.single_result(results)?;
                 match self.value(*value)? {
                     LoweredVal::Result { ok_val, .. } => {
-                        Ok(single_lowered(self.scalar_or_void(result, ok_val)?))
+                        Ok(single_lowered(lowered_of_ok_val(ok_val)))
                     }
                     _ => Err(CodegenError::UnsupportedOp(
                         "ResultUnwrapOk operand is not a result value".into(),
@@ -141,8 +166,8 @@ impl FunctionLowerer<'_, '_, '_> {
         let _ = ok;
         let is_ok = self.builder.ins().iconst(types::I8, 1);
         let ok_value = match ok_val {
-            Some(value) => Some(self.eval_operand(value)?),
-            None => None,
+            Some(value) => ok_val_of(self.value(value)?)?,
+            None => OkVal::None,
         };
         let err_ty = self.clif_type_id(err)?.ok_or_else(|| {
             CodegenError::UnsupportedOp("Result error type is not a runtime type".into())
@@ -168,15 +193,46 @@ impl FunctionLowerer<'_, '_, '_> {
             ));
         };
         let is_ok = self.builder.ins().iconst(types::I8, 0);
-        let ok_value = match self.clif_type_id(ok)? {
-            Some(ok_ty) => Some(self.builder.ins().iconst(ok_ty, 0)),
-            None => None,
-        };
+        let ok_value = self.zero_ok_val(ok)?;
         let err_runtime = self.eval_operand(err_val)?;
         Ok(single_lowered(LoweredVal::Result {
             is_ok,
             ok_val: ok_value,
             err_val: err_runtime,
         }))
+    }
+
+    /// Zeroed success payload for the error branch of a `Result`.
+    fn zero_ok_val(&mut self, ok: KirTypeId) -> Result<OkVal, CodegenError> {
+        match self.omega.types.get(ok).cloned() {
+            Some(KirType::Option(inner)) => {
+                let is_some = self.builder.ins().iconst(types::I8, 0);
+                let Some(clif) = self.clif_type_id(inner)? else {
+                    return Err(CodegenError::UnsupportedOp(
+                        "Option payload is not a runtime type".into(),
+                    ));
+                };
+                let inner_ty = self.omega.types.get(inner).cloned().ok_or_else(|| {
+                    CodegenError::UnsupportedOp("Option payload type is missing".into())
+                })?;
+                Ok(OkVal::Option {
+                    is_some,
+                    val: self.zero_value(&inner_ty, clif)?,
+                })
+            }
+            Some(KirType::Slice { .. }) => {
+                let ptr = self.builder.ins().iconst(self.pointer_type, 0);
+                let len = self.builder.ins().iconst(self.pointer_type, 0);
+                Ok(OkVal::Slice { ptr, len })
+            }
+            Some(KirType::Linear(inner)) => self.zero_ok_val(inner),
+            Some(_) => match self.clif_type_id(ok)? {
+                Some(clif) => Ok(OkVal::Scalar(self.builder.ins().iconst(clif, 0))),
+                None => Ok(OkVal::None),
+            },
+            None => Err(CodegenError::UnsupportedOp(
+                "Result success type is missing".into(),
+            )),
+        }
     }
 }
