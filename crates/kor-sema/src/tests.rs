@@ -1011,12 +1011,35 @@ fn meta_consts_reject_mixed_bool_and_integer_operands() {
 
 #[test]
 fn meta_consts_reject_out_of_range_shift_amounts() {
-    let (_, diagnostics) = check("meta const A: i64 = 1 << 64\n");
+    let (_, diagnostics) = check("meta const A: u128 = 1 << 128\n");
     assert!(
         diagnostics
             .items()
             .iter()
             .any(|diagnostic| diagnostic.code == DiagCode::UncheckedShiftAmount),
+        "{:?}",
+        diagnostics.items()
+    );
+}
+
+#[test]
+fn meta_const_values_must_fit_their_declared_type() {
+    let (_, diagnostics) = check("meta const A: i64 = 1 << 64\n");
+    assert!(
+        diagnostics
+            .items()
+            .iter()
+            .any(|diagnostic| diagnostic.code == DiagCode::MetaConstEvalError),
+        "{:?}",
+        diagnostics.items()
+    );
+
+    let (_, diagnostics) = check("meta const A: u128 = 1 << 100\n");
+    assert!(
+        !diagnostics
+            .items()
+            .iter()
+            .any(|diagnostic| diagnostic.code == DiagCode::MetaConstEvalError),
         "{:?}",
         diagnostics.items()
     );
@@ -1162,6 +1185,144 @@ fn refinement_values_are_checked_against_the_range() {
             codes(&diagnostics)
         );
     }
+}
+
+#[test]
+fn refinement_values_are_checked_on_fields_and_call_args() {
+    let source = "type Month = u8 in 1..=12\nstruct Date { m: Month }\nfunc take(m: Month) {}\nexport func f() {\n let ok = Date { m: 5 }\n take(5)\n}\n";
+    let (_, diagnostics) = check(source);
+    assert!(
+        !has_code(&diagnostics, DiagCode::RefinementRangeViolation),
+        "{:?}",
+        codes(&diagnostics)
+    );
+
+    let source = "type Month = u8 in 1..=12\nstruct Date { m: Month }\nfunc take(m: Month) {}\nexport func f() {\n let bad = Date { m: 13 }\n take(0)\n}\n";
+    let (_, diagnostics) = check(source);
+    let violations = diagnostics
+        .items()
+        .iter()
+        .filter(|item| item.code == DiagCode::RefinementRangeViolation)
+        .count();
+    assert_eq!(violations, 2, "{:?}", codes(&diagnostics));
+
+    // A refinement written directly on the field type is honoured too.
+    let (_, diagnostics) =
+        check("struct Small { x: u8 in 0..=10 }\nexport func f() { let s = Small { x: 11 } }\n");
+    assert!(
+        has_code(&diagnostics, DiagCode::RefinementRangeViolation),
+        "{:?}",
+        codes(&diagnostics)
+    );
+}
+
+#[test]
+fn struct_can_conform_to_multiple_interfaces() {
+    let source = "interface IClock { in func now(): u64 }\ninterface IWallClock { in func wallNow(): u64 }\nstruct SimClock : IClock + IWallClock {\n in func now(): u64 { return 1 }\n in func wallNow(): u64 { return 2 }\n}\n";
+    let (_, diagnostics) = check(source);
+    assert!(
+        !has_code(&diagnostics, DiagCode::InterfaceMethodMissing),
+        "{:?}",
+        codes(&diagnostics)
+    );
+
+    // Conformance stays per-interface: a missing method of either one reports.
+    let (_, diagnostics) = check(
+        "interface IClock { in func now(): u64 }\ninterface IWallClock { in func wallNow(): u64 }\nstruct Broken : IClock + IWallClock {\n in func now(): u64 { return 1 }\n}\n",
+    );
+    assert!(
+        has_code(&diagnostics, DiagCode::InterfaceMethodMissing),
+        "{:?}",
+        codes(&diagnostics)
+    );
+}
+
+#[test]
+fn where_constraints_survive_imported_signatures() {
+    let pkg = Source {
+        path: "pkg",
+        code: "module pkg\n\nexport func need<meta N: usize>() where N > 0 {}\n",
+        imports: &[],
+    };
+    let app = Source {
+        path: "app",
+        code: "module app\n\nimport pkg { need }\n\nexport func f() { need<0>() }\n",
+        imports: &[("pkg", &["need"])],
+    };
+    let (_, diagnostics) = check_workspace(&[pkg, app]);
+    assert!(
+        has_code(&diagnostics, DiagCode::UnsatisfiedWhereConstraint),
+        "{:?}",
+        codes(&diagnostics)
+    );
+}
+
+#[test]
+fn refinements_survive_imported_signatures() {
+    let pkg = Source {
+        path: "pkg",
+        code: "module pkg\n\nexport type Month = u8 in 1..=12\n\nexport func take(m: Month) {}\n",
+        imports: &[],
+    };
+    let app = Source {
+        path: "app",
+        code: "module app\n\nimport pkg { take }\n\nexport func f() { take(13) }\n",
+        imports: &[("pkg", &["take"])],
+    };
+    let (_, diagnostics) = check_workspace(&[pkg, app]);
+    assert!(
+        has_code(&diagnostics, DiagCode::RefinementRangeViolation),
+        "{:?}",
+        codes(&diagnostics)
+    );
+}
+
+#[test]
+fn wide_integers_have_16_byte_scalar_layout() {
+    let (module, diagnostics) = check(
+        "struct Wide { a: u128, b: i128 }\nexport func f(x: u128, y: i128): u128 { return x }\n",
+    );
+    assert!(!diagnostics.has_errors(), "{:?}", codes(&diagnostics));
+    let info = module
+        .types
+        .iter()
+        .map(|(_, info)| info)
+        .find(|info| info.layout.field_offsets.len() == 2)
+        .unwrap_or_else(|| panic!("Wide is missing from the type table"));
+    assert_eq!(info.layout.field_offsets, vec![0, 16]);
+    assert_eq!(info.layout.size, 32);
+    assert_eq!(info.layout.align, 16);
+    assert_eq!(
+        layout::ty_size_align(&Ty::U128, &module.types, &module.enums),
+        (16, 16)
+    );
+    assert_eq!(
+        layout::ty_size_align(&Ty::I128, &module.types, &module.enums),
+        (16, 16)
+    );
+}
+
+#[test]
+fn wide_integers_type_check_and_bound_shifts() {
+    let (_, diagnostics) = check(
+        "export func f(a: u128, b: i128): u128 {\n const wide = a << 100\n const signed = b >> 127\n return wide\n}\n",
+    );
+    assert!(!diagnostics.has_errors(), "{:?}", codes(&diagnostics));
+
+    let (_, diagnostics) =
+        check("export func f(a: u128): u128 { const bad = a << 128\n return a }\n");
+    assert!(
+        has_code(&diagnostics, DiagCode::UncheckedShiftAmount),
+        "{:?}",
+        codes(&diagnostics)
+    );
+
+    let (_, diagnostics) = check("export func g(n: u64): u128 { return n }\n");
+    assert!(
+        has_code(&diagnostics, DiagCode::ImplicitNumericConversion),
+        "{:?}",
+        codes(&diagnostics)
+    );
 }
 
 #[test]

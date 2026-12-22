@@ -35,6 +35,46 @@ func listHasTy(seen: List<TyId>, ty: TyId): bool {
     return false
 }
 
+// True when the item declares conformance to a compiler-known capability
+// (`class Mutex<T> : Share`). The target v0.2.4 stdlib carries these markers;
+// the legacy module+name table below stays as the pre-migration fallback so
+// nothing changes for a stdlib that does not declare them yet.
+func itemConformsTo(prog: SemaProgram, interner: Interner, itemIdx: u32, name: Str): bool {
+    const owners = prog.conformOwner.asSlice()
+    const ifaces = prog.conformIface.asSlice()
+    for i in 0..owners.len {
+        if owners[i] != itemIdx {
+            continue
+        }
+        if i < ifaces.len && strEq(interner.resolve(ifaces[i]), name) {
+            return true
+        }
+    }
+    return false
+}
+
+// Generic arguments of an explicitly-asserted Send/Share type must still be
+// Send: sharing `Cont<T>` across threads requires T to cross too.
+func genericArgsSend(
+    prog: SemaProgram,
+    interner: Interner,
+    ty: TyId,
+    subst: TyId[],
+    inout seen: List<TyId>,
+    depth: u32
+): bool uses { Alloc.Heap } {
+    if prog.pool.get(ty).kind != .GenericApp {
+        return true
+    }
+    const cnt = prog.pool.genericArgCount(ty)
+    for ai in 0..cnt {
+        if !isSendRec(prog, interner, prog.pool.genericArgAt(ty, ai), subst, inout seen, depth + 1) {
+            return false
+        }
+    }
+    return true
+}
+
 func itemNamedInModule(prog: SemaProgram, interner: Interner, itemIdx: u32, name: Str, modName: Str): bool {
     if itemIdx.toUsize() >= prog.items.len() {
         return false
@@ -274,6 +314,11 @@ func isSendRec(
     } else {
         result = fieldsCopiedSend(prog, interner, itemIdx, subst, inout seen, depth)
     }
+    // Explicit `: Send` is an author assertion that can only widen the legacy
+    // answer (monotone: nothing that is Send today becomes non-Send).
+    if !result && (it.classMods & MOD_PINNED) == 0 && itemConformsTo(prog, interner, itemIdx, "Send") {
+        result = genericArgsSend(prog, interner, ty, subst, inout seen, depth)
+    }
     seen.truncate(before)
     return result
 }
@@ -380,6 +425,12 @@ func isShareRec(
         result = true
     } else {
         result = fieldsCopiedShare(prog, interner, itemIdx, subst, inout seen, depth)
+    }
+    // Explicit `: Share` is an author assertion that can only widen the legacy
+    // answer; a linear owner is never shareable and generic arguments must
+    // still be Send.
+    if !result && it.kind != HirItemKind.LinearClass && itemConformsTo(prog, interner, itemIdx, "Share") {
+        result = genericArgsSend(prog, interner, ty, subst, inout seen, depth)
     }
     seen.truncate(before)
     return result

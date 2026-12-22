@@ -7,9 +7,13 @@ use kor_diag::{DiagCode, DiagnosticBag};
 use kor_hir::{
     ArrayLenSummary, HirExprKind, HirFieldDecl, HirGenericArg, HirGenericParam,
     HirGenericParamKind, HirModule, HirTypeDecl, HirUnionDecl, TypeDeclKind, TypeRefSummary,
+    TypeRefinementSummary,
 };
 
-use crate::ty::{ArrayLen, ConstVal, GenericArgVal, GenericParamInfo, Ty, substitute_fields};
+use crate::const_eval::{ConstEnv, TargetDesc, eval_const_expr};
+use crate::ty::{
+    ArrayLen, ConstVal, GenericArgVal, GenericParamInfo, RefinementBounds, Ty, substitute_fields,
+};
 use crate::{EnumId, EnumInfo};
 
 pub type TypeId = kor_base::Idx<TypeInfo>;
@@ -27,6 +31,9 @@ pub struct TypeInfo {
     pub kind: TypeDeclKind,
     pub generic_params: Vec<GenericParamInfo>,
     pub fields: Vec<(SymId, Ty)>,
+    /// Constant range refinements of `fields`, parallel to it. Resolved at the
+    /// declaration so they survive import unchanged.
+    pub field_refinements: Vec<Option<RefinementBounds>>,
     pub layout: TypeLayout,
     /// Defining module for imported types; `None` for locally declared ones.
     pub origin_module: Option<crate::ty::ModulePath>,
@@ -55,6 +62,9 @@ pub(crate) struct LayoutInputs<'a> {
     pub(crate) interner: &'a Interner,
     pub(crate) file: FileId,
     pub(crate) aliases: &'a BTreeMap<SymId, Ty>,
+    /// Range refinements declared on type aliases, keyed by alias name.
+    pub(crate) alias_refinements: &'a BTreeMap<SymId, TypeRefinementSummary>,
+    pub(crate) target: TargetDesc,
 }
 
 /// A nominal container participating in the type table: an ordinary type
@@ -109,6 +119,8 @@ struct TypeVisitCtx<'a> {
     file: FileId,
     diagnostics: &'a mut DiagnosticBag,
     aliases: &'a BTreeMap<SymId, Ty>,
+    alias_refinements: &'a BTreeMap<SymId, TypeRefinementSummary>,
+    target: TargetDesc,
 }
 
 impl<'a> TypeVisitCtx<'a> {
@@ -133,19 +145,34 @@ impl<'a> TypeVisitCtx<'a> {
             file: inputs.file,
             diagnostics,
             aliases: inputs.aliases,
+            alias_refinements: inputs.alias_refinements,
+            target: inputs.target,
         }
     }
 }
 
-pub fn build_type_table(
+/// Module-scope inputs shared by type-table construction: resolved aliases,
+/// their range refinements, and the active target descriptor.
+pub(crate) struct TypeScope<'a> {
+    pub(crate) aliases: &'a BTreeMap<SymId, Ty>,
+    pub(crate) alias_refinements: &'a BTreeMap<SymId, TypeRefinementSummary>,
+    pub(crate) target: TargetDesc,
+}
+
+pub(crate) fn build_type_table(
     hir: &HirModule,
     enums: &Arena<EnumInfo>,
     enum_ids: &BTreeMap<SymId, EnumId>,
     meta: &BTreeMap<SymId, ConstVal>,
     interner: &Interner,
     file: FileId,
-    aliases: &BTreeMap<SymId, Ty>,
+    scope: TypeScope<'_>,
 ) -> (Arena<TypeInfo>, BTreeMap<SymId, TypeId>, DiagnosticBag) {
+    let TypeScope {
+        aliases,
+        alias_refinements,
+        target,
+    } = scope;
     let decls = container_decls(hir);
     let mut types = Arena::new();
     let mut ids = BTreeMap::new();
@@ -155,6 +182,7 @@ pub fn build_type_table(
             kind: decl.kind,
             generic_params: generic_param_infos(&decl.generic_params),
             fields: Vec::new(),
+            field_refinements: Vec::new(),
             origin_module: None,
             layout: TypeLayout {
                 size: 0,
@@ -172,6 +200,7 @@ pub fn build_type_table(
             kind: TypeDeclKind::Struct,
             generic_params: generic_param_infos(&decl.generic_params),
             fields: Vec::new(),
+            field_refinements: Vec::new(),
             origin_module: None,
             layout: TypeLayout {
                 size: 0,
@@ -193,6 +222,8 @@ pub fn build_type_table(
         interner,
         file,
         aliases,
+        alias_refinements,
+        target,
     };
     let mut ctx = TypeVisitCtx::new(&inputs, &decls, &mut types, &mut states, &mut diagnostics);
     for (_, decl) in hir.types.iter() {
@@ -260,9 +291,11 @@ fn visit_type(ctx: &mut TypeVisitCtx<'_>, name: SymId) -> Ty {
     };
     let generic = generic_bindings(decl.generic_params(), ctx.meta);
     let mut fields = Vec::with_capacity(decl.fields().len());
+    let mut field_refinements = Vec::with_capacity(decl.fields().len());
     for field in decl.fields() {
         let ty = resolve_field_type(ctx, &field.ty, &generic);
         fields.push((field.name, ty));
+        field_refinements.push(resolve_refinement(ctx, &field.ty, &generic));
     }
     let layout = if decl.is_union() {
         layout_union_fields(&fields, ctx.types, ctx.enums)
@@ -272,6 +305,7 @@ fn visit_type(ctx: &mut TypeVisitCtx<'_>, name: SymId) -> Ty {
     if let Some(id) = ctx.ids.get(&name).copied() {
         let slot = &mut ctx.types[id];
         slot.fields = fields;
+        slot.field_refinements = field_refinements;
         slot.layout = layout;
     }
     ctx.states.insert(name, VisitState::Done);
@@ -390,6 +424,45 @@ fn resolve_field_type(
         return Ty::Error;
     }
     ty
+}
+
+/// Resolves the constant range bounds attached to a field's type reference,
+/// either directly or through a refined type alias. Bounds that depend on
+/// generic parameters stay unresolved and are skipped.
+fn resolve_refinement(
+    ctx: &TypeVisitCtx<'_>,
+    summary: &TypeRefSummary,
+    generic: &BTreeMap<SymId, GenericBinding>,
+) -> Option<RefinementBounds> {
+    let refinement = summary.refinement.as_ref().or_else(|| {
+        ctx.alias_refinements
+            .get(&ctx.interner.intern(summary.name.trim()))
+    })?;
+    let consts = generic
+        .iter()
+        .filter_map(|(name, binding)| match binding {
+            GenericBinding::Const { index, .. } => Some((*name, *index)),
+            GenericBinding::Type(_) => None,
+        })
+        .collect::<BTreeMap<_, _>>();
+    let env = ConstEnv {
+        meta: ctx.meta,
+        consts: &consts,
+        interner: ctx.interner,
+        target: ctx.target,
+    };
+    let bound = |expr: Option<kor_hir::HirExprId>| {
+        expr.and_then(|expr| match eval_const_expr(ctx.hir, expr, &env) {
+            Ok(ConstVal::Int(value)) => Some(value),
+            _ => None,
+        })
+    };
+    let bounds = RefinementBounds {
+        lo: bound(refinement.lo),
+        hi: bound(refinement.hi),
+        inclusive: refinement.inclusive,
+    };
+    (!bounds.is_empty()).then_some(bounds)
 }
 
 fn resolve_generic_arg(
@@ -578,6 +651,10 @@ fn ty_size_align_depth(
         Ty::I16 | Ty::U16 => (2, 2),
         Ty::I32 | Ty::U32 | Ty::F32 => (4, 4),
         Ty::I64 | Ty::U64 | Ty::F64 | Ty::Isize | Ty::Usize | Ty::Ptr { .. } => (8, 8),
+        // 128-bit scalars are 16 B / 16 B aligned on every target we lower for;
+        // wasm32 has no native 128-bit scalar, so this is a semantic layout
+        // promise the backend must honour or reject (never truncate).
+        Ty::I128 | Ty::U128 => (16, 16),
         Ty::Aggregate(id) => types
             .get(*id)
             .map(|info| (info.layout.size, info.layout.align))
@@ -651,6 +728,8 @@ pub fn primitive_type(name: &str) -> Option<Ty> {
         "u16" => Some(Ty::U16),
         "u32" => Some(Ty::U32),
         "u64" => Some(Ty::U64),
+        "i128" => Some(Ty::I128),
+        "u128" => Some(Ty::U128),
         "isize" => Some(Ty::Isize),
         "usize" => Some(Ty::Usize),
         "f32" => Some(Ty::F32),

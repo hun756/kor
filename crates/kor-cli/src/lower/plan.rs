@@ -266,7 +266,7 @@ fn plan_shape(
                 .mono_enum(module_idx, enum_id.into_usize())
                 .map(MonoTy::Enum)
                 .unwrap_or(MonoTy::U8);
-            let err_ty = kir_scalar_backing(ctx.builder, ctx.arena, &err_mono);
+            let err_ty = kir_scalar_backing(ctx.builder, ctx.arena, &err_mono)?;
             let ok_ty = sret.map(|plan| plan.ptr_ty).unwrap_or(value_ret);
             let result_ty = ctx.builder.ty(KirType::Result {
                 ok: ok_ty,
@@ -312,7 +312,11 @@ fn plan_shape(
     })
 }
 
-fn kir_scalar_backing(builder: &mut KirBuilder, arena: &GlobalTypeArena, ty: &MonoTy) -> KirTypeId {
+fn kir_scalar_backing(
+    builder: &mut KirBuilder,
+    arena: &GlobalTypeArena,
+    ty: &MonoTy,
+) -> Result<KirTypeId, LowerError> {
     let backing = match ty {
         MonoTy::Enum(id) => arena
             .enum_info(*id)

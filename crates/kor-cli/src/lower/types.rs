@@ -200,7 +200,15 @@ pub(super) fn monoty_is_place_value(arena: &GlobalTypeArena, ty: &MonoTy) -> boo
     monoty_is_aggregate_like(arena, ty) || matches!(ty, MonoTy::Array { .. })
 }
 
-pub(super) fn kir_scalar_from_mono(builder: &mut KirBuilder, ty: &MonoTy) -> KirTypeId {
+/// Maps a mono scalar onto its KIR type.
+///
+/// 128-bit scalars are a semantic-only feature for now: the KBC type set and
+/// the Cranelift backend have no `i128`/`u128` representation, so lowering
+/// reports an explicit error here instead of truncating to 64 bits.
+pub(super) fn kir_scalar_from_mono(
+    builder: &mut KirBuilder,
+    ty: &MonoTy,
+) -> Result<KirTypeId, LowerError> {
     let ty = match ty {
         MonoTy::Void | MonoTy::Never => KirType::Void,
         MonoTy::Bool => KirType::Bool,
@@ -216,12 +224,17 @@ pub(super) fn kir_scalar_from_mono(builder: &mut KirBuilder, ty: &MonoTy) -> Kir
         MonoTy::Usize => KirType::Usize,
         MonoTy::F32 => KirType::F32,
         MonoTy::F64 => KirType::F64,
+        MonoTy::I128 | MonoTy::U128 => {
+            return Err(LowerError::new(
+                "128-bit scalars are not supported by the KIR/KBC type set or the Cranelift backend yet",
+            ));
+        }
         MonoTy::Ptr { .. } | MonoTy::Aggregate(_) | MonoTy::Enum(_) => KirType::U8,
         MonoTy::GenericApp { .. } | MonoTy::Tuple(_) => KirType::I32,
         MonoTy::Array { .. } | MonoTy::Slice { .. } => KirType::I32,
-        MonoTy::Option(inner) => KirType::Option(kir_scalar_from_mono(builder, inner)),
+        MonoTy::Option(inner) => KirType::Option(kir_scalar_from_mono(builder, inner)?),
     };
-    builder.ty(ty)
+    Ok(builder.ty(ty))
 }
 
 /// Value representation of a type (aggregates become pointers).
@@ -272,7 +285,7 @@ pub(super) fn kir_type_from_mono(
     }
     if let MonoTy::Enum(id) = ty {
         let Some(info) = arena.enum_info(*id) else {
-            return Ok(kir_scalar_from_mono(builder, &MonoTy::U8));
+            return kir_scalar_from_mono(builder, &MonoTy::U8);
         };
         if info.is_tagged_union {
             let union_ty = kir_union_from_mono(builder, arena, mono, ty)?;
@@ -281,9 +294,9 @@ pub(super) fn kir_type_from_mono(
                 mutable: true,
             }));
         }
-        return Ok(kir_scalar_from_mono(builder, &info.backing_ty));
+        return kir_scalar_from_mono(builder, &info.backing_ty);
     }
-    Ok(kir_scalar_from_mono(builder, ty))
+    kir_scalar_from_mono(builder, ty)
 }
 
 /// Parameter representation; `in` aggregates pass by read-only pointer.
@@ -341,7 +354,7 @@ pub(super) fn kir_field_from_mono(
     if let MonoTy::Enum(id) = ty
         && let Some(info) = arena.enum_info(*id)
     {
-        return Ok(kir_scalar_from_mono(builder, &info.backing_ty));
+        return kir_scalar_from_mono(builder, &info.backing_ty);
     }
     if let MonoTy::Slice { elem, mutable } = ty {
         let elem_ty = kir_field_from_mono(builder, arena, mono, elem)?;
@@ -371,7 +384,7 @@ pub(super) fn kir_field_from_mono(
             mutable: *mutable,
         }));
     }
-    Ok(kir_scalar_from_mono(builder, ty))
+    kir_scalar_from_mono(builder, ty)
 }
 
 /// Builds (and caches) the `KirType::Struct` for a mono aggregate type.
@@ -428,7 +441,7 @@ pub(super) fn kir_union_from_mono(
         .enum_info(*id)
         .cloned()
         .ok_or_else(|| LowerError::new("enum declaration is missing"))?;
-    let tag_ty = kir_scalar_from_mono(builder, &info.backing_ty);
+    let tag_ty = kir_scalar_from_mono(builder, &info.backing_ty)?;
     let mut variants = Vec::with_capacity(info.variants.len());
     for (index, (_, fields)) in info.variants.iter().enumerate() {
         let mut field_tys = Vec::with_capacity(fields.len());
@@ -472,6 +485,7 @@ pub(super) fn mono_size_align(arena: &GlobalTypeArena, ty: &MonoTy) -> (u32, u32
         MonoTy::I16 | MonoTy::U16 => (2, 2),
         MonoTy::I32 | MonoTy::U32 | MonoTy::F32 => (4, 4),
         MonoTy::I64 | MonoTy::U64 | MonoTy::F64 | MonoTy::Isize | MonoTy::Usize => (8, 8),
+        MonoTy::I128 | MonoTy::U128 => (16, 16),
         MonoTy::Ptr { .. } => (8, 8),
         MonoTy::Option(inner) => {
             let (size, align) = mono_size_align(arena, inner);

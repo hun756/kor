@@ -242,9 +242,12 @@ fn eval_binary(op: BinaryOp, lhs: ConstVal, rhs: ConstVal) -> Result<ConstVal, D
                 BinaryOp::BitOr => Some(a | b),
                 BinaryOp::BitXor => Some(a ^ b),
                 BinaryOp::Shl | BinaryOp::Shr => {
+                    // `ConstVal::Int` is an `i128`, so a shift is well-defined
+                    // up to 127 bits even though every narrower integer type
+                    // is range-checked separately at its use site.
                     let amount = u32::try_from(b)
                         .ok()
-                        .filter(|amount| *amount < 64)
+                        .filter(|amount| *amount < 128)
                         .ok_or(DiagCode::UncheckedShiftAmount)?;
                     if op == BinaryOp::Shl {
                         a.checked_shl(amount)
@@ -269,6 +272,63 @@ fn eval_binary(op: BinaryOp, lhs: ConstVal, rhs: ConstVal) -> Result<ConstVal, D
             _ => Err(DiagCode::NonConstantMetaExpr),
         },
         _ => Err(DiagCode::NonConstantMetaExpr),
+    }
+}
+
+/// Evaluates a portable `where` condition against concrete generic arguments.
+///
+/// Returns `None` when a parameter is still symbolic (an unresolved generic),
+/// which callers treat as "cannot decide" rather than a failure.
+pub(crate) fn eval_where(
+    expr: &kor_hir::WhereExpr,
+    args: &[crate::ty::GenericArgVal],
+) -> Option<ConstVal> {
+    use kor_hir::{WhereBinaryOp, WhereExpr, WhereUnaryOp};
+    match expr {
+        WhereExpr::Int(value) => Some(ConstVal::Int(*value)),
+        WhereExpr::Bool(value) => Some(ConstVal::Bool(*value)),
+        WhereExpr::Param(index) => match args.get(*index as usize) {
+            Some(crate::ty::GenericArgVal::Const(ConstVal::Int(value))) => {
+                Some(ConstVal::Int(*value))
+            }
+            _ => None,
+        },
+        WhereExpr::Unary { op, operand } => {
+            let value = eval_where(operand, args)?;
+            match (op, value) {
+                (WhereUnaryOp::Neg, ConstVal::Int(value)) => value.checked_neg().map(ConstVal::Int),
+                (WhereUnaryOp::Not, ConstVal::Bool(value)) => Some(ConstVal::Bool(!value)),
+                (WhereUnaryOp::Not | WhereUnaryOp::BitNot, ConstVal::Int(value)) => {
+                    Some(ConstVal::Int(!value))
+                }
+                _ => None,
+            }
+        }
+        WhereExpr::Binary { op, lhs, rhs } => {
+            let lhs = eval_where(lhs, args)?;
+            let rhs = eval_where(rhs, args)?;
+            let op = match op {
+                WhereBinaryOp::Add => BinaryOp::Add,
+                WhereBinaryOp::Sub => BinaryOp::Sub,
+                WhereBinaryOp::Mul => BinaryOp::Mul,
+                WhereBinaryOp::Div => BinaryOp::Div,
+                WhereBinaryOp::Rem => BinaryOp::Rem,
+                WhereBinaryOp::Eq => BinaryOp::Eq,
+                WhereBinaryOp::Ne => BinaryOp::Ne,
+                WhereBinaryOp::Lt => BinaryOp::Lt,
+                WhereBinaryOp::Le => BinaryOp::Le,
+                WhereBinaryOp::Gt => BinaryOp::Gt,
+                WhereBinaryOp::Ge => BinaryOp::Ge,
+                WhereBinaryOp::BitAnd => BinaryOp::BitAnd,
+                WhereBinaryOp::BitOr => BinaryOp::BitOr,
+                WhereBinaryOp::BitXor => BinaryOp::BitXor,
+                WhereBinaryOp::Shl => BinaryOp::Shl,
+                WhereBinaryOp::Shr => BinaryOp::Shr,
+                WhereBinaryOp::And => BinaryOp::And,
+                WhereBinaryOp::Or => BinaryOp::Or,
+            };
+            eval_binary(op, lhs, rhs).ok()
+        }
     }
 }
 

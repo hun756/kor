@@ -82,6 +82,8 @@ pub fn check_module_with_imports(
     let meta_values =
         const_eval::collect_meta_consts(hir, &imported_meta, file, &mut diagnostics, interner);
     let type_aliases = collect_type_aliases(hir, interner, file, &mut diagnostics);
+    let alias_refinements = collect_alias_refinements(hir);
+    let target = crate::const_eval::TargetDesc::from_env();
     let (mut enums, enum_ids) = build_enum_ids(hir);
     let (types, type_ids, type_diagnostics) = build_type_table(
         hir,
@@ -90,7 +92,11 @@ pub fn check_module_with_imports(
         &meta_values,
         interner,
         file,
-        &type_aliases,
+        layout::TypeScope {
+            aliases: &type_aliases,
+            alias_refinements: &alias_refinements,
+            target,
+        },
     );
     for diagnostic in type_diagnostics.items() {
         diagnostics.push(diagnostic.clone());
@@ -206,15 +212,17 @@ pub fn check_module_with_imports(
         in_destroy_contract: false,
         externs: BTreeMap::new(),
         type_aliases,
+        alias_refinements,
         module_type_aliases: BTreeMap::new(),
         forward_methods: BTreeMap::new(),
-        target: crate::const_eval::TargetDesc::from_env(),
+        target,
     };
     checker.merge_imports(imports);
     checker.check_union_conformances();
     checker.check_intrinsic_attrs();
     checker.check_refinements();
     checker.check_refinement_values();
+    checker.check_meta_const_ranges();
     checker.check_meta_asserts();
     checker.check_where_decls();
     layout::refresh_type_fields(
@@ -227,6 +235,8 @@ pub fn check_module_with_imports(
             interner: checker.interner,
             file: checker.file,
             aliases: &checker.type_aliases,
+            alias_refinements: &checker.alias_refinements,
+            target: checker.target,
         },
         &mut checker.types,
     );
@@ -242,7 +252,21 @@ pub fn check_module_with_imports(
         module_aliases: &checker.module_type_aliases,
     };
     for function in &item_tree.functions {
-        let info = function_info(function, &[], &function_ctx);
+        let mut info = function_info(function, &[], &function_ctx);
+        info.param_refinements = param_refinements(
+            hir,
+            &function.params,
+            &checker.meta_values,
+            checker.interner,
+            checker.target,
+            &checker.alias_refinements,
+        );
+        info.portable_where = portable_where_conds(
+            hir,
+            &function.where_conds,
+            &info.generic_params,
+            &checker.meta_values,
+        );
         checker.functions.insert(function.name, info);
     }
     for extern_func in &item_tree.extern_funcs {
@@ -260,7 +284,21 @@ pub fn check_module_with_imports(
     for item in &item_tree.types {
         let owner_generics = item.generic_params.clone();
         for method in &item.methods {
-            let info = function_info(method, &owner_generics, &method_ctx);
+            let mut info = function_info(method, &owner_generics, &method_ctx);
+            info.param_refinements = param_refinements(
+                hir,
+                &method.params,
+                &checker.meta_values,
+                checker.interner,
+                checker.target,
+                &checker.alias_refinements,
+            );
+            info.portable_where = portable_where_conds(
+                hir,
+                &method.where_conds,
+                &info.generic_params,
+                &checker.meta_values,
+            );
             checker.methods.insert((item.name, method.name), info);
         }
     }
@@ -356,6 +394,8 @@ fn destroy_contract_info(interner: &Interner) -> FunctionInfo {
         profiles: ProfileSet::default(),
         receiver_mode: Some(ReceiverMode::Inout),
         generic_params: Vec::new(),
+        param_refinements: Vec::new(),
+        portable_where: Vec::new(),
         where_conds: Vec::new(),
     }
 }
@@ -440,6 +480,8 @@ struct Checker<'a> {
     in_destroy_contract: bool,
     externs: BTreeMap<SymId, TypedExtern>,
     type_aliases: BTreeMap<SymId, Ty>,
+    /// Range refinements declared on type aliases, keyed by alias name.
+    alias_refinements: BTreeMap<SymId, kor_hir::TypeRefinementSummary>,
     module_type_aliases: BTreeMap<(SymId, SymId), Ty>,
     forward_methods: BTreeMap<(SymId, SymId), ty::ForwardMethodInfo>,
     /// Active compile target, exposed to meta evaluation as `Target.*`.
@@ -635,6 +677,8 @@ impl Checker<'_> {
                 profiles: ProfileSet::default(),
                 receiver_mode: None,
                 generic_params: Vec::new(),
+                param_refinements: Vec::new(),
+                portable_where: Vec::new(),
                 where_conds: Vec::new(),
             },
         );
@@ -850,6 +894,8 @@ impl Checker<'_> {
                 forbidden_effects: info.forbidden,
                 error_effects: info.error_effects,
             },
+            param_refinements: info.param_refinements.clone(),
+            portable_where: info.portable_where.clone(),
             is_raw: info.is_raw,
             is_extern: info.is_extern,
         });
@@ -1058,6 +1104,58 @@ fn collect_type_aliases(
     resolved
 }
 
+/// Portable forms of a `where` clause list, dropping conditions outside the
+/// cross-module subset.
+fn portable_where_conds(
+    hir: &HirModule,
+    conds: &[HirExprId],
+    generic_params: &[ty::GenericParamInfo],
+    meta: &BTreeMap<SymId, ty::ConstVal>,
+) -> Vec<kor_hir::WhereExpr> {
+    conds
+        .iter()
+        .filter_map(|cond| v024::portable_where(hir, *cond, generic_params, meta))
+        .collect()
+}
+
+/// Constant range refinements of a parameter list, parallel to it.
+fn param_refinements(
+    hir: &HirModule,
+    params: &[kor_hir::ParamSig],
+    meta: &BTreeMap<SymId, ty::ConstVal>,
+    interner: &Interner,
+    target: crate::const_eval::TargetDesc,
+    alias_refinements: &BTreeMap<SymId, kor_hir::TypeRefinementSummary>,
+) -> Vec<Option<ty::RefinementBounds>> {
+    let consts = BTreeMap::new();
+    params
+        .iter()
+        .map(|param| {
+            v024::bounds_of_ref(
+                hir,
+                &param.ty,
+                meta,
+                &consts,
+                interner,
+                target,
+                alias_refinements,
+            )
+        })
+        .collect()
+}
+
+/// Range refinements declared on type aliases, keyed by alias name, so a use
+/// site of the alias (`nanos: SubsecNanos`) can re-check the bounds.
+fn collect_alias_refinements(hir: &HirModule) -> BTreeMap<SymId, kor_hir::TypeRefinementSummary> {
+    let mut refinements = BTreeMap::new();
+    for (_, decl) in hir.type_aliases.iter() {
+        if let Some(refinement) = &decl.target.refinement {
+            refinements.insert(decl.name, refinement.clone());
+        }
+    }
+    refinements
+}
+
 fn alias_deps_resolved(
     summary: &TypeRefSummary,
     known: &BTreeSet<SymId>,
@@ -1162,6 +1260,8 @@ fn function_info(
         profiles: function.profiles,
         receiver_mode: function.receiver_mode.clone(),
         generic_params,
+        param_refinements: Vec::new(),
+        portable_where: Vec::new(),
         where_conds: function.where_conds.clone(),
     }
 }

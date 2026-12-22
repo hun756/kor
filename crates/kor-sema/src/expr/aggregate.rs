@@ -188,6 +188,20 @@ impl Checker<'_> {
             };
             let actual = self.check_expr(*value, Some(field_ty.clone()), locals);
             self.require_type(actual, field_ty.clone(), *value);
+            let bounds = info
+                .fields
+                .iter()
+                .position(|(field_name, _)| field_name == name)
+                .and_then(|index| info.field_refinements.get(index).cloned().flatten());
+            if bounds.is_some() {
+                let value_span = self
+                    .hir
+                    .exprs
+                    .get(*value)
+                    .map(|expr| expr.span)
+                    .unwrap_or(span);
+                self.check_refined_use(bounds.as_ref(), field_ty, *value, value_span);
+            }
         }
         for (field_name, _) in &expected_fields {
             if !seen.contains(field_name) {

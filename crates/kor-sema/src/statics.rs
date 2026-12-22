@@ -113,6 +113,8 @@ fn is_scalar_thread_local_ty(ty: &Ty) -> bool {
             | Ty::U16
             | Ty::U32
             | Ty::U64
+            | Ty::I128
+            | Ty::U128
             | Ty::Usize
             | Ty::F32
             | Ty::F64

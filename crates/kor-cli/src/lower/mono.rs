@@ -48,6 +48,8 @@ pub(super) enum MonoTy {
     U16,
     U32,
     U64,
+    I128,
+    U128,
     Isize,
     Usize,
     F32,
@@ -300,6 +302,8 @@ impl GlobalTypeArena {
             Ty::U16 => MonoTy::U16,
             Ty::U32 => MonoTy::U32,
             Ty::U64 => MonoTy::U64,
+            Ty::I128 => MonoTy::I128,
+            Ty::U128 => MonoTy::U128,
             Ty::Isize => MonoTy::Isize,
             Ty::Usize => MonoTy::Usize,
             Ty::F32 => MonoTy::F32,
@@ -529,6 +533,7 @@ impl GlobalTypeArena {
             | MonoTy::Isize
             | MonoTy::Usize
             | MonoTy::Ptr { .. } => (8, 8),
+            MonoTy::I128 | MonoTy::U128 => (16, 16),
             MonoTy::Option(inner) => {
                 let (size, align) = self.size_align(inner, &[], depth + 1)?;
                 (
@@ -650,6 +655,8 @@ pub(super) fn mangle_mono_ty(ty: &MonoTy, arena: &GlobalTypeArena) -> String {
         MonoTy::U16 => "u16".into(),
         MonoTy::U32 => "u32".into(),
         MonoTy::U64 => "u64".into(),
+        MonoTy::I128 => "i128".into(),
+        MonoTy::U128 => "u128".into(),
         MonoTy::Isize => "isize".into(),
         MonoTy::Usize => "usize".into(),
         MonoTy::F32 => "f32".into(),

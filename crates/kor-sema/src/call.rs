@@ -470,9 +470,11 @@ impl Checker<'_> {
             "toI8" => Some(Ty::I8),
             "toI32" => Some(Ty::I32),
             "toI64" => Some(Ty::I64),
+            "toI128" => Some(Ty::I128),
             "toU8" => Some(Ty::U8),
             "toU32" => Some(Ty::U32),
             "toU64" => Some(Ty::U64),
+            "toU128" => Some(Ty::U128),
             "toIsize" => Some(Ty::Isize),
             "toUsize" => Some(Ty::Usize),
             _ => None,
@@ -568,6 +570,8 @@ impl Checker<'_> {
                         profiles: kor_hir::ProfileSet::default(),
                         receiver_mode: required.receiver_mode.clone(),
                         generic_params: Vec::new(),
+                        param_refinements: Vec::new(),
+                        portable_where: Vec::new(),
                         where_conds: Vec::new(),
                     };
                     self.check_signature(&info, site, locals);
@@ -1423,6 +1427,16 @@ impl Checker<'_> {
                 continue;
             }
             self.require_type(actual, expected.clone(), arg);
+            let bounds = info.param_refinements.get(index).cloned().flatten();
+            if bounds.is_some() {
+                let arg_span = self
+                    .hir
+                    .exprs
+                    .get(arg)
+                    .map(|expr| expr.span)
+                    .unwrap_or(span);
+                self.check_refined_use(bounds.as_ref(), expected, arg, arg_span);
+            }
         }
     }
 }

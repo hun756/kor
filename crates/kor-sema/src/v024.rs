@@ -8,7 +8,7 @@ use kor_diag::DiagCode;
 
 use crate::Checker;
 use crate::const_eval::{ConstEnv, eval_const_expr};
-use crate::ty::{ConstVal, FunctionInfo, GenericArgVal, GenericParamInfo};
+use crate::ty::{ConstVal, FunctionInfo, GenericArgVal, GenericParamInfo, RefinementBounds, Ty};
 
 /// Names accepted by `@intrinsic(...)`.
 ///
@@ -59,6 +59,126 @@ const KNOWN_INTRINSICS: &[&str] = &[
     "thread.spawn",
     "str.from_utf8_unchecked",
 ];
+
+/// Constant range bounds of a type reference, following a refined alias when
+/// the reference itself carries none. Bounds that cannot be evaluated in this
+/// scope are dropped rather than guessed.
+pub(crate) fn bounds_of_ref(
+    hir: &kor_hir::HirModule,
+    ty: &kor_hir::TypeRefSummary,
+    meta: &BTreeMap<kor_base::SymId, ConstVal>,
+    consts: &BTreeMap<kor_base::SymId, u32>,
+    interner: &kor_base::Interner,
+    target: crate::const_eval::TargetDesc,
+    alias_refinements: &BTreeMap<kor_base::SymId, kor_hir::TypeRefinementSummary>,
+) -> Option<RefinementBounds> {
+    let refinement = ty
+        .refinement
+        .as_ref()
+        .or_else(|| alias_refinements.get(&interner.intern(ty.name.trim())))?;
+    let env = ConstEnv {
+        meta,
+        consts,
+        interner,
+        target,
+    };
+    let bound = |expr: Option<kor_hir::HirExprId>| {
+        expr.and_then(|expr| match eval_const_expr(hir, expr, &env) {
+            Ok(ConstVal::Int(value)) => Some(value),
+            _ => None,
+        })
+    };
+    let bounds = RefinementBounds {
+        lo: bound(refinement.lo),
+        hi: bound(refinement.hi),
+        inclusive: refinement.inclusive,
+    };
+    (!bounds.is_empty()).then_some(bounds)
+}
+
+/// Reduces a `where` condition to its portable form: meta constants are
+/// inlined and const-generic parameters become indices. Returns `None` for
+/// anything outside the subset (symbols, calls, field access, ...).
+pub(crate) fn portable_where(
+    hir: &kor_hir::HirModule,
+    cond: kor_hir::HirExprId,
+    generic_params: &[GenericParamInfo],
+    meta: &BTreeMap<kor_base::SymId, ConstVal>,
+) -> Option<kor_hir::WhereExpr> {
+    let params = generic_params
+        .iter()
+        .enumerate()
+        .filter_map(|(index, param)| match param {
+            GenericParamInfo::MetaConst { name, .. } => {
+                u32::try_from(index).ok().map(|index| (*name, index))
+            }
+            GenericParamInfo::Type { .. } => None,
+        })
+        .collect::<BTreeMap<_, _>>();
+    portable_where_expr(hir, cond, &params, meta)
+}
+
+fn portable_where_expr(
+    hir: &kor_hir::HirModule,
+    expr: kor_hir::HirExprId,
+    params: &BTreeMap<kor_base::SymId, u32>,
+    meta: &BTreeMap<kor_base::SymId, ConstVal>,
+) -> Option<kor_hir::WhereExpr> {
+    use kor_hir::{BinaryOp, HirExprKind, UnaryOp, WhereBinaryOp, WhereExpr, WhereUnaryOp};
+    let node = hir.exprs.get(expr)?;
+    match &node.kind {
+        HirExprKind::IntLit(value) => Some(WhereExpr::Int(*value)),
+        HirExprKind::BoolLit(value) => Some(WhereExpr::Bool(*value)),
+        HirExprKind::LocalRef(name) => match params.get(name) {
+            Some(index) => Some(WhereExpr::Param(*index)),
+            None => match meta.get(name) {
+                Some(ConstVal::Int(value)) => Some(WhereExpr::Int(*value)),
+                Some(ConstVal::Bool(value)) => Some(WhereExpr::Bool(*value)),
+                _ => None,
+            },
+        },
+        HirExprKind::Unary { op, operand } => {
+            let op = match op {
+                UnaryOp::Neg => WhereUnaryOp::Neg,
+                UnaryOp::Not => WhereUnaryOp::Not,
+                UnaryOp::BitNot => WhereUnaryOp::BitNot,
+            };
+            Some(WhereExpr::Unary {
+                op,
+                operand: Box::new(portable_where_expr(hir, *operand, params, meta)?),
+            })
+        }
+        HirExprKind::Binary { op, lhs, rhs } => {
+            let op = match op {
+                BinaryOp::Add => WhereBinaryOp::Add,
+                BinaryOp::Sub => WhereBinaryOp::Sub,
+                BinaryOp::Mul => WhereBinaryOp::Mul,
+                BinaryOp::Div => WhereBinaryOp::Div,
+                BinaryOp::Rem => WhereBinaryOp::Rem,
+                BinaryOp::Eq => WhereBinaryOp::Eq,
+                BinaryOp::Ne => WhereBinaryOp::Ne,
+                BinaryOp::Lt => WhereBinaryOp::Lt,
+                BinaryOp::Le => WhereBinaryOp::Le,
+                BinaryOp::Gt => WhereBinaryOp::Gt,
+                BinaryOp::Ge => WhereBinaryOp::Ge,
+                BinaryOp::BitAnd => WhereBinaryOp::BitAnd,
+                BinaryOp::BitOr => WhereBinaryOp::BitOr,
+                BinaryOp::BitXor => WhereBinaryOp::BitXor,
+                BinaryOp::Shl => WhereBinaryOp::Shl,
+                BinaryOp::Shr => WhereBinaryOp::Shr,
+                BinaryOp::And => WhereBinaryOp::And,
+                BinaryOp::Or => WhereBinaryOp::Or,
+                _ => return None,
+            };
+            Some(WhereExpr::Binary {
+                op,
+                lhs: Box::new(portable_where_expr(hir, *lhs, params, meta)?),
+                rhs: Box::new(portable_where_expr(hir, *rhs, params, meta)?),
+            })
+        }
+        _ => None,
+    }
+}
 
 impl Checker<'_> {
     /// Validates `@intrinsic` attributes and rejects bodyless functions that
@@ -234,55 +354,119 @@ impl Checker<'_> {
         }
     }
 
-    /// Rejects a constant value outside an annotated `T in lo..=hi` range.
+    /// Constant range bounds of a type reference, following a refined alias
+    /// (`nanos: SubsecNanos`) when the reference itself carries none.
     ///
-    /// Non-constant values and bounds (generic parameters, unresolved meta
-    /// consts) are skipped: only provable violations report `E0265`.
-    pub(crate) fn check_refined_value(
+    /// Bounds that are not decidable in the current scope (generic parameters,
+    /// unresolved meta consts) are dropped rather than guessed.
+    pub(crate) fn refinement_of(&self, ty: &kor_hir::TypeRefSummary) -> Option<RefinementBounds> {
+        bounds_of_ref(
+            self.hir,
+            ty,
+            &self.meta_values,
+            &self.const_params,
+            self.interner,
+            self.target,
+            &self.alias_refinements,
+        )
+    }
+
+    /// Reports `E0265` when a constant expression provably violates `bounds`.
+    ///
+    /// Non-constant values are skipped: only provable violations report.
+    pub(crate) fn check_refined_bounds(
         &mut self,
-        ty: &kor_hir::TypeRefSummary,
+        bounds: Option<&RefinementBounds>,
+        ty_name: &str,
         value: kor_hir::HirExprId,
         span: TextSpan,
     ) {
-        let Some(refinement) = &ty.refinement else {
+        let Some(bounds) = bounds else {
             return;
         };
-        let (lo, hi, value) = {
+        let value = {
             let env = ConstEnv {
                 meta: &self.meta_values,
                 consts: &self.const_params,
                 interner: self.interner,
                 target: self.target,
             };
-            let bound = |expr: Option<kor_hir::HirExprId>| match expr {
-                Some(expr) => match eval_const_expr(self.hir, expr, &env) {
-                    Ok(ConstVal::Int(value)) => Some(value),
-                    _ => None,
-                },
-                None => None,
-            };
-            let lo = bound(refinement.lo);
-            let hi = bound(refinement.hi);
-            if lo.is_none() && hi.is_none() {
-                return;
-            }
-            let value = match eval_const_expr(self.hir, value, &env) {
+            match eval_const_expr(self.hir, value, &env) {
                 Ok(ConstVal::Int(value)) => value,
                 _ => return,
-            };
-            (lo, hi, value)
+            }
         };
-        let above = match hi {
-            Some(hi) if refinement.inclusive => value > hi,
-            Some(hi) => value >= hi,
-            None => false,
-        };
-        if lo.is_some_and(|lo| value < lo) || above {
+        if bounds.violates(value) {
             self.error(
                 DiagCode::RefinementRangeViolation,
                 span,
-                format!("value {value} is outside refinement range `{}`", ty.name),
+                format!("value {value} is outside refinement range `{ty_name}`"),
             );
+        }
+    }
+
+    /// Rejects a constant value outside an annotated `T in lo..=hi` range.
+    pub(crate) fn check_refined_value(
+        &mut self,
+        ty: &kor_hir::TypeRefSummary,
+        value: kor_hir::HirExprId,
+        span: TextSpan,
+    ) {
+        let bounds = self.refinement_of(ty);
+        self.check_refined_bounds(bounds.as_ref(), &ty.name, value, span);
+    }
+
+    /// Checks a refined struct field or call argument where only the resolved
+    /// [`Ty`] is available, not the original type reference.
+    pub(crate) fn check_refined_use(
+        &mut self,
+        bounds: Option<&RefinementBounds>,
+        ty: &Ty,
+        value: kor_hir::HirExprId,
+        span: TextSpan,
+    ) {
+        self.check_refined_bounds(bounds, ty.name(), value, span);
+    }
+
+    /// Rejects `meta const` integer values that do not fit their declared
+    /// primitive type: the evaluator computes in `i128`, the declaration is
+    /// the only place that narrows it back.
+    pub(crate) fn check_meta_const_ranges(&mut self) {
+        let decls = self
+            .hir
+            .meta_consts
+            .iter()
+            .map(|(_, decl)| (decl.ty.clone(), decl.value, decl.span))
+            .collect::<Vec<_>>();
+        let mut pending = Vec::new();
+        for (ty, value, span) in decls {
+            let Some(base) = crate::layout::primitive_type(ty.name.trim()) else {
+                continue;
+            };
+            let Some((min, max)) = base.int_range() else {
+                continue;
+            };
+            let value = {
+                let env = ConstEnv {
+                    meta: &self.meta_values,
+                    consts: &self.const_params,
+                    interner: self.interner,
+                    target: self.target,
+                };
+                match eval_const_expr(self.hir, value, &env) {
+                    Ok(ConstVal::Int(value)) => value,
+                    _ => continue,
+                }
+            };
+            if value < min || value > max {
+                pending.push((
+                    span,
+                    format!("value {value} does not fit `{}`", ty.name.trim()),
+                ));
+            }
+        }
+        for (span, message) in pending {
+            self.error(DiagCode::MetaConstEvalError, span, message);
         }
     }
 
@@ -378,7 +562,7 @@ impl Checker<'_> {
         concrete: &[GenericArgVal],
         span: TextSpan,
     ) {
-        if info.where_conds.is_empty() {
+        if info.where_conds.is_empty() && info.portable_where.is_empty() {
             return;
         }
         let mut meta = BTreeMap::new();
@@ -407,6 +591,20 @@ impl Checker<'_> {
                 Ok(_) => failures.push("where constraint is not a boolean".to_string()),
                 // Unresolved type parameters cannot be decided here.
                 Err(_) => {}
+            }
+        }
+        // Imported functions carry no local HIR expression, only the portable
+        // form produced by their defining module.
+        if info.where_conds.is_empty() {
+            for cond in &info.portable_where {
+                match crate::const_eval::eval_where(cond, concrete) {
+                    Some(ConstVal::Bool(true)) => {}
+                    Some(ConstVal::Bool(false)) => {
+                        failures.push("where constraint is false".to_string());
+                    }
+                    Some(_) => failures.push("where constraint is not a boolean".to_string()),
+                    None => {}
+                }
             }
         }
         for message in failures {

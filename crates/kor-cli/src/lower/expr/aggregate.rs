@@ -292,7 +292,7 @@ pub(super) fn lower_tagged_variant(
         .emit_op(KirOp::StackSlot { elem_ty: union_ty }, vec![ptr_ty])
         .map_err(build_error)?[0];
     let backing = lowerer.mono_plain_ty(&info.backing);
-    let tag_ty = kir_scalar_from_mono(&mut lowerer.builder, &backing);
+    let tag_ty = kir_scalar_from_mono(&mut lowerer.builder, &backing)?;
     let tag = lowerer
         .builder
         .emit_const_int(tag_ty, variant_index as i128)
@@ -792,7 +792,7 @@ pub(crate) fn lower_field_access_expr(
             return lower_tagged_variant(lowerer, enum_id, index, &[]);
         }
         let backing = lowerer.mono_plain_ty(&info.backing);
-        let ty_id = kir_scalar_from_mono(&mut lowerer.builder, &backing);
+        let ty_id = kir_scalar_from_mono(&mut lowerer.builder, &backing)?;
         return lowerer
             .builder
             .emit_const_int(ty_id, index as i128)

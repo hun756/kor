@@ -265,6 +265,8 @@ pub enum Ty {
     U16,
     U32,
     U64,
+    I128,
+    U128,
     Isize,
     Usize,
     F32,
@@ -320,6 +322,8 @@ impl Ty {
                 | Self::U16
                 | Self::U32
                 | Self::U64
+                | Self::I128
+                | Self::U128
                 | Self::Isize
                 | Self::Usize
         )
@@ -328,7 +332,7 @@ impl Ty {
     pub fn is_signed(&self) -> bool {
         matches!(
             self,
-            Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::Isize
+            Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::I128 | Self::Isize
         )
     }
 
@@ -344,6 +348,10 @@ impl Ty {
             Self::U16 => Some((0, u16::MAX as i128)),
             Self::U32 => Some((0, u32::MAX as i128)),
             Self::U64 | Self::Usize => Some((0, u64::MAX as i128)),
+            Self::I128 => Some((i128::MIN, i128::MAX)),
+            // `ConstVal::Int` is an `i128`, so the evaluator cannot represent
+            // the upper half of `u128` yet; the ceiling is honest, not silent.
+            Self::U128 => Some((0, i128::MAX)),
             _ => None,
         }
     }
@@ -376,6 +384,8 @@ impl Ty {
             Self::U16 => "u16",
             Self::U32 => "u32",
             Self::U64 => "u64",
+            Self::I128 => "i128",
+            Self::U128 => "u128",
             Self::Isize => "isize",
             Self::Usize => "usize",
             Self::F32 => "f32",
@@ -408,6 +418,35 @@ pub struct FunctionSignature {
     pub error_effects: Vec<EnumId>,
 }
 
+/// Constant range bounds of a `T in lo..=hi` refinement.
+///
+/// Bounds are resolved against the declaration's meta constants when the
+/// signature is built, so the value keeps its meaning after import (an
+/// `HirExprId` from another module's arena would not).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RefinementBounds {
+    pub lo: Option<i128>,
+    pub hi: Option<i128>,
+    /// `true` for `..=`, `false` for `..`.
+    pub inclusive: bool,
+}
+
+impl RefinementBounds {
+    /// True when `value` provably falls outside the range.
+    pub fn violates(&self, value: i128) -> bool {
+        let above = match self.hi {
+            Some(hi) if self.inclusive => value > hi,
+            Some(hi) => value >= hi,
+            None => false,
+        };
+        self.lo.is_some_and(|lo| value < lo) || above
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lo.is_none() && self.hi.is_none()
+    }
+}
+
 /// A symbol identified by its defining module and declared name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QualifiedSymbol {
@@ -425,6 +464,11 @@ pub struct ImportedFunction {
     pub owner: Option<SymId>,
     pub generic_params: Vec<GenericParamInfo>,
     pub signature: FunctionSignature,
+    /// Constant range refinements of the declared parameters, parallel to
+    /// `signature.params`.
+    pub param_refinements: Vec<Option<RefinementBounds>>,
+    /// Portable `where` conditions, meaningful across modules.
+    pub portable_where: Vec<kor_hir::WhereExpr>,
     pub receiver_mode: Option<ReceiverMode>,
     pub is_raw: bool,
     pub is_extern: bool,
@@ -439,6 +483,11 @@ pub struct TypedFunction {
     pub generic_params: Vec<GenericParamInfo>,
     pub receiver_mode: Option<ReceiverMode>,
     pub signature: FunctionSignature,
+    /// Constant range refinements of the declared parameters, parallel to
+    /// `signature.params`.
+    pub param_refinements: Vec<Option<RefinementBounds>>,
+    /// Portable `where` conditions, meaningful across modules.
+    pub portable_where: Vec<kor_hir::WhereExpr>,
     pub is_raw: bool,
     pub is_extern: bool,
 }
@@ -555,6 +604,10 @@ pub(crate) struct FunctionInfo {
     pub(crate) profiles: ProfileSet,
     pub(crate) receiver_mode: Option<ReceiverMode>,
     pub(crate) generic_params: Vec<GenericParamInfo>,
+    /// Constant range refinements of the parameters, parallel to `params`.
+    pub(crate) param_refinements: Vec<Option<RefinementBounds>>,
+    /// Portable `where` conditions, meaningful across modules.
+    pub(crate) portable_where: Vec<kor_hir::WhereExpr>,
     /// `where` conditions attached to the declaration, checked on instantiation.
     pub(crate) where_conds: Vec<HirExprId>,
 }
@@ -577,6 +630,8 @@ impl FunctionInfo {
             profiles: self.profiles,
             receiver_mode: self.receiver_mode.clone(),
             generic_params: Vec::new(),
+            param_refinements: self.param_refinements.clone(),
+            portable_where: self.portable_where.clone(),
             where_conds: self.where_conds.clone(),
             is_raw: self.is_raw,
             is_extern: self.is_extern,

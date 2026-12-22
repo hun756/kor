@@ -25,6 +25,8 @@ pub(crate) fn format_ty(
         Ty::U16 => "u16".into(),
         Ty::U32 => "u32".into(),
         Ty::U64 => "u64".into(),
+        Ty::I128 => "i128".into(),
+        Ty::U128 => "u128".into(),
         Ty::Isize => "isize".into(),
         Ty::Usize => "usize".into(),
         Ty::F32 => "f32".into(),
