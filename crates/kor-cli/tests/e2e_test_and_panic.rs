@@ -329,7 +329,7 @@ fn kor_test_reports_failure_and_nonzero_exit_on_throw_or_assert() {
 
 const SEED_TEST_SRC: &str = r#"module main
 
-import std.sim { SimScheduler }
+import std.sim { SimRuntime }
 import sys.rt { envCopy, println, print, printI32 }
 
 func readSeed(): u64 {
@@ -351,13 +351,11 @@ func readSeed(): u64 {
 @test
 func test_seed_hash() uses { Alloc.Heap, Io.Console, Env } {
     let seed = readSeed()
-    let sched = SimScheduler.seeded(seed)
-    sched.spawnWork(1, 5)
-    sched.spawnWork(2, 3)
-    let report = sched.run(64)
-    let _steps = report.steps
+    let rt = SimRuntime.seeded(seed)
+    let a = rt.randU64()
+    let b = rt.randU64()
     print("hash=")
-    printI32((sched.traceHash() % 1000000007).toI32())
+    printI32(((a ^ b ^ rt.traceHash()) % 1000000007).toI32())
     println("")
 }
 
@@ -377,11 +375,13 @@ fn hash_of(stdout: &str) -> String {
 }
 
 #[test]
-fn kor_test_seed_flag_drives_deterministic_sim_scheduler() {
+fn kor_test_sim_seed_flag_drives_deterministic_sim_runtime() {
     let (dir, entry) = project("seeded", "seeded.kr", SEED_TEST_SRC);
     let run = |seed: &str| {
-        let (code, out, err) =
-            kor_test_cmd(&["test", entry.to_str().unwrap(), "--seed", seed], &dir);
+        let (code, out, err) = kor_test_cmd(
+            &["test", entry.to_str().unwrap(), "--sim", "--seed", seed],
+            &dir,
+        );
         assert_eq!(code, 0, "seeded kor test failed ({seed}): {out} {err}");
         hash_of(&out)
     };
@@ -390,4 +390,20 @@ fn kor_test_seed_flag_drives_deterministic_sim_scheduler() {
     assert_eq!(h1, h2, "same seed must reproduce the same traceHash");
     let h3 = run("0x1234");
     assert_ne!(h1, h3, "different seeds must diverge");
+}
+
+#[test]
+fn kor_test_sim_runtime_requires_sim_target() {
+    // Without --sim the host PAL answers `simControl` with a no-op, so the
+    // magic check in `SimRuntime.reset` must trap (or emit must reject the
+    // program): the run can never silently succeed on the host target.
+    let (dir, entry) = project("seeded-host", "seeded.kr", SEED_TEST_SRC);
+    let (code, out, err) = kor_test_cmd(
+        &["test", entry.to_str().unwrap(), "--seed", "0xCAFEBABE"],
+        &dir,
+    );
+    assert_ne!(
+        code, 0,
+        "SimRuntime must not run on the host target: {out} {err}"
+    );
 }
