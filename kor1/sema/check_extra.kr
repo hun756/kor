@@ -42,6 +42,8 @@ import sema.ty {
     TyId,
     TyKind,
     constArg,
+    intKindMax,
+    intKindMin,
     isIntKind,
     namedTy,
     packFxArg,
@@ -897,6 +899,44 @@ func resolveTypeRefSpecCtx(
     }
     if base == TY_NONE {
         return TY_NONE
+    }
+    // Wave 3B (WP6): validate `Base in lo..=hi`. The range is metadata only:
+    // the refined type canonicalizes to `base` so size/align/ABI/caps/drop
+    // delegate to the scalar. Non-constant bounds -> E0260, an inverted or
+    // out-of-base range -> E0265, a non-integer base -> E0201.
+    if spec.hasRange && base != TY_UNKNOWN {
+        const modSymR = if modIdx.toUsize() < prog.modules.len() {
+            prog.modules.asSlice()[modIdx.toUsize()].modSym
+        } else {
+            0
+        }
+        const bk = prog.pool.get(base).kind
+        if bk == .TypeParam || bk == .IntLit {
+            // Symbolic base: deferred until monomorphization.
+        } else if bk != .Bool && !isIntKind(bk) {
+            pushDeferredDiag(inout prog, .TypeMismatch, modSymR, 0, spec.rangeTokByte)
+        } else {
+            const kmin = intKindMin(bk)
+            const kmax = intKindMax(bk)
+            let lo = kmin
+            let hi = kmax
+            let st = MetaEval {
+                ok: true,
+                divZero: false,
+                evalErr: false
+            }
+            if spec.rangeLoEnd > spec.rangeLoStart {
+                lo = evalStoredExpr(inout prog, inout interner, spec.rangeLoStart, spec.rangeLoEnd, inout st)
+            }
+            if st.ok && spec.rangeHiEnd > spec.rangeHiStart {
+                hi = evalStoredExpr(inout prog, inout interner, spec.rangeHiStart, spec.rangeHiEnd, inout st)
+            }
+            if !st.ok || st.divZero || st.evalErr {
+                pushDeferredDiag(inout prog, .NonConstantMetaExpr, modSymR, 0, spec.rangeTokByte)
+            } else if lo > hi || lo < kmin || hi > kmax {
+                pushDeferredDiag(inout prog, .RefinementRangeViolation, modSymR, 0, spec.rangeTokByte)
+            }
+        }
     }
     if spec.hasArray || spec.hasSlice {
         const kind: TyKind = if spec.hasArray {
