@@ -88,41 +88,69 @@ pub(super) fn ptr_is_null(ctx: &mut NodeCheckCtx<'_>, value: KirValId) {
 /// `inout` arguments and E-Graph/CSE purity rely on.
 ///
 /// `InteriorMut` is the one sanctioned way to write through a shared
-/// pointer, and it is deliberately *not* a plain `PtrCast`. The minimal
-/// contract for a future implementation is:
+/// pointer, and it is deliberately *not* a plain `PtrCast`:
 ///
-/// - a distinct capability (a new KBC type tag or opcode) marks the source
-///   as `InteriorMut<ptr.ro<T>>`; it is never inferred from a bare `ptr.ro`;
+/// - the capability is an explicit type marker, `InteriorMut<ptr.ro<T>>`
+///   (KBC type tag 27); it is never inferred from a bare `ptr.ro`;
 /// - the cast keeps the pointee identical: `InteriorMut<ptr.ro<T>>` yields
 ///   exactly `ptr<T>`, never a different `T`;
 /// - the capability is produced only for pointees whose owner declared
 ///   `@interior_mut`, which is a frontend fact the L3 verifier cannot see,
 ///   so the lowering must emit it explicitly;
+/// - `PtrCast` itself cannot manufacture the capability: a plain pointer may
+///   never be cast *to* `InteriorMut`;
 /// - writes through the result still use `MemStore`/atomics, keeping the
 ///   memory-state chain intact.
-///
-/// Until the frontend emits such a marker, rejecting `ptr.ro -> ptr` is what
-/// keeps any module from silently manufacturing exclusivity.
 pub(super) fn ptr_cast(ctx: &mut NodeCheckCtx<'_>, ptr: KirValId, dst_ptr_ty: KirTypeId) {
     let omega = ctx.omega;
-    let Some(KirType::Ptr {
-        mutable: src_mutable,
-        ..
-    }) = omega.value_type(ptr).and_then(|ty| omega.types.get(ty))
-    else {
+    let Some(source) = omega.value_type(ptr).and_then(|ty| omega.types.get(ty)) else {
         ctx.fail("PtrCast source must be a pointer");
         return;
     };
-    let Some(KirType::Ptr {
-        mutable: dst_mutable,
-        ..
-    }) = omega.types.get(dst_ptr_ty)
-    else {
+    let Some(destination) = omega.types.get(dst_ptr_ty) else {
         ctx.fail("PtrCast destination must be a pointer type");
         return;
     };
-    if !src_mutable && *dst_mutable {
-        ctx.fail("PtrCast cannot turn ptr.ro into an exclusive pointer");
+    match source {
+        KirType::InteriorMut(inner) => {
+            let Some(KirType::Ptr {
+                pointee: source_pointee,
+                mutable: false,
+            }) = omega.types.get(*inner)
+            else {
+                ctx.fail("InteriorMut must wrap a read-only pointer");
+                return;
+            };
+            let KirType::Ptr {
+                pointee: destination_pointee,
+                mutable: true,
+            } = destination
+            else {
+                ctx.fail("InteriorMut projection must produce an exclusive pointer");
+                return;
+            };
+            if !same_type(omega, *source_pointee, *destination_pointee) {
+                ctx.fail("InteriorMut projection must keep the pointee type identical");
+            }
+        }
+        KirType::Ptr {
+            mutable: src_mutable,
+            ..
+        } => match destination {
+            KirType::InteriorMut(_) => {
+                ctx.fail("PtrCast cannot manufacture an InteriorMut capability");
+            }
+            KirType::Ptr {
+                mutable: dst_mutable,
+                ..
+            } => {
+                if !src_mutable && *dst_mutable {
+                    ctx.fail("PtrCast cannot turn ptr.ro into an exclusive pointer");
+                }
+            }
+            _ => ctx.fail("PtrCast destination must be a pointer type"),
+        },
+        _ => ctx.fail("PtrCast source must be a pointer"),
     }
     if !ctx.result_matches_kind(|ty| omega.types.get(dst_ptr_ty) == Some(ty)) {
         ctx.fail("PtrCast result type mismatch");

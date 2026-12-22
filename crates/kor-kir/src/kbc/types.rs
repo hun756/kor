@@ -133,6 +133,10 @@ pub(super) fn write_type(output: &mut Vec<u8>, ty: &KirType) {
         }
         KirType::I128 => write_u8(output, 25),
         KirType::U128 => write_u8(output, 26),
+        KirType::InteriorMut(inner) => {
+            write_u8(output, 27);
+            write_u32(output, inner.raw_u32());
+        }
     }
 }
 
@@ -235,6 +239,7 @@ pub(super) fn read_type(reader: &mut Reader<'_>) -> Result<KirType, KbcError> {
         },
         25 => KirType::I128,
         26 => KirType::U128,
+        27 => KirType::InteriorMut(read_idx(reader)?),
         _ => return Err(KbcError::MalformedHeader("invalid type tag".into())),
     })
 }
@@ -355,6 +360,10 @@ pub(super) fn write_type_v3(output: &mut Vec<u8>, ty: &KirType) {
         }
         KirType::I128 => write_u8(output, 25),
         KirType::U128 => write_u8(output, 26),
+        KirType::InteriorMut(inner) => {
+            write_u8(output, 27);
+            write_uleb32(output, inner.raw_u32());
+        }
     }
 }
 
@@ -454,6 +463,7 @@ pub(super) fn read_type_v3(reader: &mut Reader<'_>) -> Result<KirType, KbcError>
         },
         25 => KirType::I128,
         26 => KirType::U128,
+        27 => KirType::InteriorMut(read_idx_v3(reader)?),
         _ => return Err(KbcError::MalformedHeader("invalid type tag".into())),
     })
 }

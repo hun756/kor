@@ -201,7 +201,9 @@ pub(super) fn clif_type(
         KirType::Isize | KirType::Usize | KirType::Ptr { .. } => Ok(Some(pointer_type)),
         KirType::F32 => Ok(Some(types::F32)),
         KirType::F64 => Ok(Some(types::F64)),
-        KirType::Linear(inner) => clif_type(omega, *inner, pointer_type),
+        KirType::Linear(inner) | KirType::InteriorMut(inner) => {
+            clif_type(omega, *inner, pointer_type)
+        }
         KirType::Simd { elem, lanes } => {
             let elem_ty = omega.types.get(*elem);
             let clif = match (elem_ty, *lanes) {

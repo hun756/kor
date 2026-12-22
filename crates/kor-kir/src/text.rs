@@ -262,6 +262,7 @@ fn type_text(ty: &KirType) -> String {
             format!("fnsig({}) -> ({})", type_list(params), type_list(results))
         }
         KirType::Simd { elem, lanes } => format!("simd<@t{}; {lanes}>", elem.raw_u32()),
+        KirType::InteriorMut(inner) => format!("interior_mut<@t{}>", inner.raw_u32()),
     }
 }
 
