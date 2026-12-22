@@ -1011,7 +1011,7 @@ fn meta_consts_reject_mixed_bool_and_integer_operands() {
 
 #[test]
 fn meta_consts_reject_out_of_range_shift_amounts() {
-    let (_, diagnostics) = check("meta const A: i64 = 1 << 64\n");
+    let (_, diagnostics) = check("meta const A: u128 = 1 << 128\n");
     assert!(
         diagnostics
             .items()

@@ -242,9 +242,12 @@ fn eval_binary(op: BinaryOp, lhs: ConstVal, rhs: ConstVal) -> Result<ConstVal, D
                 BinaryOp::BitOr => Some(a | b),
                 BinaryOp::BitXor => Some(a ^ b),
                 BinaryOp::Shl | BinaryOp::Shr => {
+                    // `ConstVal::Int` is an `i128`, so a shift is well-defined
+                    // up to 127 bits even though every narrower integer type
+                    // is range-checked separately at its use site.
                     let amount = u32::try_from(b)
                         .ok()
-                        .filter(|amount| *amount < 64)
+                        .filter(|amount| *amount < 128)
                         .ok_or(DiagCode::UncheckedShiftAmount)?;
                     if op == BinaryOp::Shl {
                         a.checked_shl(amount)

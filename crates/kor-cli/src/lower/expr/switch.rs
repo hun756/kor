@@ -153,7 +153,7 @@ fn tagged_condition(
         Some(KirType::Ptr { mutable, .. }) => *mutable,
         _ => true,
     };
-    let tag_ty = kir_scalar_from_mono(&mut lowerer.builder, &info.backing_ty);
+    let tag_ty = kir_scalar_from_mono(&mut lowerer.builder, &info.backing_ty)?;
     let tag_ptr_ty = lowerer.builder.ty(KirType::Ptr {
         pointee: tag_ty,
         mutable,
@@ -302,7 +302,7 @@ fn arm_condition(
                 lowerer.builder.emit_const_bool(true).map_err(build_error)?
             }
             HirPattern::IntLit(value, _) => {
-                let ty_id = kir_scalar_from_mono(&mut lowerer.builder, scrutinee_ty);
+                let ty_id = kir_scalar_from_mono(&mut lowerer.builder, scrutinee_ty)?;
                 let constant = lowerer
                     .builder
                     .emit_const_int(ty_id, *value)
@@ -344,7 +344,7 @@ fn arm_condition(
                 let ty_id = if *is_byte {
                     lowerer.builder.ty_u8()
                 } else {
-                    kir_scalar_from_mono(&mut lowerer.builder, scrutinee_ty)
+                    kir_scalar_from_mono(&mut lowerer.builder, scrutinee_ty)?
                 };
                 let start_const = lowerer
                     .builder
@@ -392,7 +392,7 @@ fn arm_condition(
                 if info.is_tagged_union {
                     tagged_condition(lowerer, scrutinee_value, &info, variant_index)?
                 } else {
-                    let ty_id = kir_scalar_from_mono(&mut lowerer.builder, &info.backing_ty);
+                    let ty_id = kir_scalar_from_mono(&mut lowerer.builder, &info.backing_ty)?;
                     let constant = lowerer
                         .builder
                         .emit_const_int(ty_id, variant_index as i128)

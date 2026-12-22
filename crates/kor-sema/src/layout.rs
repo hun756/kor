@@ -578,6 +578,10 @@ fn ty_size_align_depth(
         Ty::I16 | Ty::U16 => (2, 2),
         Ty::I32 | Ty::U32 | Ty::F32 => (4, 4),
         Ty::I64 | Ty::U64 | Ty::F64 | Ty::Isize | Ty::Usize | Ty::Ptr { .. } => (8, 8),
+        // 128-bit scalars are 16 B / 16 B aligned on every target we lower for;
+        // wasm32 has no native 128-bit scalar, so this is a semantic layout
+        // promise the backend must honour or reject (never truncate).
+        Ty::I128 | Ty::U128 => (16, 16),
         Ty::Aggregate(id) => types
             .get(*id)
             .map(|info| (info.layout.size, info.layout.align))
@@ -651,6 +655,8 @@ pub fn primitive_type(name: &str) -> Option<Ty> {
         "u16" => Some(Ty::U16),
         "u32" => Some(Ty::U32),
         "u64" => Some(Ty::U64),
+        "i128" => Some(Ty::I128),
+        "u128" => Some(Ty::U128),
         "isize" => Some(Ty::Isize),
         "usize" => Some(Ty::Usize),
         "f32" => Some(Ty::F32),

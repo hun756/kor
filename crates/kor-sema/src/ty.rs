@@ -265,6 +265,8 @@ pub enum Ty {
     U16,
     U32,
     U64,
+    I128,
+    U128,
     Isize,
     Usize,
     F32,
@@ -320,6 +322,8 @@ impl Ty {
                 | Self::U16
                 | Self::U32
                 | Self::U64
+                | Self::I128
+                | Self::U128
                 | Self::Isize
                 | Self::Usize
         )
@@ -328,7 +332,7 @@ impl Ty {
     pub fn is_signed(&self) -> bool {
         matches!(
             self,
-            Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::Isize
+            Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::I128 | Self::Isize
         )
     }
 
@@ -344,6 +348,10 @@ impl Ty {
             Self::U16 => Some((0, u16::MAX as i128)),
             Self::U32 => Some((0, u32::MAX as i128)),
             Self::U64 | Self::Usize => Some((0, u64::MAX as i128)),
+            Self::I128 => Some((i128::MIN, i128::MAX)),
+            // `ConstVal::Int` is an `i128`, so the evaluator cannot represent
+            // the upper half of `u128` yet; the ceiling is honest, not silent.
+            Self::U128 => Some((0, i128::MAX)),
             _ => None,
         }
     }
@@ -376,6 +384,8 @@ impl Ty {
             Self::U16 => "u16",
             Self::U32 => "u32",
             Self::U64 => "u64",
+            Self::I128 => "i128",
+            Self::U128 => "u128",
             Self::Isize => "isize",
             Self::Usize => "usize",
             Self::F32 => "f32",

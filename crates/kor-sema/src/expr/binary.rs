@@ -600,6 +600,7 @@ fn shift_bit_width(ty: &Ty) -> Option<i128> {
         Ty::I16 | Ty::U16 => Some(16),
         Ty::I32 | Ty::U32 => Some(32),
         Ty::I64 | Ty::U64 | Ty::Isize | Ty::Usize => Some(64),
+        Ty::I128 | Ty::U128 => Some(128),
         _ => None,
     }
 }
