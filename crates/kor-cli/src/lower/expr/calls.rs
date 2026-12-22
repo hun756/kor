@@ -591,21 +591,15 @@ pub(super) fn lower_method_call(
             .emit_op(KirOp::FloatToI32Sat(value), vec![i32_ty])
             .map_err(build_error)?[0]);
     }
-    if matches!(
-        resolve(lowerer.interner, method).as_str(),
-        "toI128" | "toU128"
-    ) {
-        return Err(LowerError::new(
-            "128-bit scalar conversions are not supported by the KIR/Cranelift backend yet",
-        ));
-    }
     if let Some(dst) = match resolve(lowerer.interner, method).as_str() {
         "toI8" => Some(KirType::I8),
         "toI32" => Some(KirType::I32),
         "toI64" => Some(KirType::I64),
+        "toI128" => Some(KirType::I128),
         "toU8" => Some(KirType::U8),
         "toU32" => Some(KirType::U32),
         "toU64" => Some(KirType::U64),
+        "toU128" => Some(KirType::U128),
         "toIsize" => Some(KirType::Isize),
         "toUsize" => Some(KirType::Usize),
         _ => None,
