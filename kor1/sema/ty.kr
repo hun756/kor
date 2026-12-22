@@ -1160,8 +1160,37 @@ export func intKindMax(k: TyKind): i64 => switch k {
     _ => 0
 }
 
-export func tyCompatible(pool: TyPool, expected: TyId, actual: TyId): bool {
-    if expected == actual {
+// Exact type identity, with no inference holes: a TypeParam is identified by
+// its parameter slot (`data`), never by kind alone. Interning makes every
+// other shape id-equal when it is structurally equal.
+export func sameType(pool: TyPool, a: TyId, b: TyId): bool {
+    if a == b {
+        return true
+    }
+    const na = pool.get(a)
+    const nb = pool.get(b)
+    if na.kind == .TypeParam || nb.kind == .TypeParam {
+        return na.kind == nb.kind && na.data == nb.data
+    }
+    return false
+}
+
+// An inference hole: unknown/error placeholders (and absent ids) match
+// anything. TypeParams are deliberately NOT holes - they are identities that
+// only monomorphization may substitute.
+export func isInferPlaceholder(pool: TyPool, ty: TyId): bool {
+    if ty == TY_NONE || ty == TY_UNKNOWN || ty == TY_ERROR {
+        return true
+    }
+    const n = pool.get(ty)
+    return n.kind == .Unknown || n.kind == .Error
+}
+
+// Directional assignability `expected <- actual`. Two distinct generic
+// parameters never assign to each other; a parameter against a concrete type
+// stays open because the caller may still instantiate it.
+export func canAssign(pool: TyPool, expected: TyId, actual: TyId): bool {
+    if sameType(pool, expected, actual) {
         return true
     }
     const e = pool.get(expected)
@@ -1173,7 +1202,7 @@ export func tyCompatible(pool: TyPool, expected: TyId, actual: TyId): bool {
         return true
     }
     if e.kind == .TypeParam || a.kind == .TypeParam {
-        return true
+        return e.kind != .TypeParam || a.kind != .TypeParam
     }
     // Sprint 36: `str` and `Str` (u8 slice) are interchangeable.
     if e.kind == .Str && a.kind == .Slice && a.inner == TY_U8 {
@@ -1198,7 +1227,7 @@ export func tyCompatible(pool: TyPool, expected: TyId, actual: TyId): bool {
             return false
         }
         for i in 0..ecT {
-            if !tyCompatible(pool, pool.tupleAt(expected, i), pool.tupleAt(actual, i)) {
+            if !canUnify(pool, pool.tupleAt(expected, i), pool.tupleAt(actual, i)) {
                 return false
             }
         }
@@ -1214,7 +1243,7 @@ export func tyCompatible(pool: TyPool, expected: TyId, actual: TyId): bool {
             return false
         }
         for i in 0..ec {
-            if !tyCompatible(
+            if !canUnify(
                 pool,
                 pool.genericArgAt(expected, i),
                 pool.genericArgAt(actual, i)
@@ -1229,34 +1258,100 @@ export func tyCompatible(pool: TyPool, expected: TyId, actual: TyId): bool {
             return true
         }
         if a.kind == .Option {
-            return tyCompatible(pool, e.inner, a.inner)
+            return canUnify(pool, e.inner, a.inner)
         }
-        return tyCompatible(pool, e.inner, actual)
+        return canUnify(pool, e.inner, actual)
     }
     if e.kind == .Slice {
         if e.isMut {
-            return a.kind == .Slice && a.isMut && tyCompatible(
+            return a.kind == .Slice && a.isMut && canUnify(
                 pool,
                 e.inner,
                 a.inner
             )
         }
         if a.kind == .Slice || a.kind == .Array {
-            return tyCompatible(pool, e.inner, a.inner)
+            return canUnify(pool, e.inner, a.inner)
         }
         return false
     }
     if e.kind == .Ptr {
         if e.isMut {
-            return a.kind == .Ptr && a.isMut && tyCompatible(
+            return a.kind == .Ptr && a.isMut && canUnify(
                 pool,
                 e.inner,
                 a.inner
             )
         }
-        return a.kind == .Ptr && tyCompatible(pool, e.inner, a.inner)
+        return a.kind == .Ptr && canUnify(pool, e.inner, a.inner)
     }
     return false
+}
+
+// Symmetric unification for inference contexts. Unlike canAssign, a generic
+// parameter is a variable here and may solve to any shape, so this keeps the
+// historical permissive behavior for `T` vs anything.
+export func canUnify(pool: TyPool, a: TyId, b: TyId): bool {
+    if sameType(pool, a, b) {
+        return true
+    }
+    const na = pool.get(a)
+    const nb = pool.get(b)
+    if na.kind == .TypeParam || nb.kind == .TypeParam {
+        return true
+    }
+    return canAssign(pool, a, b) || canAssign(pool, b, a)
+}
+
+// Whether `ty` can satisfy the interface named by `boundItem`. A generic
+// parameter defers to its declared bounds (checked by the caller), an
+// inference hole always fits, and everything else must name the interface
+// (directly or through a Poly handle).
+export func satisfiesBound(pool: TyPool, ty: TyId, boundItem: u32): bool {
+    if isInferPlaceholder(pool, ty) {
+        return true
+    }
+    const n = pool.get(ty)
+    if n.kind == .TypeParam {
+        return true
+    }
+    if n.kind == .Poly || n.kind == .Aggregate || n.kind == .GenericApp || n.kind == .Enum {
+        return n.data == boundItem
+    }
+    if n.kind == .Ptr {
+        return satisfiesBound(pool, n.inner, boundItem)
+    }
+    return false
+}
+
+// Interface method signature conformance. Parameters are contravariant: the
+// implementation must accept everything the interface passes. The return is
+// covariant, and a generic parameter is never silently equated with a
+// different shape.
+export func conformsSignature(pool: TyPool, expected: TyId, actual: TyId): bool {
+    const en = pool.get(expected)
+    const an = pool.get(actual)
+    if en.kind != .FnType || an.kind != .FnType {
+        return sameType(pool, expected, actual)
+    }
+    const es = pool.fnSigOf(expected)
+    const as_ = pool.fnSigOf(actual)
+    if es.paramCount != as_.paramCount {
+        return false
+    }
+    for i in 0..es.paramCount {
+        if !canAssign(pool, pool.fnParamAt(actual, i), pool.fnParamAt(expected, i)) {
+            return false
+        }
+    }
+    if !canAssign(pool, es.retTy, as_.retTy) {
+        return false
+    }
+    return es.effMask == as_.effMask
+}
+
+export func tyCompatible(pool: TyPool, expected: TyId, actual: TyId): bool {
+    return canAssign(pool, expected, actual)
 }
 
 // Covariant error-set inclusion: every member of `actual` must be in
@@ -1312,13 +1407,13 @@ export func unifyBranchTypes(pool: TyPool, a: TyId, b: TyId): TyId {
     if nb.kind == .Error || nb.kind == .Unknown {
         return a
     }
-    if isLitKind(na.kind) && tyCompatible(pool, b, a) {
+    if isLitKind(na.kind) && canUnify(pool, b, a) {
         return b
     }
-    if isLitKind(nb.kind) && tyCompatible(pool, a, b) {
+    if isLitKind(nb.kind) && canUnify(pool, a, b) {
         return a
     }
-    if tyCompatible(pool, a, b) && tyCompatible(pool, b, a) {
+    if canUnify(pool, a, b) && canUnify(pool, b, a) {
         return a
     }
     return TY_UNKNOWN

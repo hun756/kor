@@ -72,15 +72,53 @@ export func dropRange<T>(ptr: T*, n: usize) {
     }
 }
 
-// Ownership bundle returned by `List.intoRawParts`. A value struct must be
-// Trivial (E0305), so the allocator handle is bounded to Trivial; every
-// bundled allocator (HeapAlloc, ArenaAlloc, AnyStaticAlloc, AnyFrameAlloc) is
-// a Trivial value handle.
-export struct RawParts<T, A: IAllocator + Trivial = HeapAlloc> {
+// Non-owning view of a list storage triple at the C FFI boundary. Safe code
+// never sees a bare pointer: only a `raw` block can turn a view into an
+// owning `RawParts` (or dismantle one back into a view).
+export struct ForeignParts<T, A: IAllocator + Trivial = HeapAlloc> {
     export ptr: T*
     export count: usize
     export cap: usize
     export alloc: A
+}
+
+// Ownership bundle returned by `List.intoRawParts`. A value struct must be
+// Trivial (E0305), so the allocator handle is bounded to Trivial; every
+// bundled allocator (HeapAlloc, ArenaAlloc, AnyStaticAlloc, AnyFrameAlloc) is
+// a Trivial value handle.
+//
+// `RawParts` is a linear class: it owns the buffer triple exactly once, so
+// handing the same bundle to two `List`s would double-free. It must be
+// consumed by `fromRawParts`/`swapRawParts`/`restoreRawParts` or explicitly
+// leaked through the `raw` foreign-parts boundary. Fields stay private, so
+// safe outside code can read only the metadata, never the pointer or the
+// allocator handle.
+//
+// `ptr` stays a single-element `T*` (like `List.ptr`) because the kor1 front
+// end does not parse the `T[*]` suffix yet (parser type suffixes cover `[N]`,
+// `[]`, `?`, `*`, `ro*`). All accesses go through `raw` blocks regardless.
+export linear class RawParts<T, A: IAllocator + Trivial = HeapAlloc> {
+    private ptr: T*
+    private count: usize
+    private cap: usize
+    private alloc: A
+
+    export func count(): usize => this.count
+
+    export func cap(): usize => this.cap
+
+    // C FFI boundary: mint an owning bundle from a foreign storage triple.
+    export raw static func fromForeignParts(ptr: T*, count: usize, cap: usize, alloc: A): RawParts<T, A> {
+        return RawParts<T, A> { ptr: ptr, count: count, cap: cap, alloc: alloc }
+    }
+
+    // C FFI boundary: give the triple back without destroying it. Consumes
+    // the bundle, so the caller becomes the sole owner of the pointer.
+    export raw move func intoForeignParts(): ForeignParts<T, A> {
+        const out = ForeignParts<T, A> { ptr: this.ptr, count: this.count, cap: this.cap, alloc: this.alloc }
+        consume(move this)
+        return out
+    }
 }
 
 // RAII range drain produced by `List.drain`. Yields removed elements
@@ -587,7 +625,7 @@ export class List<T, A: IAllocator = HeapAlloc> {
             memMove(ptrCast<u8>(buf), ptrCast<u8>(ptrAdd(this.ptr, at)), n * sizeOf<T>())
         }
         this.count = at
-        return List<T, A>.fromRawPartsInAlloc(buf, n, n, this.alloc)
+        return raw { List<T, A>.fromRawPartsInAlloc(buf, n, n, this.alloc) }
     }
 
     export inout func drain(start0: usize, end0: usize): Drain<T> uses { Alloc.Heap } {
@@ -643,28 +681,34 @@ export class List<T, A: IAllocator = HeapAlloc> {
         return parts
     }
 
-    export static func fromRawPartsInAlloc(ptr: T*, count: usize, cap: usize, alloc: A): List<T, A> => List<T, A> { ptr: ptr, count: count, cap: cap, alloc: alloc }
+    export raw static func fromRawPartsInAlloc(ptr: T*, count: usize, cap: usize, alloc: A): List<T, A> => List<T, A> { ptr: ptr, count: count, cap: cap, alloc: alloc }
 
-    export static func fromRawPartsIn(ptr: T*, count: usize, cap: usize): List<T, A> => List<T, A> { ptr: ptr, count: count, cap: cap, alloc: HeapAlloc {} }
+    export raw static func fromRawPartsIn(ptr: T*, count: usize, cap: usize): List<T, A> => List<T, A> { ptr: ptr, count: count, cap: cap, alloc: HeapAlloc {} }
 
-    export static func fromRawParts(parts: RawParts<T, A>): List<T, A> => List<T, A> { ptr: parts.ptr, count: parts.count, cap: parts.cap, alloc: parts.alloc }
+    export static func fromRawParts(move parts: RawParts<T, A>): List<T, A> {
+        const out = List<T, A> { ptr: parts.ptr, count: parts.count, cap: parts.cap, alloc: parts.alloc }
+        consume(move parts)
+        return out
+    }
 
     // Swap the storage triple with `parts`, returning the previous
     // triple without destroying it (scoped view installs).
-    export inout func swapRawParts(parts: RawParts<T, A>): RawParts<T, A> {
+    export inout func swapRawParts(move parts: RawParts<T, A>): RawParts<T, A> {
         const old = RawParts<T, A> { ptr: this.ptr, count: this.count, cap: this.cap, alloc: this.alloc }
         this.ptr = parts.ptr
         this.count = parts.count
         this.cap = parts.cap
         this.alloc = parts.alloc
+        consume(move parts)
         return old
     }
 
-    export inout func restoreRawParts(parts: RawParts<T, A>) {
+    export inout func restoreRawParts(move parts: RawParts<T, A>) {
         this.ptr = parts.ptr
         this.count = parts.count
         this.cap = parts.cap
         this.alloc = parts.alloc
+        consume(move parts)
     }
 
     // Bulk-fill the first `n` slots with a byte pattern, growing
