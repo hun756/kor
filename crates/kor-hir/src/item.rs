@@ -73,6 +73,58 @@ pub struct TypeRefinementSummary {
     pub span: TextSpan,
 }
 
+/// A `where` condition reduced to the portable subset: integer literals
+/// (including inlined `meta const` values), const-generic parameter indices,
+/// and the operators the constant evaluator understands.
+///
+/// `HirExprId`s point into one module's expression arena, so an imported
+/// signature cannot carry them; this form is self-contained instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WhereExpr {
+    Int(i128),
+    Bool(bool),
+    Param(u32),
+    Unary {
+        op: WhereUnaryOp,
+        operand: Box<WhereExpr>,
+    },
+    Binary {
+        op: WhereBinaryOp,
+        lhs: Box<WhereExpr>,
+        rhs: Box<WhereExpr>,
+    },
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum WhereUnaryOp {
+    Neg,
+    Not,
+    BitNot,
+}
+
+/// The arithmetic/comparison/logical operators a portable `where` may use.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum WhereBinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    And,
+    Or,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HirGenericArg {
     Type(TypeRefSummary),

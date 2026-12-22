@@ -73,6 +73,8 @@ struct MethodSummary {
     owner: Option<SymId>,
     generic_params: Vec<GenericParamInfo>,
     receiver_mode: Option<ReceiverMode>,
+    param_refinements: Vec<Option<crate::ty::RefinementBounds>>,
+    portable_where: Vec<kor_hir::WhereExpr>,
     is_raw: bool,
     is_extern: bool,
     signature: FunctionSignature,
@@ -164,7 +166,7 @@ impl Checker<'_> {
             .filter(|function| function.owner_type == Some(selector.name))
         {
             let signature = self.import_signature(remap, module, &function.signature);
-            let info = self.imported_info(
+            let mut info = self.imported_info(
                 module,
                 &signature,
                 function.receiver_mode.clone(),
@@ -172,6 +174,8 @@ impl Checker<'_> {
                 function.is_raw,
                 function.is_extern,
             );
+            info.param_refinements = function.param_refinements.clone();
+            info.portable_where = function.portable_where.clone();
             self.methods.insert((selector.alias, function.name), info);
             self.imported_methods.insert(
                 (selector.alias, function.name),
@@ -183,6 +187,8 @@ impl Checker<'_> {
                     owner: Some(selector.name),
                     generic_params: function.generic_params.clone(),
                     signature,
+                    param_refinements: function.param_refinements.clone(),
+                    portable_where: function.portable_where.clone(),
                     receiver_mode: function.receiver_mode.clone(),
                     is_raw: function.is_raw,
                     is_extern: function.is_extern,
@@ -247,7 +253,7 @@ impl Checker<'_> {
             return;
         };
         let signature = self.import_signature(remap, module, &function.signature);
-        let info = self.imported_info(
+        let mut info = self.imported_info(
             module,
             &signature,
             function.receiver_mode.clone(),
@@ -255,6 +261,8 @@ impl Checker<'_> {
             function.is_raw,
             function.is_extern,
         );
+        info.param_refinements = function.param_refinements.clone();
+        info.portable_where = function.portable_where.clone();
         self.functions.insert(selector.alias, info);
         self.imported_functions.insert(
             selector.alias,
@@ -266,6 +274,8 @@ impl Checker<'_> {
                 owner: None,
                 generic_params: function.generic_params.clone(),
                 signature,
+                param_refinements: function.param_refinements.clone(),
+                portable_where: function.portable_where.clone(),
                 receiver_mode: function.receiver_mode.clone(),
                 is_raw: function.is_raw,
                 is_extern: function.is_extern,
@@ -335,6 +345,8 @@ impl Checker<'_> {
                     owner: None,
                     generic_params: function.generic_params.clone(),
                     signature,
+                    param_refinements: function.param_refinements.clone(),
+                    portable_where: function.portable_where.clone(),
                     receiver_mode: function.receiver_mode.clone(),
                     is_raw: function.is_raw,
                     is_extern: function.is_extern,
@@ -363,6 +375,8 @@ impl Checker<'_> {
             profiles: ProfileSet::default(),
             receiver_mode: function.receiver_mode.clone(),
             generic_params: function.generic_params.clone(),
+            param_refinements: function.param_refinements.clone(),
+            portable_where: function.portable_where.clone(),
             where_conds: Vec::new(),
             is_raw: function.is_raw,
             is_extern: function.is_extern,
@@ -402,6 +416,8 @@ impl Checker<'_> {
             profiles: module.typed.profiles,
             receiver_mode,
             generic_params: generic_params.to_vec(),
+            param_refinements: Vec::new(),
+            portable_where: Vec::new(),
             where_conds: Vec::new(),
             is_raw,
             is_extern,
@@ -506,6 +522,7 @@ impl Checker<'_> {
                 kind: TypeDeclKind::Struct,
                 generic_params: Vec::new(),
                 fields: Vec::new(),
+                field_refinements: Vec::new(),
                 origin_module: Some(module.typed.module_path.clone().unwrap_or_default()),
                 layout: TypeLayout::default(),
             });
@@ -527,6 +544,7 @@ impl Checker<'_> {
                 kind: info.kind,
                 generic_params: info.generic_params.clone(),
                 fields: Vec::new(),
+                field_refinements: info.field_refinements.clone(),
                 origin_module: Some(
                     info.origin_module
                         .clone()
@@ -601,6 +619,8 @@ impl Checker<'_> {
                 owner: Some(info.name),
                 generic_params: function.generic_params.clone(),
                 receiver_mode: function.receiver_mode.clone(),
+                param_refinements: function.param_refinements.clone(),
+                portable_where: function.portable_where.clone(),
                 is_raw: function.is_raw,
                 is_extern: function.is_extern,
                 signature: function.signature.clone(),
@@ -617,6 +637,8 @@ impl Checker<'_> {
                 owner: function.owner,
                 generic_params: function.generic_params.clone(),
                 receiver_mode: function.receiver_mode.clone(),
+                param_refinements: function.param_refinements.clone(),
+                portable_where: function.portable_where.clone(),
                 is_raw: function.is_raw,
                 is_extern: function.is_extern,
                 signature: function.signature.clone(),
@@ -626,7 +648,7 @@ impl Checker<'_> {
         for summary in candidates {
             let name = summary.symbol.name;
             let signature = self.import_signature(remap, module, &summary.signature);
-            let method_info = self.imported_info(
+            let mut method_info = self.imported_info(
                 module,
                 &signature,
                 summary.receiver_mode.clone(),
@@ -634,6 +656,8 @@ impl Checker<'_> {
                 summary.is_raw,
                 summary.is_extern,
             );
+            method_info.param_refinements = summary.param_refinements.clone();
+            method_info.portable_where = summary.portable_where.clone();
             self.methods.insert((owner, name), method_info);
             self.imported_methods.insert(
                 (owner, name),
@@ -642,6 +666,8 @@ impl Checker<'_> {
                     owner: summary.owner,
                     generic_params: summary.generic_params,
                     signature,
+                    param_refinements: summary.param_refinements,
+                    portable_where: summary.portable_where,
                     receiver_mode: summary.receiver_mode,
                     is_raw: summary.is_raw,
                     is_extern: summary.is_extern,

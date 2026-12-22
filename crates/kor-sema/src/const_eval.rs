@@ -275,6 +275,63 @@ fn eval_binary(op: BinaryOp, lhs: ConstVal, rhs: ConstVal) -> Result<ConstVal, D
     }
 }
 
+/// Evaluates a portable `where` condition against concrete generic arguments.
+///
+/// Returns `None` when a parameter is still symbolic (an unresolved generic),
+/// which callers treat as "cannot decide" rather than a failure.
+pub(crate) fn eval_where(
+    expr: &kor_hir::WhereExpr,
+    args: &[crate::ty::GenericArgVal],
+) -> Option<ConstVal> {
+    use kor_hir::{WhereBinaryOp, WhereExpr, WhereUnaryOp};
+    match expr {
+        WhereExpr::Int(value) => Some(ConstVal::Int(*value)),
+        WhereExpr::Bool(value) => Some(ConstVal::Bool(*value)),
+        WhereExpr::Param(index) => match args.get(*index as usize) {
+            Some(crate::ty::GenericArgVal::Const(ConstVal::Int(value))) => {
+                Some(ConstVal::Int(*value))
+            }
+            _ => None,
+        },
+        WhereExpr::Unary { op, operand } => {
+            let value = eval_where(operand, args)?;
+            match (op, value) {
+                (WhereUnaryOp::Neg, ConstVal::Int(value)) => value.checked_neg().map(ConstVal::Int),
+                (WhereUnaryOp::Not, ConstVal::Bool(value)) => Some(ConstVal::Bool(!value)),
+                (WhereUnaryOp::Not | WhereUnaryOp::BitNot, ConstVal::Int(value)) => {
+                    Some(ConstVal::Int(!value))
+                }
+                _ => None,
+            }
+        }
+        WhereExpr::Binary { op, lhs, rhs } => {
+            let lhs = eval_where(lhs, args)?;
+            let rhs = eval_where(rhs, args)?;
+            let op = match op {
+                WhereBinaryOp::Add => BinaryOp::Add,
+                WhereBinaryOp::Sub => BinaryOp::Sub,
+                WhereBinaryOp::Mul => BinaryOp::Mul,
+                WhereBinaryOp::Div => BinaryOp::Div,
+                WhereBinaryOp::Rem => BinaryOp::Rem,
+                WhereBinaryOp::Eq => BinaryOp::Eq,
+                WhereBinaryOp::Ne => BinaryOp::Ne,
+                WhereBinaryOp::Lt => BinaryOp::Lt,
+                WhereBinaryOp::Le => BinaryOp::Le,
+                WhereBinaryOp::Gt => BinaryOp::Gt,
+                WhereBinaryOp::Ge => BinaryOp::Ge,
+                WhereBinaryOp::BitAnd => BinaryOp::BitAnd,
+                WhereBinaryOp::BitOr => BinaryOp::BitOr,
+                WhereBinaryOp::BitXor => BinaryOp::BitXor,
+                WhereBinaryOp::Shl => BinaryOp::Shl,
+                WhereBinaryOp::Shr => BinaryOp::Shr,
+                WhereBinaryOp::And => BinaryOp::And,
+                WhereBinaryOp::Or => BinaryOp::Or,
+            };
+            eval_binary(op, lhs, rhs).ok()
+        }
+    }
+}
+
 /// The state threaded through one dependency-ordered meta-const pass.
 struct MetaEvalCtx<'a> {
     decls: &'a BTreeMap<SymId, kor_hir::HirMetaConstDecl>,

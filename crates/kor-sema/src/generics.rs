@@ -188,6 +188,8 @@ impl Checker<'_> {
                             profiles: kor_hir::ProfileSet::default(),
                             receiver_mode: Some(receiver_mode),
                             generic_params: Vec::new(),
+                            param_refinements: Vec::new(),
+                            portable_where: Vec::new(),
                             where_conds: Vec::new(),
                         };
                         self.methods.insert((owner, required.name), info);
