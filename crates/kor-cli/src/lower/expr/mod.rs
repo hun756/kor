@@ -158,6 +158,7 @@ pub(super) fn lower_expr(
             then_block,
             else_branch,
         } => lower_if(lowerer, expr, cond, &then_block, else_branch.as_ref()),
+        HirExprKind::IfMeta { .. } => Err(LowerError::new("`if meta` is compile-time only")),
         HirExprKind::While { cond, body } => {
             lower_while(lowerer, cond, &body)?;
             void(lowerer)

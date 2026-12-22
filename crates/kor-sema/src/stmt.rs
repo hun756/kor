@@ -52,6 +52,9 @@ impl Checker<'_> {
                 if let Some(declared) = declared.clone() {
                     self.require_type(init_ty.clone(), declared, *init);
                 }
+                if let Some(summary) = ty {
+                    self.check_refined_value(summary, *init, stmt.span);
+                }
                 let explicit_move = matches!(
                     self.hir.exprs.get(*init).map(|expr| &expr.kind),
                     Some(HirExprKind::Move(_) | HirExprKind::Inout(_))
@@ -85,6 +88,8 @@ impl Checker<'_> {
                 let env = crate::const_eval::ConstEnv {
                     meta: &self.meta_values,
                     consts: &self.const_params,
+                    interner: self.interner,
+                    target: self.target,
                 };
                 match crate::const_eval::eval_const_expr(self.hir, *value, &env) {
                     Ok(crate::ty::ConstVal::Int(_)) if !declared.is_integer() => {
@@ -108,9 +113,10 @@ impl Checker<'_> {
                             "meta const cannot depend on a generic parameter",
                         );
                     }
-                    Ok(value) => {
-                        self.meta_values.insert(*name, value);
+                    Ok(evaluated) => {
+                        self.meta_values.insert(*name, evaluated);
                         self.meta_types.insert(*name, declared);
+                        self.check_refined_value(ty, *value, stmt.span);
                     }
                     Err(code) => {
                         self.error(

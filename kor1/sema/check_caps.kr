@@ -5,6 +5,7 @@ import hir.types {
     LAYOUT_C_STAMPED,
     LAYOUT_OPTIMAL,
     LAYOUT_PACKED,
+    META_ITEM_UNION,
     MOD_PINNED
 }
 import sema.model {
@@ -21,7 +22,11 @@ import sema.ty {
     TY_UNKNOWN,
     TyId,
     TyKind,
-    TyNode
+    TyNode,
+    isAtomicIntKind,
+    isAtomicSignedKind,
+    isAtomicUnsignedKind,
+    isIntKind
 }
 import std.interner { Interner }
 import std.list { List }
@@ -152,6 +157,29 @@ func capItemLayout(
             return capSizeAlign(prog, interner, it.bfBackingTy, subst, depth + 1)
         }
         return CapLayout { size: 4, align: 4 }
+    }
+    // Wave 3B (WP7): untagged union. Every field overlaps at offset 0, so the
+    // size is the largest field rounded to the largest alignment. `void`
+    // fields contribute (0, 1) and therefore change nothing.
+    if (it.metaFlags & META_ITEM_UNION) != 0 {
+        let maxSize: u32 = 0
+        let maxAlign: u32 = 1
+        for f in it.fieldStart..capFieldEnd(prog, it) {
+            const fl = capSizeAlign(prog, interner, prog.fields.asSlice()[f].tyId, subst, depth + 1)
+            if fl.size > maxSize {
+                maxSize = fl.size
+            }
+            if fl.align > maxAlign {
+                maxAlign = fl.align
+            }
+        }
+        if it.explicitAlign > maxAlign {
+            maxAlign = it.explicitAlign
+        }
+        if it.cacheAligned && maxAlign < 64 {
+            maxAlign = 64
+        }
+        return CapLayout { size: capAlignUp(maxSize, maxAlign), align: maxAlign }
     }
     const fstart = it.fieldStart
     const fend = capFieldEnd(prog, it)
@@ -1275,6 +1303,24 @@ export func capCheckBoundSubst(
     if strEq(boundName, "Pod") {
         return capPodSubst(prog, interner, ty, subst, 0, destroySym)
     }
+    // Wave 3B (WP3): closed built-in atomic scalar families. A type parameter
+    // defers to its own declared bounds (capTypeParamImplies).
+    const an = prog.pool.get(ty)
+    if an.kind == .TypeParam {
+        return true
+    }
+    if strEq(boundName, "IAtomicScalar") {
+        return an.kind == .Bool || isIntKind(an.kind)
+    }
+    if strEq(boundName, "IAtomicSigned") {
+        return isAtomicSignedKind(an.kind)
+    }
+    if strEq(boundName, "IAtomicUnsigned") {
+        return isAtomicUnsignedKind(an.kind)
+    }
+    if strEq(boundName, "IAtomicInt") {
+        return isAtomicIntKind(an.kind)
+    }
     return false
 }
 export func isCapabilityBoundName(name: Str): bool => switch name {
@@ -1283,5 +1329,9 @@ export func isCapabilityBoundName(name: Str): bool => switch name {
     "Trivial" => true
     "Zeroable" => true
     "Pod" => true
+    "IAtomicScalar" => true
+    "IAtomicSigned" => true
+    "IAtomicUnsigned" => true
+    "IAtomicInt" => true
     _ => false
 }

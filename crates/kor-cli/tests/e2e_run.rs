@@ -1504,7 +1504,7 @@ fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
     // the parser_decl_items split joined the workspace manifest.
     // 182 after v0.2.1-alpha.1: sys.pal.contract and app.fs_walk joined.
     // 186 after core.atomic and sema.check_send_share joined (+2).
-    assert_eq!(ws_tokens.get(2), Some(&"186"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(2), Some(&"188"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(3), Some(&"17"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
 

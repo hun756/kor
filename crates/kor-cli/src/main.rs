@@ -235,7 +235,7 @@ fn run_pkg(arguments: &[String]) -> ExitCode {
         .args(arguments)
         .stdin(std::process::Stdio::null())
         .env("KOR1_NO_CACHE", "1")
-        .env("KOR_TARGET", host_target())
+        .envs(kor_cli::workspace::target_env(host_target()))
         .status();
     match status {
         Ok(status) => {
@@ -307,7 +307,7 @@ fn run_build_pkg(entry: &str, output: &str, release: bool) -> ExitCode {
         .arg(output)
         .stdin(std::process::Stdio::null())
         .env("KOR1_NO_CACHE", "1")
-        .env("KOR_TARGET", host_target());
+        .envs(kor_cli::workspace::target_env(host_target()));
     if release {
         command.env("KOR_RELEASE", "1");
     }
@@ -457,7 +457,7 @@ fn run_build_library(path: &str, output: &str, shared: bool, release: bool) -> E
         .arg(&temp_kbc)
         .stdin(std::process::Stdio::null())
         .env("KOR1_NO_CACHE", "1")
-        .env("KOR_TARGET", host_target());
+        .envs(kor_cli::workspace::target_env(host_target()));
     if release {
         emit_cmd.env("KOR_RELEASE", "1");
     }
@@ -746,7 +746,7 @@ fn run_one_test_file(
         .current_dir(parent)
         .stdin(std::process::Stdio::null())
         .env("KOR1_NO_CACHE", "1")
-        .env("KOR_TARGET", host_target())
+        .envs(kor_cli::workspace::target_env(host_target()))
         .output();
     match emitted {
         Ok(out) if out.status.success() => {}
@@ -1064,7 +1064,7 @@ fn run_check_stage1(path: &str, machine: bool) -> ExitCode {
     cmd.arg(path)
         .stdin(std::process::Stdio::null())
         .env("KOR1_NO_CACHE", "1")
-        .env("KOR_TARGET", host_target());
+        .envs(kor_cli::workspace::target_env(host_target()));
     match cmd.status() {
         Ok(status) => {
             let code = status
@@ -1151,7 +1151,7 @@ fn run_build_wasm32(path: &str, output: &str, library: bool, release: bool) -> E
         .arg(&temp_kbc)
         .stdin(std::process::Stdio::null())
         .env("KOR1_NO_CACHE", "1")
-        .env("KOR_TARGET", "wasm32");
+        .envs(kor_cli::workspace::target_env("wasm32"));
     if release {
         emit.env("KOR_RELEASE", "1");
     }
@@ -1489,7 +1489,7 @@ fn emit_stage1_kbc(path: &str) -> Result<kor_kir::Omega, ExitCode> {
         .current_dir(parent)
         .stdin(std::process::Stdio::null())
         .env("KOR1_NO_CACHE", "1")
-        .env("KOR_TARGET", host_target())
+        .envs(kor_cli::workspace::target_env(host_target()))
         .output();
     let loaded = match emitted {
         Ok(out) if out.status.success() => load_decoded_kbc(&temp_kbc.to_string_lossy()),

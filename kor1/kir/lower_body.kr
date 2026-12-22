@@ -12,7 +12,7 @@ import sema.model {
     ParamMode,
     SemaProgram
 }
-import sema.ty { TY_NONE, TY_VOID, namedTy }
+import sema.ty { TY_NONE, TY_UNKNOWN, TY_VOID, namedTy }
 import kir.ctx_eval {
     D_SLICE,
     RS_OPTION_SRET,
@@ -21,6 +21,7 @@ import kir.ctx_eval {
     SK_SCALAR,
     badE,
     bindAliasSlot,
+    bindFind,
     bindPush,
     bindRestore,
     bindScope,
@@ -98,6 +99,8 @@ import kir.tymap {
     fieldTyKir,
     valueTyKir
 }
+import kir.tymap_extra { semaTyOfKir }
+import kir.mono { NONE_MONO }
 import kir.ctrl {
     ensureRetFlag,
     escapeScanNode,
@@ -259,7 +262,15 @@ export func bindParams(inout m: KirModule, inout c: LCtx, inout interner: Intern
     let k: usize = 0
     for j in it.paramStart..pend {
         const p = c.module.sparams[j]
-        const pty = applySubst(inout c, p.tyId)
+        let pty = applySubst(inout c, p.tyId)
+        // `extend Box<T>` members keep `T` as TY_UNKNOWN in the sema
+        // signature: the extend target's type arguments are not recorded as
+        // owner generics, so resolution has no parameter span to map them
+        // into. A single active substitution is unambiguous; align the
+        // unresolved slot with it.
+        if pty == TY_UNKNOWN && c.types.activeSubst.len() == 1 {
+            pty = c.types.activeSubst.asSlice()[0]
+        }
         const kind = declKind(c, pty)
         const value = valueTyKir(inout m, inout c, pty, 0)
         const paramTy = paramTyKir(inout m, inout c, pty, p.mode)
@@ -328,6 +339,44 @@ export func bindParams(inout m: KirModule, inout c: LCtx, inout interner: Intern
         }
         k += 1
     }
+    armMoveReceiverDrop(inout m, inout c, inout interner, idx)
+}
+
+// A `move` receiver is owned by the callee, so its automatic destroy is armed
+// here exactly like a moved parameter. `consume(move this)` disarms the entry
+// through the ordinary move lowering; a `move func` that neither consumes nor
+// transfers `this` keeps normal drop semantics.
+func armMoveReceiverDrop(inout m: KirModule, inout c: LCtx, inout interner: Interner, idx: usize) {
+    const it = c.module.items[idx]
+    if it.recvMode != ParamMode.Move || it.ownerItemIdx == NO_ITEM {
+        return
+    }
+    const thisSym = interner.intern("this")
+    const slot = bindFind(c, thisSym)
+    if slot == NO_SLOT {
+        return
+    }
+    let thisPtrTy = thisOf(c, idx.toU32())
+    if thisPtrTy == NO_TY && c.types.mono.curMonoIdx != NONE_MONO {
+        const mm = c.types.mono.methods.asSlice()[c.types.mono.curMonoIdx.toUsize()]
+        const base = if mm.kirSretTy != NO_TY {
+            1
+        } else {
+            0
+        }
+        const sig = c.types.pool.fnSigOf(mm.kirSigTy)
+        if base < sig.paramCount {
+            thisPtrTy = c.types.pool.fnParamAt(mm.kirSigTy, base.toUsize())
+        }
+    }
+    if thisPtrTy == NO_TY {
+        return
+    }
+    const recvTy = semaTyOfKir(inout m, inout c, pointeeOf(inout m, thisPtrTy))
+    if (recvTy == TY_NONE || recvTy == TY_UNKNOWN) || !isOwnedTyId(inout m, inout c, inout interner, recvTy) {
+        return
+    }
+    ownedPush(inout m, inout c, slot, recvTy)
 }
 // A scan of the function's CST subtree. Any return/throw/try forces the
 // retFlag slot to exist (initialized false) before the first statement, so

@@ -1,0 +1,78 @@
+module kir.intrinsics
+
+// KIR-side view of the @intrinsic / @interior_mut side tables.
+//
+// The attributes are owned by sema: sema.intrinsics reads them from the CST
+// on demand and never stores them on SemaItem. KIR lowering has the same CST
+// for the module currently being lowered (ModView), so it can ask the same
+// questions for items declared in that module. Cross-module callees keep the
+// legacy owner/name intercepts as the compatibility path until the intrinsic
+// identity travels in sema data.
+
+import kir.ctx {
+    EVal,
+    LCtx,
+    ModView,
+    NO_ITEM
+}
+import kir.ctx_types { findFuncItem, findTypeItem }
+import kir.ctx_lookup { methodItemOf }
+import sema.intrinsics {
+    INTR_NONE,
+    hasInteriorMutItem,
+    intrinsicKindOfItem
+}
+
+// True when an `in` receiver belongs to an `@interior_mut` owner declared in
+// the module being lowered. KIR cannot widen the declared read-only receiver
+// pointer (the verifier refuses ro -> rw casts), so this is the lookup that a
+// future InteriorMut pointer capability will consult.
+export func interiorMutReceiver(c: LCtx, mv: ModView, itemIdx: u32): bool {
+    if itemIdx.toUsize() >= c.module.items.len {
+        return false
+    }
+    const it = c.module.items[itemIdx.toUsize()]
+    if it.recvMode != .In || it.ownerItemIdx == NO_ITEM {
+        return false
+    }
+    if it.ownerItemIdx.toUsize() >= c.module.items.len {
+        return false
+    }
+    const owner = c.module.items[it.ownerItemIdx.toUsize()]
+    if owner.modIdx != c.module.modIdx {
+        return false
+    }
+    return hasInteriorMutItem(mv.src, mv.toks, mv.nodes, owner)
+}
+
+// Intrinsic kind of one callee item when the declaration lives in the module
+// being lowered; INTR_NONE otherwise (legacy intercepts handle that case).
+export func intrinsicKindOfCall(inout c: LCtx, mv: ModView, itemIdx: u32): u8 {
+    if itemIdx == NO_ITEM || itemIdx.toUsize() >= c.module.items.len {
+        return INTR_NONE
+    }
+    const it = c.module.items[itemIdx.toUsize()]
+    if it.modIdx != c.module.modIdx {
+        return INTR_NONE
+    }
+    return intrinsicKindOfItem(mv.src, mv.toks, mv.nodes, it)
+}
+
+// Intrinsic kind of the declaration a call resolves to. Methods resolve
+// through their owner type; free functions through the top-level name. Only
+// same-module declarations are visible here.
+export func intrinsicKindOfCallee(inout c: LCtx, mv: ModView, callee: EVal): u8 {
+    if callee.sym == 0 {
+        return INTR_NONE
+    }
+    if callee.member != 0 {
+        const owner = findTypeItem(inout c, callee.sym)
+        if owner == NO_ITEM {
+            return INTR_NONE
+        }
+        const method = methodItemOf(c, owner, callee.member)
+        return intrinsicKindOfCall(inout c, mv, method)
+    }
+    const item = findFuncItem(inout c, callee.sym)
+    return intrinsicKindOfCall(inout c, mv, item)
+}

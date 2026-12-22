@@ -33,6 +33,8 @@ import hir.types {
     HirItem,
     HirItemKind,
     HirModule,
+    META_ITEM_META_TYPE,
+    META_ITEM_UNION,
     MOD_FINAL,
     MOD_ISOLATED,
     MOD_OPEN,
@@ -178,6 +180,7 @@ func isDeclNode(k: NodeKind): bool => switch k {
     .MetaConstDecl,
     .StaticDecl,
     .ExtendDecl,
+    .UnionDecl,
     .DistinctStructDecl => true
     _ => false
 }
@@ -190,6 +193,7 @@ func isBracedDecl(k: NodeKind): bool => switch k {
     .InterfaceDecl,
     .ExtendDecl,
     .EnumDecl,
+    .UnionDecl,
     .DistinctStructDecl => true
     _ => false
 }
@@ -219,6 +223,10 @@ func declKindOf(k: NodeKind): HirItemKind => switch k {
     .MetaConstDecl => HirItemKind.MetaConst
     .StaticDecl => HirItemKind.StaticVar
     .ExtendDecl => HirItemKind.Extend
+    // Wave 3B (WP4): a union is a nominal aggregate; META_ITEM_UNION on the
+    // HirItem marks it for sema while the shared Struct kind keeps type
+    // lookup and field scanning working.
+    .UnionDecl => HirItemKind.Struct
     .DistinctStructDecl => HirItemKind.DistinctStruct
     _ => HirItemKind.Func
 }
@@ -324,6 +332,22 @@ func nameSymOfAst(view: AstView, id: u32, inout interner: Interner): u32 uses { 
     } else {
         nodeEnd(n)
     }
+    // `union` is a contextual keyword (lexed as an identifier), so the
+    // generic keyword scan below cannot see it. Keep the special case local
+    // to UnionDecl: widening the scan changed names of unrelated decls.
+    if n.kind == NodeKind.UnionDecl {
+        for i in n.firstTok..stop {
+            if tokIs(view.src, view.toks, i, "union") {
+                let nm = i + 1
+                skipTrivia(view.toks, inout nm)
+                if nm < stop && view.toks[nm].kind == .Ident {
+                    return interner.intern(tokText(view.src, view.toks[nm]))
+                }
+                return 0
+            }
+        }
+        return 0
+    }
     let seenKw = false
     let seenStatic = false
     for i in n.firstTok..stop {
@@ -398,6 +422,8 @@ func declHandleOk(view: AstView, id: u32): bool {
         return true // No generated handle exists yet; kind dispatch already validated.
     } else if k == NodeKind.ExtendDecl {
         return true // No generated handle gate yet; kind dispatch already validated.
+    } else if k == NodeKind.UnionDecl {
+        return true // Union handles have no dedicated HirItemKind; kind dispatch validated.
     } else if k == NodeKind.DistinctStructDecl {
         return true // Distinct-struct tuple/body form has no generated handle yet.
     }
@@ -414,6 +440,36 @@ func firstDirectChild(nodes: SyntaxNode[], parentIdx: usize, kind: NodeKind): us
         i += 1
     }
     return nodes.len
+}
+
+// Wave 3B (WP5): `where` clause token span of a declaration (end 0 = none).
+export struct ClauseSpan {
+    start: usize
+    end: usize
+}
+
+func whereSpanOf(nodes: SyntaxNode[], nodeIdx: usize): ClauseSpan {
+    const wc = firstDirectChild(nodes, nodeIdx, .WhereClause)
+    if wc < nodes.len {
+        const n = nodes[wc]
+        return ClauseSpan { start: n.firstTok, end: n.firstTok + n.tokCount }
+    }
+    return ClauseSpan { start: 0, end: 0 }
+}
+
+// Wave 3B (WP4): `meta type` alias carrier (the `meta` keyword precedes `type`).
+func isMetaTypeAlias(src: Str, toks: Token[], n: SyntaxNode): bool {
+    const end = if nodeEnd(n) > toks.len {
+        toks.len
+    } else {
+        nodeEnd(n)
+    }
+    for i in n.firstTok..end {
+        if tokIs(src, toks, i, "meta") {
+            return true
+        }
+    }
+    return false
 }
 
 func findDepthZero(
@@ -734,7 +790,9 @@ func pushMethodItems(
                     layoutKind: 0,
                     cacheAligned: false,
                     bfFlags: 0,
-                    bfBackingSpec: 0xFFFFFFFF
+                    bfBackingSpec: 0xFFFFFFFF,
+                    whereTokStart: whereSpanOf(nodes, i).start,
+                    whereTokEnd: whereSpanOf(nodes, i).end
                 })
         }
         child = nextSiblingOf(nodes, child)
@@ -846,6 +904,8 @@ export func lowerToHir(src: Str, toks: Token[], nodes: SyntaxNode[], inout inter
     let importSelectors = List<u32>.withCapacity(16)
     let importSelectorAliases = List<u32>.withCapacity(16)
     let items = List<HirItem>.withCapacity(16)
+    let metaAssertStart = List<usize>.withCapacity(4)
+    let metaAssertEnd = List<usize>.withCapacity(4)
     let names = SymMap<u32>.new()
     defer {
         (move names).free()
@@ -880,6 +940,11 @@ export func lowerToHir(src: Str, toks: Token[], nodes: SyntaxNode[], inout inter
                     imports.push(imp)
                 }
                 itemHash = hashRange(src, toks, n.firstTok, nodeEnd(n), itemHash)
+            } else if n.kind == .MetaAssertDecl {
+                // Wave 3B (WP0): sema evaluates the condition; HIR only keeps
+                // the token span (no runtime item is produced).
+                metaAssertStart.push(n.firstTok)
+                metaAssertEnd.push(nodeEnd(n))
             } else if isDeclNode(n.kind) && declHandleOk(view, child) {
                 const kind = declKindOf(n.kind)
                 const sigEnd = sigEndOf(src, toks, nodes, idx, n)
@@ -902,7 +967,8 @@ export func lowerToHir(src: Str, toks: Token[], nodes: SyntaxNode[], inout inter
                     HIR_EFF_NONE
                 }
                 let classMods: u8 = 0
-                if kind == .Class || kind == .LinearClass || kind == .Struct || kind == .ViewStruct {
+                // Wave 3B (WP4): interface `sealed` rides the same MOD_SEALED bit.
+                if kind == .Class || kind == .LinearClass || kind == .Struct || kind == .ViewStruct || kind == .Interface {
                     let mi = n.firstTok
                     while mi < bodyStart && mi < toks.len {
                         if tokIs(src, toks, mi, "pinned") {
@@ -925,6 +991,14 @@ export func lowerToHir(src: Str, toks: Token[], nodes: SyntaxNode[], inout inter
                         mi += 1
                     }
                 }
+                const wspan = whereSpanOf(nodes, idx)
+                let metaFlags: u8 = 0
+                if n.kind == .UnionDecl {
+                    metaFlags = metaFlags | META_ITEM_UNION
+                }
+                if n.kind == .TypeAliasDecl && isMetaTypeAlias(src, toks, n) {
+                    metaFlags = metaFlags | META_ITEM_META_TYPE
+                }
                 const item = HirItem {
                     kind,
                     vis,
@@ -942,7 +1016,10 @@ export func lowerToHir(src: Str, toks: Token[], nodes: SyntaxNode[], inout inter
                     layoutKind: 0,
                     cacheAligned: false,
                     bfFlags: 0,
-                    bfBackingSpec: 0xFFFFFFFF
+                    bfBackingSpec: 0xFFFFFFFF,
+                    whereTokStart: wspan.start,
+                    whereTokEnd: wspan.end,
+                    metaFlags
                 }
                 items.push(item)
                 if vis == .Export {
@@ -976,6 +1053,8 @@ export func lowerToHir(src: Str, toks: Token[], nodes: SyntaxNode[], inout inter
         importSelectors: move importSelectors,
         importSelectorAliases: move importSelectorAliases,
         items: move items,
+        metaAssertStart: move metaAssertStart,
+        metaAssertEnd: move metaAssertEnd,
         exportCount,
         duplicateCount,
         itemHash,

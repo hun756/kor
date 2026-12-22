@@ -22,7 +22,7 @@ import sema.ty {
 
 import std.interner { Interner }
 
-import std.str { strEq }
+import std.str { Str, strEq }
 
 import std.flat_map { FlatMap }
 
@@ -36,10 +36,28 @@ export meta const NONE_ITEM: u32 = 0xFFFFFFFF
 
 export meta const NO_SPEC: u32 = 0xFFFFFFFF
 
+// Wave 3B (WP0): canonical target descriptor values for `Target.arch` and
+// `Target.endian` inside meta expressions. The loader fills SemaProgram from
+// KOR_TARGET_ARCH / KOR_TARGET_ENDIAN, keeping KOR_TARGET for PAL selection.
+export meta const TARGET_ARCH_X86_64: u8 = 0
+export meta const TARGET_ARCH_AARCH64: u8 = 1
+export meta const TARGET_ARCH_WASM32: u8 = 2
+export meta const TARGET_ENDIAN_LITTLE: u8 = 0
+export meta const TARGET_ENDIAN_BIG: u8 = 1
+
 // Sprint 47: generic parameter kinds and default markers.
 export meta const GENK_TYPE: u8 = 0
 export meta const GENK_ERROR: u8 = 1
 export meta const GENK_EFFECTS: u8 = 2
+// Wave 3B (WP4): `meta name: T` value parameter (enum/meta-typed, erased from
+// the runtime ABI). `meta const` keeps GENK_TYPE and stays a const generic.
+export meta const GENK_META: u8 = 3
+
+// Wave 3B (WP4): SemaItem.metaFlags bits.
+export meta const META_ITEM_NONE: u8 = 0
+export meta const META_ITEM_UNION: u8 = 1
+export meta const META_ITEM_META_TYPE: u8 = 2
+export meta const META_ITEM_META_PARAM: u8 = 4
 export meta const GEN_NEVER_SPEC: u32 = 0x7FFFFFFE
 export meta const GEN_NO_DEFAULT: u32 = 0x7FFFFFFF
 export meta const ERR_UNION_SYM: u32 = 0xFFFFFFFE
@@ -120,6 +138,17 @@ export struct TypeRefSpec {
     export isAssocArg: bool
     export assocNameSym: u32
     export isNeverArg: bool
+    // Wave 3B (WP6): `Base in lo..=hi` refinement. Bound expressions live in
+    // SemaProgram.exprText; an end equal to its start means the bound is open.
+    // The refined type canonicalizes to its base scalar for layout/ABI/caps,
+    // so the range is metadata validated at spec resolution.
+    export hasRange: bool
+    export rangeLoStart: usize
+    export rangeLoEnd: usize
+    export rangeHiStart: usize
+    export rangeHiEnd: usize
+    export rangeInclusive: bool
+    export rangeTokByte: usize
 }
 
 export meta const CAP_VAL: u32 = 0
@@ -205,6 +234,17 @@ export struct SemaItem {
     export fxForbids: u64
     export fxForbidsProp: u32
     export fxFlags: u8
+    // Wave 3B (WP5): `where` clause token span (end 0 = no clause).
+    export whereTokStart: usize
+    export whereTokEnd: usize
+    // Wave 3B (WP4/WP1): @intrinsic("name") symbol (0 = none) and
+    // META_ITEM_* carrier bits (union, meta type alias).
+    export intrinsicSym: u32
+    export metaFlags: u8
+    // Wave 3B (WP0): @align(expr) span evaluated after signatures resolve
+    // (end 0 = no deferred align).
+    export alignExprStart: usize
+    export alignExprEnd: usize
 }
 
 export struct SemaImport {
@@ -226,6 +266,16 @@ export struct CallSite {
 
 export linear class SemaProgram {
     export modules: List<ModMeta>
+    // Wave 3B (WP0/WP5): owned token text of every deferred `where` clause and
+    // `@align(expr)`, concatenated. SemaItem stores byte offsets into it, so
+    // evaluation after ingest never depends on borrowed source buffers.
+    export exprText: List<u8>
+    // Recorded generic instantiations of where-constrained items:
+    // (item, argument span into whereInstArgs).
+    export whereInstItem: List<u32>
+    export whereInstArgStart: List<usize>
+    export whereInstArgCount: List<usize>
+    export whereInstArgs: List<TyId>
     export items: List<SemaItem>
     export imports: List<SemaImport>
     export selectors: List<u32> // Parallel to selectors: the local alias of each selector, or 0.
@@ -248,6 +298,18 @@ export linear class SemaProgram {
     export genDefaultTy: List<u32>
     export metaSyms: List<u32>
     export metaVals: List<i64>
+    // Wave 3B (WP0): target descriptor for `Target.arch` / `Target.endian`
+    // and pointer width in meta evaluation. The loader overwrites these from
+    // KOR_TARGET_ARCH / KOR_TARGET_ENDIAN; x86_64/little is the host default.
+    export targetArch: u8
+    export targetEndian: u8
+    // Meta evaluator scratch: current module and generic-argument scope
+    // (parallel symbol/value/type rows, pushed and popped around one where
+    // clause or attribute evaluation).
+    export evalModIdx: u32
+    export evalScopeSyms: List<u32>
+    export evalScopeVals: List<i64>
+    export evalScopeTys: List<u32>
     export deferred: List<SemaDiag> // Declared conformances: item index -> interface name symbol.
     // Sprint 46: effect constitution v2 program tables (sema.effects).
     export fxAliasName: List<u32>
@@ -282,6 +344,8 @@ export linear class SemaProgram {
     export assocProp: List<u32>
     export assocHasValue: List<bool>
     export assocErrSym: List<u32>
+    // Wave 3B (WP3): named type value of `type Repr: type = u8` (0 = none).
+    export assocTySym: List<u32>
     export fxNlPos: List<usize>
     export conformOwner: List<u32>
     export conformIface: List<u32> // Generic bounds declared by function signatures: owner item, type-param
@@ -387,6 +451,11 @@ export linear class SemaProgram {
     export static func new(): SemaProgram uses { Alloc.Heap } {
         let p = SemaProgram {
             modules: List<ModMeta>.withCapacity(8),
+            exprText: List<u8>.withCapacity(64),
+            whereInstItem: List<u32>.withCapacity(8),
+            whereInstArgStart: List<usize>.withCapacity(8),
+            whereInstArgCount: List<usize>.withCapacity(8),
+            whereInstArgs: List<TyId>.withCapacity(8),
             items: List<SemaItem>.withCapacity(32),
             imports: List<SemaImport>.withCapacity(8),
             selectors: List<u32>.withCapacity(8),
@@ -405,6 +474,12 @@ export linear class SemaProgram {
             genDefaultTy: List<u32>.withCapacity(16),
             metaSyms: List<u32>.withCapacity(8),
             metaVals: List<i64>.withCapacity(8),
+            targetArch: TARGET_ARCH_X86_64,
+            targetEndian: TARGET_ENDIAN_LITTLE,
+            evalModIdx: NONE_ITEM,
+            evalScopeSyms: List<u32>.withCapacity(8),
+            evalScopeVals: List<i64>.withCapacity(8),
+            evalScopeTys: List<u32>.withCapacity(8),
             deferred: List<SemaDiag>.withCapacity(4),
             conformOwner: List<u32>.withCapacity(8),
             conformIface: List<u32>.withCapacity(8),
@@ -495,6 +570,7 @@ export linear class SemaProgram {
             assocProp: List<u32>.withCapacity(8),
             assocHasValue: List<bool>.withCapacity(8),
             assocErrSym: List<u32>.withCapacity(8),
+            assocTySym: List<u32>.withCapacity(8),
             fxNlPos: List<usize>.new(),
             polyForbidsMask: List<u64>.withCapacity(8),
             polyForbidsProp: List<u32>.withCapacity(8),
@@ -662,7 +738,13 @@ export linear class SemaProgram {
         (move this.assocProp).free()
         (move this.assocHasValue).free()
         (move this.assocErrSym).free()
+        (move this.assocTySym).free()
         (move this.modules).free()
+        (move this.exprText).free()
+        (move this.whereInstItem).free()
+        (move this.whereInstArgStart).free()
+        (move this.whereInstArgCount).free()
+        (move this.whereInstArgs).free()
         (move this.items).free()
         (move this.imports).free()
         (move this.selectors).free()
@@ -685,6 +767,9 @@ export linear class SemaProgram {
         (move this.params).free()
         (move this.metaSyms).free()
         (move this.metaVals).free()
+        (move this.evalScopeSyms).free()
+        (move this.evalScopeVals).free()
+        (move this.evalScopeTys).free()
         (move this.deferred).free()
         (move this.conformOwner).free()
         (move this.conformIface).free()
@@ -973,6 +1058,12 @@ export func itemWithTransEff(it: SemaItem, transEff: u32): SemaItem => SemaItem 
     fxForbids: it.fxForbids,
     fxForbidsProp: it.fxForbidsProp,
     fxFlags: it.fxFlags,
+    whereTokStart: it.whereTokStart,
+    whereTokEnd: it.whereTokEnd,
+    intrinsicSym: it.intrinsicSym,
+    metaFlags: it.metaFlags,
+    alignExprStart: it.alignExprStart,
+    alignExprEnd: it.alignExprEnd,
 }
 
 export func itemWithRetTy(it: SemaItem, retTy: TyId): SemaItem => SemaItem {
@@ -1018,6 +1109,12 @@ export func itemWithRetTy(it: SemaItem, retTy: TyId): SemaItem => SemaItem {
     fxForbids: it.fxForbids,
     fxForbidsProp: it.fxForbidsProp,
     fxFlags: it.fxFlags,
+    whereTokStart: it.whereTokStart,
+    whereTokEnd: it.whereTokEnd,
+    intrinsicSym: it.intrinsicSym,
+    metaFlags: it.metaFlags,
+    alignExprStart: it.alignExprStart,
+    alignExprEnd: it.alignExprEnd,
 }
 
 export func itemWithFx(it: SemaItem, usesMask: u64, forbidsMask: u64, forbidsProp: u32, flags: u8): SemaItem {
@@ -1072,6 +1169,12 @@ export func itemWithAliasTy(it: SemaItem, aliasTy: TyId): SemaItem => SemaItem {
     fxForbids: it.fxForbids,
     fxForbidsProp: it.fxForbidsProp,
     fxFlags: it.fxFlags,
+    whereTokStart: it.whereTokStart,
+    whereTokEnd: it.whereTokEnd,
+    intrinsicSym: it.intrinsicSym,
+    metaFlags: it.metaFlags,
+    alignExprStart: it.alignExprStart,
+    alignExprEnd: it.alignExprEnd,
 }
 
 export func itemWithErrTy(it: SemaItem, errTy: TyId): SemaItem => SemaItem {
@@ -1117,6 +1220,12 @@ export func itemWithErrTy(it: SemaItem, errTy: TyId): SemaItem => SemaItem {
     fxForbids: it.fxForbids,
     fxForbidsProp: it.fxForbidsProp,
     fxFlags: it.fxFlags,
+    whereTokStart: it.whereTokStart,
+    whereTokEnd: it.whereTokEnd,
+    intrinsicSym: it.intrinsicSym,
+    metaFlags: it.metaFlags,
+    alignExprStart: it.alignExprStart,
+    alignExprEnd: it.alignExprEnd,
 }
 
 export func itemWithProj(it: SemaItem, hasProj: bool, projReadMask: u64, projWriteMask: u64): SemaItem => SemaItem {
@@ -1162,6 +1271,12 @@ export func itemWithProj(it: SemaItem, hasProj: bool, projReadMask: u64, projWri
     fxForbids: it.fxForbids,
     fxForbidsProp: it.fxForbidsProp,
     fxFlags: it.fxFlags,
+    whereTokStart: it.whereTokStart,
+    whereTokEnd: it.whereTokEnd,
+    intrinsicSym: it.intrinsicSym,
+    metaFlags: it.metaFlags,
+    alignExprStart: it.alignExprStart,
+    alignExprEnd: it.alignExprEnd,
 }
 
 export func findTopItem(prog: SemaProgram, start: usize, count: usize, nameSym: u32): u32 {
@@ -1505,6 +1620,12 @@ export func itemWithFieldSpan(it: SemaItem, fieldStart: usize, fieldCount: usize
     fxForbids: it.fxForbids,
     fxForbidsProp: it.fxForbidsProp,
     fxFlags: it.fxFlags,
+    whereTokStart: it.whereTokStart,
+    whereTokEnd: it.whereTokEnd,
+    intrinsicSym: it.intrinsicSym,
+    metaFlags: it.metaFlags,
+    alignExprStart: it.alignExprStart,
+    alignExprEnd: it.alignExprEnd,
 }
 
 export func itemWithOwnerBody(it: SemaItem, ownerItemIdx: u32, modIdx: u32, bodyModIdx: u32): SemaItem => SemaItem {
@@ -1550,6 +1671,12 @@ export func itemWithOwnerBody(it: SemaItem, ownerItemIdx: u32, modIdx: u32, body
     fxForbids: it.fxForbids,
     fxForbidsProp: it.fxForbidsProp,
     fxFlags: it.fxFlags,
+    whereTokStart: it.whereTokStart,
+    whereTokEnd: it.whereTokEnd,
+    intrinsicSym: it.intrinsicSym,
+    metaFlags: it.metaFlags,
+    alignExprStart: it.alignExprStart,
+    alignExprEnd: it.alignExprEnd,
 }
 
 export func itemWithLayout(it: SemaItem, layoutKind: u8, cacheAligned: bool, bfFlags: u8, bfBackingSpec: u32, bfBackingTy: TyId): SemaItem => SemaItem {
@@ -1594,6 +1721,12 @@ export func itemWithLayout(it: SemaItem, layoutKind: u8, cacheAligned: bool, bfF
     fxForbids: it.fxForbids,
     fxForbidsProp: it.fxForbidsProp,
     fxFlags: it.fxFlags,
+    whereTokStart: it.whereTokStart,
+    whereTokEnd: it.whereTokEnd,
+    intrinsicSym: it.intrinsicSym,
+    metaFlags: it.metaFlags,
+    alignExprStart: it.alignExprStart,
+    alignExprEnd: it.alignExprEnd,
 }
 
 export func isSubclassOf(prog: SemaProgram, derived: u32, base: u32): bool => derived == base

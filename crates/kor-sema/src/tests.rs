@@ -17,6 +17,7 @@ fn check(source: &str) -> (TypedModule, DiagnosticBag) {
 }
 
 /// One `.kr` module of a synthetic workspace, plus the names it imports.
+#[derive(Clone)]
 struct Source<'a> {
     path: &'a str,
     code: &'a str,
@@ -1042,7 +1043,20 @@ fn sealed_interface_conformance_is_module_local() {
         code: "module app\n\nimport pkg { Closed }\n\nstruct Outside : Closed {}\n",
         imports: &[("pkg", &["Closed"])],
     };
-    let (_, diagnostics) = check_workspace(&[pkg, app]);
+    let (_, diagnostics) = check_workspace(&[pkg.clone(), app]);
+    assert!(
+        has_code(&diagnostics, DiagCode::SealedInterfaceViolation),
+        "{:?}",
+        codes(&diagnostics)
+    );
+
+    // Unions are outside the item-tree type list but follow the same rule.
+    let union_app = Source {
+        path: "app",
+        code: "module app\n\nimport pkg { Closed }\n\nunion Outside : Closed { value: u32 }\n",
+        imports: &[("pkg", &["Closed"])],
+    };
+    let (_, diagnostics) = check_workspace(&[pkg, union_app]);
     assert!(
         has_code(&diagnostics, DiagCode::SealedInterfaceViolation),
         "{:?}",
@@ -1128,6 +1142,127 @@ fn refinement_bounds_are_checked() {
 }
 
 #[test]
+fn refinement_values_are_checked_against_the_range() {
+    let (_, diagnostics) = check("export func f() { let x: u8 in 0..=10 = 5 }\n");
+    assert!(
+        !has_code(&diagnostics, DiagCode::RefinementRangeViolation),
+        "{:?}",
+        codes(&diagnostics)
+    );
+
+    for source in [
+        "export func f() { let x: u8 in 0..=10 = 11 }\n",
+        "export func f() { let x: u8 in 0..=10 = 255 }\n",
+        "meta const X: u8 in 0..=10 = 11\n",
+    ] {
+        let (_, diagnostics) = check(source);
+        assert!(
+            has_code(&diagnostics, DiagCode::RefinementRangeViolation),
+            "{source}: {:?}",
+            codes(&diagnostics)
+        );
+    }
+}
+
+#[test]
+fn target_descriptor_maps_arch_endian_and_pal() {
+    use crate::const_eval::{TargetArch, TargetDesc, TargetEndian};
+
+    let arm = TargetDesc::from_names(Some("aarch64"), None, None);
+    assert_eq!(arm.arch, TargetArch::Aarch64);
+    assert_eq!(arm.endian, TargetEndian::Little);
+
+    let wasm = TargetDesc::from_names(None, None, Some("wasm32"));
+    assert_eq!(wasm.arch, TargetArch::Wasm32);
+
+    let big = TargetDesc::from_names(Some("aarch64"), Some("big"), None);
+    assert_eq!(big.endian, TargetEndian::Big);
+
+    let host = TargetDesc::host();
+    assert_eq!(TargetDesc::from_names(None, None, None), host);
+}
+
+#[test]
+fn meta_if_folds_target_arch_and_endian() {
+    use crate::const_eval::{TargetDesc, TargetEndian};
+    use crate::ty::ConstVal;
+
+    let host = TargetDesc::host();
+    let expected = if host.endian == TargetEndian::Little {
+        64
+    } else {
+        128
+    };
+    let (module, diagnostics) =
+        check("meta const LINE: usize = if meta Target.endian == .little { 64 } else { 128 }\n");
+    assert!(!diagnostics.has_errors(), "{:?}", codes(&diagnostics));
+    let value = module
+        .meta_consts
+        .values()
+        .next()
+        .map(|constant| constant.value.clone());
+    assert_eq!(value, Some(ConstVal::Int(expected)));
+
+    // A comparison against the arch that the host is *not* folds to the else
+    // branch, proving both sides of the descriptor reach the evaluator.
+    let other_arch = if host.arch.name() == "x86_64" {
+        "aarch64"
+    } else {
+        "x86_64"
+    };
+    let source = format!(
+        "meta const LINE: usize = if meta Target.arch == .{other_arch} {{ 128 }} else {{ 64 }}\n"
+    );
+    let (module, diagnostics) = check(&source);
+    assert!(!diagnostics.has_errors(), "{:?}", codes(&diagnostics));
+    let value = module
+        .meta_consts
+        .values()
+        .next()
+        .map(|constant| constant.value.clone());
+    assert_eq!(value, Some(ConstVal::Int(64)));
+}
+
+#[test]
+fn union_decl_layout_is_c_style_and_reachable() {
+    let (module, diagnostics) = check(
+        "union SsoRepr { word: u64, heap: u32 }\nexport func read(x: SsoRepr): u32 { return x.heap }\n",
+    );
+    assert!(!diagnostics.has_errors(), "{:?}", codes(&diagnostics));
+    let info = module
+        .types
+        .iter()
+        .map(|(_, info)| info)
+        .find(|info| info.layout.field_offsets.len() == 2)
+        .unwrap_or_else(|| panic!("union type is missing from the type table"));
+    assert_eq!(info.layout.field_offsets, vec![0, 0]);
+    assert_eq!(info.layout.size, 8);
+    assert_eq!(info.layout.align, 8);
+}
+
+#[test]
+fn union_fields_must_be_trivial_and_void_is_zero_sized() {
+    let (_, diagnostics) = check("class Owned {}\nunion Bad { owned: Owned }\n");
+    assert!(
+        has_code(&diagnostics, DiagCode::TypeMismatch),
+        "{:?}",
+        codes(&diagnostics)
+    );
+
+    let (module, diagnostics) = check("union Voided { empty: void, byte: u8 }\n");
+    assert!(!diagnostics.has_errors(), "{:?}", codes(&diagnostics));
+    let info = module
+        .types
+        .iter()
+        .map(|(_, info)| info)
+        .find(|info| info.layout.field_offsets.len() == 2)
+        .unwrap_or_else(|| panic!("union type is missing from the type table"));
+    assert_eq!(info.layout.field_offsets, vec![0, 0]);
+    assert_eq!(info.layout.size, 1);
+    assert_eq!(info.layout.align, 1);
+}
+
+#[test]
 fn meta_asserts_are_evaluated() {
     let (_, diagnostics) = check("meta assert(1 + 1 == 2)\n");
     assert!(
@@ -1146,6 +1281,22 @@ fn meta_asserts_are_evaluated() {
     // Conditions depending on unresolved generic bindings are deferred.
     let (_, diagnostics) = check("func generic<meta N: usize>() { meta assert(N > 0) }\n");
     assert!(!diagnostics.has_errors(), "{:?}", codes(&diagnostics));
+
+    // `Target.*` resolves against the descriptor; a runtime `if meta` is
+    // rejected because it cannot be folded outside a meta context.
+    let (_, diagnostics) =
+        check("meta assert(Target.endian == .little || Target.endian == .big)\n");
+    assert!(
+        !has_code(&diagnostics, DiagCode::MetaConstEvalError),
+        "{:?}",
+        codes(&diagnostics)
+    );
+    let (_, diagnostics) = check("export func f() { if meta true {} }\n");
+    assert!(
+        has_code(&diagnostics, DiagCode::NonConstantMetaExpr),
+        "{:?}",
+        codes(&diagnostics)
+    );
 }
 
 #[test]

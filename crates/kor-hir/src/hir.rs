@@ -129,6 +129,12 @@ pub enum HirExprKind {
         then_block: HirBlock,
         else_branch: Option<HirElse>,
     },
+    /// `if meta cond { ... } else { ... }`: a compile-time-only branch.
+    IfMeta {
+        cond: HirExprId,
+        then_block: HirBlock,
+        else_branch: Option<HirElse>,
+    },
     While {
         cond: HirExprId,
         body: HirBlock,

@@ -15,6 +15,46 @@ use kor_syntax::{AstNode, ast};
 mod paths;
 mod policy;
 
+/// Environment describing the compile target to a frontend process.
+///
+/// `KOR_TARGET` keeps its historical OS/PAL value (`windows`/`linux`/`wasm32`);
+/// `KOR_TARGET_ARCH` and `KOR_TARGET_ENDIAN` are additive, so consumers that
+/// only understand `KOR_TARGET` keep working unchanged.
+pub fn target_env(target: &str) -> [(&'static str, &str); 3] {
+    let (arch, endian) = target_descriptor(target);
+    [
+        ("KOR_TARGET", target),
+        ("KOR_TARGET_ARCH", arch),
+        ("KOR_TARGET_ENDIAN", endian),
+    ]
+}
+
+/// Maps a PAL target name to the `(arch, endian)` pair exposed as `Target.*`.
+pub fn target_descriptor(target: &str) -> (&'static str, &'static str) {
+    match target {
+        "wasm32" => ("wasm32", "little"),
+        _ => (host_arch(), host_endian()),
+    }
+}
+
+fn host_arch() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else if cfg!(target_arch = "wasm32") {
+        "wasm32"
+    } else {
+        "x86_64"
+    }
+}
+
+fn host_endian() -> &'static str {
+    if cfg!(target_endian = "big") {
+        "big"
+    } else {
+        "little"
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ModuleImport {
     pub path: String,

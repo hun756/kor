@@ -90,6 +90,11 @@ meta const TAG_SIZE: u32 = 1
 // class). Single source: every alignment bump reads it from here.
 export meta const TARGET_CACHE_LINE_BYTES: u32 = 64
 
+// Wave 3B (WP7): SemaItem.layoutKind for an untagged union. The value matches
+// hir.types.LAYOUT_UNION; kir.types is outside this lane's file ownership, so
+// the KIR-side name lives here.
+meta const KLAY_UNION: u32 = 6
+
 export struct KirLayout {
     // fieldCount is the number of addressable sub-slots: struct fields, slice
     // components, option/result components. For an array it is the element
@@ -283,6 +288,34 @@ func fieldsLayout(m: KirModule, start: u32, count: u32, depth: u32, packed: bool
     }
 }
 
+// Wave 3B (WP7): untagged union. Every field overlaps at offset 0; the size is
+// the largest field rounded to the largest alignment. A `void` field lays out
+// as (0, 1) and changes nothing.
+func unionFieldsLayout(m: KirModule, start: u32, count: u32, depth: u32, explicitAlign: u32, cacheAligned: bool): KirLayout {
+    let maxSize: u32 = 0
+    let maxAlign: u32 = 1
+    for p in 0..count {
+        const f = typeLayout(m, auxAt(m, start, p), depth)
+        if f.size > maxSize {
+            maxSize = f.size
+        }
+        if f.align > maxAlign {
+            maxAlign = f.align
+        }
+    }
+    if explicitAlign > maxAlign {
+        maxAlign = explicitAlign
+    }
+    if cacheAligned && maxAlign < TARGET_CACHE_LINE_BYTES {
+        maxAlign = TARGET_CACHE_LINE_BYTES
+    }
+    return KirLayout {
+        size: alignUp(maxSize, maxAlign),
+        align: maxAlign,
+        fieldCount: count
+    }
+}
+
 // The same walk as fieldsLayout, cut short at `index`. NONE_INDEX when the
 // index is out of bounds.
 func fieldOffsetIn(
@@ -446,6 +479,9 @@ func typeLayout(m: KirModule, id: u32, depth: u32): KirLayout {
             // Construction finished: size/align are stored on the record.
             return KirLayout { size: t.c, align: t.d, fieldCount: t.listACount }
         }
+        if t.layoutKind == KLAY_UNION {
+            return unionFieldsLayout(m, t.listAStart, t.listACount, depth + 1, t.explicitAlign, t.cacheAligned)
+        }
         return fieldsLayout(m, t.listAStart, t.listACount, depth + 1, t.layoutKind == KLAY_PACKED, t.cacheAligned, t.layoutKind == KLAY_OPTIMAL, t.explicitAlign)
     }
     if t.tag == KTY_TAGGED_UNION {
@@ -503,6 +539,12 @@ export func fieldOffsetOf(m: KirModule, id: u32, index: u32): u32 {
     if t.tag == KTY_STRUCT {
         if t.listBCount == t.listACount && index < t.listBCount {
             return auxAt(m, t.listBStart, index)
+        }
+        if t.layoutKind == KLAY_UNION {
+            if index >= t.listACount {
+                return NONE_INDEX
+            }
+            return 0
         }
         return fieldOffsetIn(m, t.listAStart, t.listACount, index, 1, t.layoutKind == KLAY_PACKED, t.layoutKind == KLAY_OPTIMAL)
     }
@@ -562,6 +604,12 @@ func resultOffsetOf(m: KirModule, t: KirTypeRec, index: u32): u32 {
 export func fieldOffsets(m: KirModule, id: u32, inout out: List<u32>): u32 uses { Alloc.Heap } {
     const t = typeRecAt(m, id)
     if t.tag == KTY_STRUCT {
+        if t.layoutKind == KLAY_UNION {
+            for _ in 0..t.listACount {
+                out.push(0)
+            }
+            return t.listACount
+        }
         return appendFieldOffsets(m, t.listAStart, t.listACount, inout out, 1, t.layoutKind == KLAY_PACKED, t.layoutKind == KLAY_OPTIMAL)
     }
     if t.tag == KTY_ARRAY {

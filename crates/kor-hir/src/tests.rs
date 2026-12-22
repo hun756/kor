@@ -214,6 +214,26 @@ fn range_refinement_bounds_are_decoded_by_operator_position() {
 }
 
 #[test]
+fn if_meta_lowers_to_its_own_kind_and_refinements_attach_to_type_refs() {
+    let (_, _, module) = lower(
+        "meta const LINE: usize = if meta Target.endian == .little { 64 } else { 128 }\ntype Ascii = u8 in 0..=127\n",
+    );
+    let meta = module.meta_consts.iter().next().unwrap().1;
+    assert!(matches!(
+        module.exprs[meta.value].kind,
+        HirExprKind::IfMeta { .. }
+    ));
+    let refinement = module.refinements.first().unwrap();
+    let alias = module.type_aliases.iter().next().unwrap().1;
+    let summary = &alias.target.refinement;
+    assert!(
+        summary.is_some(),
+        "refinement must ride on the type summary"
+    );
+    assert_eq!(summary.as_ref().unwrap().span, refinement.span);
+}
+
+#[test]
 fn intrinsic_attributes_and_where_clauses_lower() {
     let (_, _, module) = lower(
         "@intrinsic(\"atomic.fence\")\nfunc fence() {}\n@intrinsic(123)\nfunc bad() {}\n@intrinsic(\"x\")\nstruct NotFunc { v: u32 }\nfunc generic() where 1 > 0 {}\n",

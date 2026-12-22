@@ -150,7 +150,9 @@ pub(super) fn mono_arg_of(lowerer: &Lowerer<'_>, arg: &kor_sema::GenericArgVal) 
         kor_sema::GenericArgVal::Ty(ty) => MonoArg::Ty(lowerer.mono_ty_of(ty)),
         kor_sema::GenericArgVal::Const(kor_sema::ConstVal::Int(value)) => MonoArg::ConstInt(*value),
         kor_sema::GenericArgVal::Const(kor_sema::ConstVal::Param(index)) => MonoArg::Param(*index),
-        kor_sema::GenericArgVal::Const(kor_sema::ConstVal::Bool(_)) => MonoArg::ConstInt(0),
+        kor_sema::GenericArgVal::Const(
+            kor_sema::ConstVal::Bool(_) | kor_sema::ConstVal::Symbol(_),
+        ) => MonoArg::ConstInt(0),
     }
 }
 

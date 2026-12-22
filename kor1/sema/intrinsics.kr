@@ -1,0 +1,383 @@
+module sema.intrinsics
+
+// Intrinsic name registry and attribute side lookups.
+//
+// The @intrinsic / @interior_mut attributes are scanned by sema.scan_meta;
+// this module owns the name contract table and the read-only helpers that
+// turn one declaration's attributes into a semantic answer. Nothing here
+// stores per-item state: every lookup re-reads the declaration's own token
+// range, so the tables stay valid across compilations and no SemaItem field
+// is needed (keeps the model.kr surface untouched).
+
+import hir.types { HirItemKind }
+import sema.model { NONE_ITEM, ParamMode, SemaItem }
+import sema.scan { nextSig, tokIs, tokText }
+import sema.scan_meta {
+    scanInteriorMutAttrs,
+    scanIntrinsicAttrs
+}
+import std.str { Str, strEq }
+import syntax.kind { SyntaxNode, Token }
+
+// Intrinsic kinds. The first block is the v0.2.4 target surface
+// (target-core-atomic-api.kr / target-sys-sync-api.kr /
+// target-core-text-string-api.kr); the second block is the legacy core
+// intrinsic set that KIR already lowers by name.
+export meta const INTR_NONE: u8 = 0
+export meta const INTR_ATOMIC_FENCE: u8 = 1
+export meta const INTR_ATOMIC_COMPILER_FENCE: u8 = 2
+export meta const INTR_CPU_SPIN_HINT: u8 = 3
+export meta const INTR_ATOMIC_LOAD: u8 = 4
+export meta const INTR_ATOMIC_STORE: u8 = 5
+export meta const INTR_ATOMIC_SWAP: u8 = 6
+export meta const INTR_ATOMIC_CAS_STRONG: u8 = 7
+export meta const INTR_ATOMIC_CAS_WEAK: u8 = 8
+export meta const INTR_ATOMIC_FETCH_ADD: u8 = 9
+export meta const INTR_ATOMIC_FETCH_SUB: u8 = 10
+export meta const INTR_ATOMIC_FETCH_AND: u8 = 11
+export meta const INTR_ATOMIC_FETCH_OR: u8 = 12
+export meta const INTR_ATOMIC_FETCH_XOR: u8 = 13
+export meta const INTR_ATOMIC_FETCH_NAND: u8 = 14
+export meta const INTR_ATOMIC_FETCH_MIN: u8 = 15
+export meta const INTR_ATOMIC_FETCH_MAX: u8 = 16
+export meta const INTR_ATOMIC_PTR_LOAD: u8 = 17
+export meta const INTR_ATOMIC_PTR_STORE: u8 = 18
+export meta const INTR_ATOMIC_PTR_SWAP: u8 = 19
+export meta const INTR_ATOMIC_PTR_CAS_STRONG: u8 = 20
+export meta const INTR_ATOMIC_PTR_CAS_WEAK: u8 = 21
+export meta const INTR_THREAD_SPAWN: u8 = 22
+export meta const INTR_STR_FROM_UTF8_UNCHECKED: u8 = 23
+export meta const INTR_MEM_COPY: u8 = 24
+export meta const INTR_MEM_MOVE: u8 = 25
+export meta const INTR_MEM_SET: u8 = 26
+export meta const INTR_TRAP: u8 = 27
+export meta const INTR_WASM_MEMORY_SIZE: u8 = 28
+export meta const INTR_WASM_MEMORY_GROW: u8 = 29
+export meta const INTR_COUNT: u8 = 30
+
+// KIR atomic RMW opcode contract (mirrors kor1/kir/types.kr KOP_ATOMIC_RMW
+// aux values): 0 Add, 1 Sub, 2 And, 3 Or, 4 Xor, 5 Xchg, 6 Nand, 7 Min, 8 Max.
+export meta const RMW_NONE: u32 = 0xFFFFFFFF
+export meta const RMW_ADD: u32 = 0
+export meta const RMW_SUB: u32 = 1
+export meta const RMW_AND: u32 = 2
+export meta const RMW_OR: u32 = 3
+export meta const RMW_XOR: u32 = 4
+export meta const RMW_XCHG: u32 = 5
+export meta const RMW_NAND: u32 = 6
+export meta const RMW_MIN: u32 = 7
+export meta const RMW_MAX: u32 = 8
+
+// The canonical name for one intrinsic kind (diagnostics and tests).
+export func intrinsicKindName(kind: u8): Str {
+    if kind == INTR_ATOMIC_FENCE {
+        return "atomic.fence"
+    }
+    if kind == INTR_ATOMIC_COMPILER_FENCE {
+        return "atomic.compiler_fence"
+    }
+    if kind == INTR_CPU_SPIN_HINT {
+        return "cpu.spin_hint"
+    }
+    if kind == INTR_ATOMIC_LOAD {
+        return "atomic.load"
+    }
+    if kind == INTR_ATOMIC_STORE {
+        return "atomic.store"
+    }
+    if kind == INTR_ATOMIC_SWAP {
+        return "atomic.swap"
+    }
+    if kind == INTR_ATOMIC_CAS_STRONG {
+        return "atomic.cas_strong"
+    }
+    if kind == INTR_ATOMIC_CAS_WEAK {
+        return "atomic.cas_weak"
+    }
+    if kind == INTR_ATOMIC_FETCH_ADD {
+        return "atomic.fetch_add"
+    }
+    if kind == INTR_ATOMIC_FETCH_SUB {
+        return "atomic.fetch_sub"
+    }
+    if kind == INTR_ATOMIC_FETCH_AND {
+        return "atomic.fetch_and"
+    }
+    if kind == INTR_ATOMIC_FETCH_OR {
+        return "atomic.fetch_or"
+    }
+    if kind == INTR_ATOMIC_FETCH_XOR {
+        return "atomic.fetch_xor"
+    }
+    if kind == INTR_ATOMIC_FETCH_NAND {
+        return "atomic.fetch_nand"
+    }
+    if kind == INTR_ATOMIC_FETCH_MIN {
+        return "atomic.fetch_min"
+    }
+    if kind == INTR_ATOMIC_FETCH_MAX {
+        return "atomic.fetch_max"
+    }
+    if kind == INTR_ATOMIC_PTR_LOAD {
+        return "atomic.ptr_load"
+    }
+    if kind == INTR_ATOMIC_PTR_STORE {
+        return "atomic.ptr_store"
+    }
+    if kind == INTR_ATOMIC_PTR_SWAP {
+        return "atomic.ptr_swap"
+    }
+    if kind == INTR_ATOMIC_PTR_CAS_STRONG {
+        return "atomic.ptr_cas_strong"
+    }
+    if kind == INTR_ATOMIC_PTR_CAS_WEAK {
+        return "atomic.ptr_cas_weak"
+    }
+    if kind == INTR_THREAD_SPAWN {
+        return "thread.spawn"
+    }
+    if kind == INTR_STR_FROM_UTF8_UNCHECKED {
+        return "str.from_utf8_unchecked"
+    }
+    if kind == INTR_MEM_COPY {
+        return "memCopy"
+    }
+    if kind == INTR_MEM_MOVE {
+        return "memMove"
+    }
+    if kind == INTR_MEM_SET {
+        return "memSet"
+    }
+    if kind == INTR_TRAP {
+        return "trap"
+    }
+    if kind == INTR_WASM_MEMORY_SIZE {
+        return "wasmMemorySize"
+    }
+    if kind == INTR_WASM_MEMORY_GROW {
+        return "wasmMemoryGrow"
+    }
+    return ""
+}
+
+// Name -> kind. Unknown names return INTR_NONE; the caller decides whether
+// that is a malformed attribute (E0622) or simply no intrinsic.
+export func intrinsicKindOfName(name: Str): u8 {
+    if strEq(name, "atomic.fence") {
+        return INTR_ATOMIC_FENCE
+    }
+    if strEq(name, "atomic.compiler_fence") {
+        return INTR_ATOMIC_COMPILER_FENCE
+    }
+    if strEq(name, "cpu.spin_hint") {
+        return INTR_CPU_SPIN_HINT
+    }
+    if strEq(name, "atomic.load") {
+        return INTR_ATOMIC_LOAD
+    }
+    if strEq(name, "atomic.store") {
+        return INTR_ATOMIC_STORE
+    }
+    if strEq(name, "atomic.swap") {
+        return INTR_ATOMIC_SWAP
+    }
+    if strEq(name, "atomic.cas_strong") {
+        return INTR_ATOMIC_CAS_STRONG
+    }
+    if strEq(name, "atomic.cas_weak") {
+        return INTR_ATOMIC_CAS_WEAK
+    }
+    if strEq(name, "atomic.fetch_add") {
+        return INTR_ATOMIC_FETCH_ADD
+    }
+    if strEq(name, "atomic.fetch_sub") {
+        return INTR_ATOMIC_FETCH_SUB
+    }
+    if strEq(name, "atomic.fetch_and") {
+        return INTR_ATOMIC_FETCH_AND
+    }
+    if strEq(name, "atomic.fetch_or") {
+        return INTR_ATOMIC_FETCH_OR
+    }
+    if strEq(name, "atomic.fetch_xor") {
+        return INTR_ATOMIC_FETCH_XOR
+    }
+    if strEq(name, "atomic.fetch_nand") {
+        return INTR_ATOMIC_FETCH_NAND
+    }
+    if strEq(name, "atomic.fetch_min") {
+        return INTR_ATOMIC_FETCH_MIN
+    }
+    if strEq(name, "atomic.fetch_max") {
+        return INTR_ATOMIC_FETCH_MAX
+    }
+    if strEq(name, "atomic.ptr_load") {
+        return INTR_ATOMIC_PTR_LOAD
+    }
+    if strEq(name, "atomic.ptr_store") {
+        return INTR_ATOMIC_PTR_STORE
+    }
+    if strEq(name, "atomic.ptr_swap") {
+        return INTR_ATOMIC_PTR_SWAP
+    }
+    if strEq(name, "atomic.ptr_cas_strong") {
+        return INTR_ATOMIC_PTR_CAS_STRONG
+    }
+    if strEq(name, "atomic.ptr_cas_weak") {
+        return INTR_ATOMIC_PTR_CAS_WEAK
+    }
+    if strEq(name, "thread.spawn") {
+        return INTR_THREAD_SPAWN
+    }
+    if strEq(name, "str.from_utf8_unchecked") {
+        return INTR_STR_FROM_UTF8_UNCHECKED
+    }
+    if strEq(name, "memCopy") {
+        return INTR_MEM_COPY
+    }
+    if strEq(name, "memMove") {
+        return INTR_MEM_MOVE
+    }
+    if strEq(name, "memSet") {
+        return INTR_MEM_SET
+    }
+    if strEq(name, "trap") {
+        return INTR_TRAP
+    }
+    if strEq(name, "wasmMemorySize") {
+        return INTR_WASM_MEMORY_SIZE
+    }
+    if strEq(name, "wasmMemoryGrow") {
+        return INTR_WASM_MEMORY_GROW
+    }
+    return INTR_NONE
+}
+
+export func isKnownIntrinsicName(name: Str): bool {
+    return intrinsicKindOfName(name) != INTR_NONE
+}
+
+export func isAtomicIntrinsic(kind: u8): bool {
+    if kind == INTR_ATOMIC_FENCE || kind == INTR_ATOMIC_COMPILER_FENCE {
+        return true
+    }
+    if kind >= INTR_ATOMIC_LOAD && kind <= INTR_ATOMIC_FETCH_MAX {
+        return true
+    }
+    return kind >= INTR_ATOMIC_PTR_LOAD && kind <= INTR_ATOMIC_PTR_CAS_WEAK
+}
+
+// Pointer-atomic family (`AtomicPtr` / `AtomicRoPtr` receivers).
+export func isAtomicPtrIntrinsic(kind: u8): bool {
+    return kind >= INTR_ATOMIC_PTR_LOAD && kind <= INTR_ATOMIC_PTR_CAS_WEAK
+}
+
+// RMW opcode for the fetch_* / swap family, or RMW_NONE.
+export func atomicRmwOpOf(kind: u8): u32 {
+    if kind == INTR_ATOMIC_FETCH_ADD {
+        return RMW_ADD
+    }
+    if kind == INTR_ATOMIC_FETCH_SUB {
+        return RMW_SUB
+    }
+    if kind == INTR_ATOMIC_FETCH_AND {
+        return RMW_AND
+    }
+    if kind == INTR_ATOMIC_FETCH_OR {
+        return RMW_OR
+    }
+    if kind == INTR_ATOMIC_FETCH_XOR {
+        return RMW_XOR
+    }
+    if kind == INTR_ATOMIC_SWAP {
+        return RMW_XCHG
+    }
+    if kind == INTR_ATOMIC_FETCH_NAND {
+        return RMW_NAND
+    }
+    if kind == INTR_ATOMIC_FETCH_MIN {
+        return RMW_MIN
+    }
+    if kind == INTR_ATOMIC_FETCH_MAX {
+        return RMW_MAX
+    }
+    return RMW_NONE
+}
+
+// The string literal payload of one `@intrinsic("...")` attribute preceding
+// a declaration, or "" when absent/malformed. declStart is the declaration's
+// first token (attributes are siblings before it, never children).
+export func intrinsicNameAt(src: Str, toks: Token[], declStart: usize): Str {
+    const info = scanIntrinsicAttrs(src, toks, declStart)
+    if !info.present || info.malformed {
+        return ""
+    }
+    let i = nextSig(toks, info.atTok + 1)
+    if i >= toks.len || !tokIs(src, toks, i, "intrinsic") {
+        return ""
+    }
+    i = nextSig(toks, i + 1)
+    if i >= toks.len || !tokIs(src, toks, i, "(") {
+        return ""
+    }
+    i = nextSig(toks, i + 1)
+    if i >= toks.len || toks[i].kind != .StringLit {
+        return ""
+    }
+    const text = tokText(src, toks[i])
+    if text.len < 2 {
+        return ""
+    }
+    return text[1..text.len - 1]
+}
+
+// Intrinsic kind declared on one item, resolved through the item's CST node
+// (attributes live before the declaration's first token).
+export func intrinsicKindOfItem(src: Str, toks: Token[], nodes: SyntaxNode[], item: SemaItem): u8 {
+    if item.kind != HirItemKind.Func && item.kind != HirItemKind.ExternFunc {
+        return INTR_NONE
+    }
+    if item.cstNodeId == 0xFFFFFFFF || item.cstNodeId.toUsize() >= nodes.len {
+        return INTR_NONE
+    }
+    const firstTok = nodes[item.cstNodeId.toUsize()].firstTok
+    return intrinsicKindOfName(intrinsicNameAt(src, toks, firstTok))
+}
+
+// True when the declaration carries a well-formed bare `@interior_mut`.
+export func hasInteriorMutAt(src: Str, toks: Token[], declStart: usize): bool {
+    const info = scanInteriorMutAttrs(src, toks, declStart)
+    return info.present && !info.malformed
+}
+
+export func hasInteriorMutItem(src: Str, toks: Token[], nodes: SyntaxNode[], item: SemaItem): bool {
+    if item.cstNodeId == 0xFFFFFFFF || item.cstNodeId.toUsize() >= nodes.len {
+        return false
+    }
+    return hasInteriorMutAt(src, toks, nodes[item.cstNodeId.toUsize()].firstTok)
+}
+
+// True when an `in` receiver may still write: the owning container carries
+// `@interior_mut` and is declared in the module whose CST is attached to the
+// check. Cross-module owners (extend methods) keep the read-only default
+// until the attribute travels in SemaItem data.
+export func inReceiverWritable(
+    src: Str,
+    toks: Token[],
+    nodes: SyntaxNode[],
+    modIdx: u32,
+    items: SemaItem[],
+    item: SemaItem
+): bool {
+    if item.recvMode != ParamMode.In || item.ownerItemIdx == NONE_ITEM {
+        return false
+    }
+    if item.ownerItemIdx.toUsize() >= items.len {
+        return false
+    }
+    const owner = items[item.ownerItemIdx.toUsize()]
+    if owner.modIdx != modIdx {
+        return false
+    }
+    return hasInteriorMutItem(src, toks, nodes, owner)
+}

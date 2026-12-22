@@ -413,6 +413,8 @@ impl Checker<'_> {
             &crate::const_eval::ConstEnv {
                 meta: &self.meta_values,
                 consts: &self.const_params,
+                interner: self.interner,
+                target: self.target,
             },
         ) {
             Ok(crate::ty::ConstVal::Int(value)) => {
@@ -437,7 +439,7 @@ impl Checker<'_> {
                 }
             }
             Ok(crate::ty::ConstVal::Param(index)) => Some(crate::ty::ArrayLen::Param(index)),
-            Ok(crate::ty::ConstVal::Bool(_)) => {
+            Ok(crate::ty::ConstVal::Bool(_) | crate::ty::ConstVal::Symbol(_)) => {
                 self.error(
                     DiagCode::TypeMismatch,
                     span,

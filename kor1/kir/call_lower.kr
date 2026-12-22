@@ -122,6 +122,12 @@ import kir.types {
     KirModule
 }
 import sema.derive { DERIVE_JSON }
+import sema.intrinsics {
+    INTR_ATOMIC_COMPILER_FENCE,
+    INTR_ATOMIC_FENCE,
+    INTR_CPU_SPIN_HINT,
+    INTR_NONE
+}
 import sema.ty {
     TY_NONE,
     TyId,
@@ -181,6 +187,7 @@ import kir.ctrl_16 {
     syncModIdxOf
 }
 import kir.lower_hook { LowerHook }
+import kir.intrinsics { intrinsicKindOfCallee }
 
 // Sprint 59: fn-typed parameter callees in mono bodies (no spec
 // interception) call through the fn pointer with CallIndirect.
@@ -371,6 +378,46 @@ func lowerAtomicExtraMethodNode(
         return valE(elemTy, old2)
     }
     return atomicExtraTrapE(inout m, inout c, want)
+}
+
+// Attribute-driven intrinsic dispatch: a same-module declaration carrying a
+// well-formed `@intrinsic("...")` is lowered by the registered kind before any
+// legacy name intercept runs. Only the receiver-free kinds are wired here;
+// the rest fall through to the owner/name compatibility path.
+func lowerAttributeIntrinsic(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    kind: u8,
+    argListId: u32, mv: ModView): EVal uses { Alloc.Heap } {
+    if kind == INTR_CPU_SPIN_HINT {
+        if argListId != NO_NODE && firstChildOf(mv.nodes, argListId) != NO_NODE {
+            return badE()
+        }
+        cpuPause(inout m, inout c)
+        return valE(voidOf(c), c.types.voidVal)
+    }
+    if kind == INTR_ATOMIC_FENCE || kind == INTR_ATOMIC_COMPILER_FENCE {
+        if argListId == NO_NODE {
+            return badE()
+        }
+        const arg0 = firstChildOf(mv.nodes, argListId)
+        if arg0 == NO_NODE || nextSiblingOf(mv.nodes, arg0) != NO_NODE {
+            return badE()
+        }
+        const ord0 = orderingOfExpr(mv, arg0, inout interner)
+        if ord0 == 0xFFFFFFFF {
+            emitTrap(inout m, inout c, TRAP_PANIC)
+            return valE(voidOf(c), c.types.voidVal)
+        }
+        if kind == INTR_ATOMIC_FENCE {
+            atomicFence(inout m, inout c, ord0)
+        } else {
+            atomicCompilerFence(inout m, inout c)
+        }
+        return valE(voidOf(c), c.types.voidVal)
+    }
+    return badE()
 }
 
 export func lowerCallNode(
@@ -1092,6 +1139,13 @@ export func lowerCallNode(
         }
     }
     if callee.sym != 0 {
+        const attrIntr = intrinsicKindOfCallee(inout c, mv, callee)
+        if attrIntr != INTR_NONE {
+            const attrEv = lowerAttributeIntrinsic(inout m, inout c, inout interner, attrIntr, argListId, mv)
+            if attrEv.ty != NO_TY || attrEv.v != NO_VAL || attrEv.ptr != NO_VAL {
+                return attrEv
+            }
+        }
         const intr = lowerIntrinsicCallNode(
             inout m,
             inout c,
