@@ -454,6 +454,28 @@ fn atomic_pointee(omega: &crate::ir::Omega, ptr_ty: KirTypeId) -> Option<KirType
     ok.then_some(*pointee)
 }
 
+/// 128-bit scalars have no lock-free atomic instruction on x86-64 or AArch64:
+/// only a `cmpxchg16b`-style compare-exchange can touch 16 bytes, and KBC has
+/// no opcode that promises it. Rejecting these pointees keeps the guarantee
+/// honest instead of lowering a 128-bit RMW as two racing 64-bit accesses.
+fn reject_wide_atomic(ctx: &mut NodeCheckCtx<'_>, ptr: KirValId, op: &str) -> bool {
+    let omega = ctx.omega;
+    let wide = omega
+        .value_type(ptr)
+        .and_then(|ty| omega.types.get(ty))
+        .and_then(|ty| match ty {
+            KirType::Ptr { pointee, .. } => omega.types.get(*pointee),
+            _ => None,
+        })
+        .is_some_and(|pointee| matches!(pointee, KirType::I128 | KirType::U128));
+    if wide {
+        ctx.fail(format!(
+            "{op} on a 128-bit pointee is not supported: no lock-free 128-bit atomic instruction exists and KBC has no cmpxchg16b opcode"
+        ));
+    }
+    wide
+}
+
 fn atomic_value_result_ok(
     omega: &crate::ir::Omega,
     results: &[KirValId],
@@ -478,6 +500,9 @@ pub(super) fn atomic_load(
     ordering: u8,
 ) {
     let omega = ctx.omega;
+    if reject_wide_atomic(ctx, ptr, "AtomicLoad") {
+        return;
+    }
     let state_kind = omega
         .value_type(state)
         .and_then(|ty| atomic_state_kind(omega, ty));
@@ -502,6 +527,9 @@ pub(super) fn atomic_store(
     ordering: u8,
 ) {
     let omega = ctx.omega;
+    if reject_wide_atomic(ctx, ptr, "AtomicStore") {
+        return;
+    }
     let state_kind = omega
         .value_type(state)
         .and_then(|ty| atomic_state_kind(omega, ty));
@@ -540,6 +568,9 @@ pub(super) fn atomic_rmw(
     ordering: u8,
 ) {
     let omega = ctx.omega;
+    if reject_wide_atomic(ctx, ptr, "AtomicRmw") {
+        return;
+    }
     let state_kind = omega
         .value_type(state)
         .and_then(|ty| atomic_state_kind(omega, ty));
@@ -603,6 +634,9 @@ fn atomic_cas_checks(
     label: &str,
 ) {
     let omega = ctx.omega;
+    if reject_wide_atomic(ctx, ptr, label) {
+        return;
+    }
     let state_kind = omega
         .value_type(state)
         .and_then(|ty| atomic_state_kind(omega, ty));

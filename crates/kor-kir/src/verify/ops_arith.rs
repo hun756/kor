@@ -190,10 +190,12 @@ fn is_integer_kir_type(ty: &KirType) -> bool {
             | KirType::I16
             | KirType::I32
             | KirType::I64
+            | KirType::I128
             | KirType::U8
             | KirType::U16
             | KirType::U32
             | KirType::U64
+            | KirType::U128
             | KirType::Isize
             | KirType::Usize
     )

@@ -388,10 +388,12 @@ pub(super) fn is_integer(omega: &Omega, ty: KirTypeId) -> bool {
                 | KirType::I16
                 | KirType::I32
                 | KirType::I64
+                | KirType::I128
                 | KirType::U8
                 | KirType::U16
                 | KirType::U32
                 | KirType::U64
+                | KirType::U128
                 | KirType::Isize
                 | KirType::Usize
         )

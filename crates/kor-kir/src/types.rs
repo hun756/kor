@@ -30,6 +30,10 @@ pub enum KirType {
     U16,
     U32,
     U64,
+    /// 128-bit signed scalar (KBC tag 25, size 16, align 16).
+    I128,
+    /// 128-bit unsigned scalar (KBC tag 26, size 16, align 16).
+    U128,
     Isize,
     Usize,
     F32,

@@ -174,6 +174,8 @@ fn type_text(ty: &KirType) -> String {
         KirType::U16 => "u16".into(),
         KirType::U32 => "u32".into(),
         KirType::U64 => "u64".into(),
+        KirType::I128 => "i128".into(),
+        KirType::U128 => "u128".into(),
         KirType::Isize => "isize".into(),
         KirType::Usize => "usize".into(),
         KirType::F32 => "f32".into(),

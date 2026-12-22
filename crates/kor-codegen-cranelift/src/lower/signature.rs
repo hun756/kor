@@ -197,6 +197,7 @@ pub(super) fn clif_type(
         KirType::I16 | KirType::U16 => Ok(Some(types::I16)),
         KirType::I32 | KirType::U32 => Ok(Some(types::I32)),
         KirType::I64 | KirType::U64 => Ok(Some(types::I64)),
+        KirType::I128 | KirType::U128 => Ok(Some(types::I128)),
         KirType::Isize | KirType::Usize | KirType::Ptr { .. } => Ok(Some(pointer_type)),
         KirType::F32 => Ok(Some(types::F32)),
         KirType::F64 => Ok(Some(types::F64)),
