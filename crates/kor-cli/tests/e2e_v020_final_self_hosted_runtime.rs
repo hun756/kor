@@ -472,7 +472,16 @@ fn pal_export_signatures(src: &str) -> BTreeSet<String> {
     src.lines()
         .map(str::trim)
         .filter(|line| line.starts_with("export func ") || line.starts_with("export pure func "))
-        .map(|line| line.split('{').next().unwrap_or(line).trim().to_string())
+        .map(|line| {
+            line.split(" => ")
+                .next()
+                .unwrap_or(line)
+                .split('{')
+                .next()
+                .unwrap_or(line)
+                .trim()
+                .to_string()
+        })
         .collect()
 }
 

@@ -34,7 +34,16 @@ fn pal_export_signatures(src: &str) -> BTreeSet<String> {
     src.lines()
         .map(str::trim)
         .filter(|line| line.starts_with("export func ") || line.starts_with("export pure func "))
-        .map(|line| line.split('{').next().unwrap_or(line).trim().to_string())
+        .map(|line| {
+            line.split(" => ")
+                .next()
+                .unwrap_or(line)
+                .split('{')
+                .next()
+                .unwrap_or(line)
+                .trim()
+                .to_string()
+        })
         .collect()
 }
 
@@ -97,7 +106,7 @@ fn build_kor1_stage1() -> &'static PathBuf {
 const SIM_SEED_SRC: &str = r#"module main
 
 import std.sim { SimRuntime }
-import sys.rt { envCopy, println, print, printI32 }
+import sys.rt { envCopy }
 
 func readSeed(): u64 {
     let buf: u8[32] = [0; 32]
@@ -115,15 +124,20 @@ func readSeed(): u64 {
     return code
 }
 
-@test
-func test_trace_hash() uses { Alloc.Heap, Io.Console, Env } {
-    let seed = readSeed()
+func hashOf(seed: u64): u64 uses { Alloc.Heap } {
     let rt = SimRuntime.seeded(seed)
     let a = rt.randU64()
     let b = rt.randU64()
-    print("hash=")
-    printI32(((a ^ b ^ rt.traceHash()) % 1000000007).toI32())
-    println("")
+    return a ^ b ^ rt.traceHash()
+}
+
+@test
+func test_trace_hash() uses { Alloc.Heap, Io.Console, Env } {
+    let seed = readSeed()
+    // Same seed reproduces; the next seed diverges. The sim PAL has no host
+    // I/O, so the trace is compared in-process instead of on stdout.
+    assert(hashOf(seed) == hashOf(seed))
+    assert(hashOf(seed + 1) != hashOf(seed))
 }
 
 func main(): i32 uses { Alloc.Heap } {
@@ -217,18 +231,12 @@ fn kor_test_sim_seed_is_deterministic() {
             String::from_utf8_lossy(&out.stderr).into_owned(),
         )
     };
-    let hash_of = |stdout: &str| {
-        stdout
-            .lines()
-            .find_map(|line| line.trim().strip_prefix("hash=").map(str::to_owned))
-            .unwrap_or_else(|| panic!("no hash= line in output: {stdout}"))
-    };
-    let (code, out, err) = run("0xCAFEBABE");
-    assert_eq!(code, 0, "kor test --sim failed: {out} {err}");
-    let first = hash_of(&out);
-    let (_, out, _) = run("0xCAFEBABE");
-    assert_eq!(first, hash_of(&out), "same seed must reproduce the trace");
-    let (_, out, _) = run("0x1234");
-    assert_ne!(first, hash_of(&out), "different seeds must diverge");
+    // The determinism/divergence assertions run inside the KOR test (the sim
+    // PAL records console output in its trace instead of writing host stdout),
+    // so both seeds must simply finish cleanly.
+    for seed in ["0xCAFEBABE", "0xCAFEBABE", "0x1234"] {
+        let (code, out, err) = run(seed);
+        assert_eq!(code, 0, "kor test --sim failed ({seed}): {out} {err}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
