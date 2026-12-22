@@ -78,6 +78,31 @@ pub(super) fn ptr_is_null(ctx: &mut NodeCheckCtx<'_>, value: KirValId) {
     }
 }
 
+/// `PtrCast` verifier contract.
+///
+/// Both operands must be pointer types and the result is exactly
+/// `dst_ptr_ty`; the destination pointee is unconstrained because a cast may
+/// reinterpret it. Mutability may be dropped (`ptr<T> -> ptr.ro<T>`) but
+/// never gained: a `ptr.ro` may alias other live readers, so turning it into
+/// an exclusive `ptr` would break the aliasing guarantee that `MemStore`,
+/// `inout` arguments and E-Graph/CSE purity rely on.
+///
+/// `InteriorMut` is the one sanctioned way to write through a shared
+/// pointer, and it is deliberately *not* a plain `PtrCast`. The minimal
+/// contract for a future implementation is:
+///
+/// - a distinct capability (a new KBC type tag or opcode) marks the source
+///   as `InteriorMut<ptr.ro<T>>`; it is never inferred from a bare `ptr.ro`;
+/// - the cast keeps the pointee identical: `InteriorMut<ptr.ro<T>>` yields
+///   exactly `ptr<T>`, never a different `T`;
+/// - the capability is produced only for pointees whose owner declared
+///   `@interior_mut`, which is a frontend fact the L3 verifier cannot see,
+///   so the lowering must emit it explicitly;
+/// - writes through the result still use `MemStore`/atomics, keeping the
+///   memory-state chain intact.
+///
+/// Until the frontend emits such a marker, rejecting `ptr.ro -> ptr` is what
+/// keeps any module from silently manufacturing exclusivity.
 pub(super) fn ptr_cast(ctx: &mut NodeCheckCtx<'_>, ptr: KirValId, dst_ptr_ty: KirTypeId) {
     let omega = ctx.omega;
     let Some(KirType::Ptr {
