@@ -3,7 +3,10 @@ module sema.check_extra
 // Pass 2.5: resolve TypeRef specs into the TyPool (aliases, generics,
 // refinements, defaults) and validate the declarations that feed them.
 
-import hir.types { FN_SELF_SIG, FN_THREAD_LOCAL, LAYOUT_PACKED }
+import hir.types { FN_SELF_SIG, FN_THREAD_LOCAL, HirItemKind, LAYOUT_PACKED }
+import sema.bctx { BCtx, intLitValue }
+import sema.bctx_preds { findAnyTopItem, findItemIn }
+import sema.bctx_types { byteLitValue, emitTok }
 import sema.diag { DiagKind, SemaDiag }
 import sema.model {
     ArenaSpan,
@@ -55,11 +58,14 @@ import sema.ty {
 import std.interner { Interner }
 import std.str { Str, strEq, startsWith }
 import std.list { List }
-import syntax.kind { Token }
+import syntax.kind { NO_NODE, NodeKind, TokKind, Token }
 import syntax.lexer { lexLossless }
+import syntax.parser_core { tokIs }
+import syntax.tree { firstChildOf }
 import ws.manifest { WsManifest }
 import sema.check_impl { genOwnerModOf, substGenDefaultTy, resolveFxSymMask }
 import sema.scan { MetaEval, metaVariantOf }
+import sema.scan_spec { pushTypeSpec }
 import sema.scan_decl { evalMetaAt }
 import sema.effects.mask { legacyEffectBit }
 import sema.check_send_share { checkChannelPayload }
@@ -1690,5 +1696,176 @@ export func resolveImportsAndWalls(
                     })
             }
         }
+    }
+}
+
+// ------------------------------------------------------------------ refinements
+// A refined alias (`AsciiByte = u8 in 0..=127`) canonicalizes to its base
+// scalar, so layout and ABI never see the range. The range is re-derived from
+// the spec/alias chain at each value use and only provable violations report.
+export struct RefineBound {
+    export known: bool
+    export hasLo: bool
+    export hasHi: bool
+    export lo: i64
+    export hi: i64
+    export inclusive: bool
+}
+
+export struct ConstIntVal {
+    export ok: bool
+    export value: i64
+}
+
+func noRefine(): RefineBound => RefineBound { known: false, hasLo: false, hasHi: false, lo: 0, hi: 0, inclusive: true }
+
+func noConstInt(): ConstIntVal => ConstIntVal { ok: false, value: 0 }
+
+// The top-level alias item named `sym`: the current module wins (shadowing),
+// otherwise a unique match across the workspace; an ambiguous name is dropped
+// rather than guessed.
+func aliasItemOf(c: BCtx, sym: u32): u32 {
+    const local = findAnyTopItem(c, sym)
+    if local != NO_ITEM {
+        if c.items[local.toUsize()].kind == HirItemKind.TypeAlias {
+            return local
+        }
+        return NO_ITEM
+    }
+    let found: u32 = NO_ITEM
+    let matches: u32 = 0
+    for mi in 0..c.mods.len {
+        const hit = findItemIn(c, mi.toU32(), sym, true)
+        if hit != NO_ITEM && c.items[hit.toUsize()].kind == HirItemKind.TypeAlias {
+            if matches == 0 {
+                found = hit
+            }
+            matches += 1
+        }
+    }
+    return if matches == 1 {
+        found
+    } else {
+        NO_ITEM
+    }
+}
+
+// Follows `specIdx` through the alias chain (bounded, cycle-safe) and evaluates
+// the first `Base in lo..=hi` it finds. Non-constant bounds stay unknown.
+export func refinementOfSpec(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    c: BCtx,
+    specIdx: u32
+): RefineBound {
+    let cur = specIdx
+    let depth: u32 = 0
+    while depth < 8 {
+        if cur == NO_SPEC || cur.toUsize() >= prog.typeSpecs.len() {
+            return noRefine()
+        }
+        const sp = prog.typeSpecs.asSlice()[cur.toUsize()]
+        if sp.hasRange {
+            let out = RefineBound { known: true, hasLo: false, hasHi: false, lo: 0, hi: 0, inclusive: sp.rangeInclusive }
+            let st = MetaEval { ok: true, divZero: false, evalErr: false }
+            if sp.rangeLoEnd > sp.rangeLoStart {
+                out.lo = evalStoredExpr(inout prog, inout interner, sp.rangeLoStart, sp.rangeLoEnd, inout st)
+                out.hasLo = st.ok && !st.divZero && !st.evalErr
+            }
+            if st.ok && sp.rangeHiEnd > sp.rangeHiStart {
+                out.hi = evalStoredExpr(inout prog, inout interner, sp.rangeHiStart, sp.rangeHiEnd, inout st)
+                out.hasHi = st.ok && !st.divZero && !st.evalErr
+            }
+            if !out.hasLo && !out.hasHi {
+                return noRefine()
+            }
+            return out
+        }
+        const ai = aliasItemOf(c, sp.baseSym)
+        if ai == NO_ITEM {
+            return noRefine()
+        }
+        cur = c.items[ai.toUsize()].aliasSpecIdx
+        depth += 1
+    }
+    return noRefine()
+}
+
+// Refinement range of a TypeRef CST node (inline range or refined alias).
+export func refinementOfTypeRef(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    c: BCtx,
+    trId: u32
+): RefineBound {
+    if trId == NO_NODE || trId.toUsize() >= c.nodes.len {
+        return noRefine()
+    }
+    const n = c.nodes[trId.toUsize()]
+    const specIdx = pushTypeSpec(c.src, c.toks, n.firstTok, n.firstTok + n.tokCount, inout prog)
+    return refinementOfSpec(inout prog, inout interner, c, specIdx)
+}
+
+// Integer value of a literal, `-literal` or parenthesized literal; anything
+// that is not syntactically constant stays unknown.
+export func constIntOfNode(c: BCtx, nodeId: u32): ConstIntVal {
+    if nodeId == NO_NODE || nodeId.toUsize() >= c.nodes.len {
+        return noConstInt()
+    }
+    const n = c.nodes[nodeId.toUsize()]
+    if n.kind == NodeKind.LiteralExpr {
+        const t = n.firstTok
+        if t >= c.toks.len {
+            return noConstInt()
+        }
+        const tk = c.toks[t]
+        if tk.kind == TokKind.IntLit {
+            const mag = intLitValue(c, t)
+            if mag > 0x7FFFFFFFFFFFFFFF {
+                return noConstInt()
+            }
+            return ConstIntVal { ok: true, value: mag.toI64() }
+        }
+        if tk.kind == TokKind.ByteLit {
+            return ConstIntVal { ok: true, value: byteLitValue(c, t).toI64() }
+        }
+        return noConstInt()
+    }
+    if n.kind == NodeKind.ParenExpr {
+        return constIntOfNode(c, firstChildOf(c.nodes, nodeId))
+    }
+    if n.kind == NodeKind.UnaryExpr {
+        const inner = constIntOfNode(c, firstChildOf(c.nodes, nodeId))
+        if inner.ok && tokIs(c.src, c.toks, n.firstTok, "-") {
+            return ConstIntVal { ok: true, value: 0 - inner.value }
+        }
+    }
+    return noConstInt()
+}
+
+// Reports E0265 when a constant value provably falls outside `rb`.
+export func checkRefinedLiteral(inout c: BCtx, rb: RefineBound, nodeId: u32, tokIdx: usize) {
+    if !rb.known {
+        return
+    }
+    const cv = constIntOfNode(c, nodeId)
+    if !cv.ok {
+        return
+    }
+    let bad = false
+    if rb.hasLo && cv.value < rb.lo {
+        bad = true
+    }
+    if rb.hasHi {
+        if rb.inclusive {
+            if cv.value > rb.hi {
+                bad = true
+            }
+        } else if cv.value >= rb.hi {
+            bad = true
+        }
+    }
+    if bad {
+        emitTok(inout c, .RefinementRangeViolation, 0, tokIdx)
     }
 }
