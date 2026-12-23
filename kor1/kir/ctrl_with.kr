@@ -1,4 +1,4 @@
-module kir.ctrl_16
+module kir.ctrl_with
 
 import kir.ctx {
     EVal,
@@ -46,8 +46,7 @@ import kir.emit_flow {
     gammaTy,
     loadSlotIdx,
     memLoad,
-    memLoadUnaligned,
-    rodataAddr
+    memLoadUnaligned
 }
 import kir.emit_inst {
     beginStateRegion,
@@ -84,20 +83,20 @@ import syntax.kind { TokKind, NodeKind, NO_NODE }
 import syntax.tree { firstChildOf, nextSiblingOf }
 import syntax.parser_core { skipTrivia, tokIs }
 import hir.types { LAYOUT_PACKED }
-import kir.ctrl_01 { applyBinary }
-import kir.ctrl_05 { emitCtxPush, emitDefers }
-import kir.ctrl_00 { fieldIndexOfStructTy, ownerItemOfStructTy }
-import kir.ctrl_06 {
+import kir.ctrl_binary { applyBinary }
+import kir.ctrl_derive_write { emitCtxPush, emitDefers }
+import kir.ctrl_arith { fieldIndexOfStructTy, ownerItemOfStructTy }
+import kir.ctrl_trap {
     fieldNameSym,
     findPropYieldItemKir,
     fnRet,
     retFlag,
     retVal
 }
-import kir.ctrl_13 { lowerPropPhase, stmtIsInoutYieldKir, zeroInitPlace }
-import kir.ctrl_11 { needGuard }
-import kir.ctrl_10 { operandHint, runCondition }
-import kir.ctrl_15 { withChannelOf }
+import kir.ctrl_lock { lowerPropPhase, stmtIsInoutYieldKir, zeroInitPlace }
+import kir.ctrl_for { needGuard }
+import kir.ctrl_iter { operandHint, runCondition }
+import kir.ctrl_stmt { withChannelOf }
 import kir.lower_hook { LowerHook }
 
 export func lowerWithNode(
@@ -235,29 +234,45 @@ export func lowerWithNode(
     return tail
 }
 
+// Array/slice pseudo-members (`len`, `ptr`) shared by plain and optional
+// field access. Returns badE() (v == NO_VAL) when `mSym` is neither.
+export func seqPseudoMemberE(
+    inout m: KirModule,
+    inout c: LCtx,
+    cur: EVal,
+    mSym: u32,
+    inout interner: Interner): EVal uses { Alloc.Heap } {
+    if mSym == 0 || cur.ty == NO_TY {
+        return badE()
+    }
+    const mname = interner.resolve(mSym)
+    if typeTagOf(m, cur.ty) == KTY_ARRAY {
+        if strEq(mname, "len") {
+            return valE(usizeOf(c), constInt(inout m, inout c, usizeOf(c), arrayLenOf(m, cur.ty), 0))
+        }
+        return badE()
+    }
+    if typeTagOf(m, cur.ty) == KTY_SLICE {
+        if strEq(mname, "len") {
+            return valE(usizeOf(c), sliceLen(inout m, inout c, cur.v))
+        }
+        if strEq(mname, "ptr") {
+            const pty = internPtr(inout m, sliceElemOf(m, cur.ty), false)
+            return valE(pty, slicePtr(inout m, inout c, cur.v))
+        }
+    }
+    return badE()
+}
+
 export func optFieldAccess(
     inout m: KirModule,
     inout c: LCtx,
     inout interner: Interner,
     cur: EVal,
     mSym: u32, mv: ModView): EVal uses { Alloc.Heap } {
-    let mname: Str = ""
-    if mSym != 0 {
-        mname = interner.resolve(mSym)
-    }
-    if mSym != 0 && cur.ty != NO_TY && typeTagOf(m, cur.ty) == KTY_ARRAY {
-        if strEq(mname, "len") {
-            return valE(usizeOf(c), constInt(inout m, inout c, usizeOf(c), arrayLenOf(m, cur.ty), 0))
-        }
-    }
-    if mSym != 0 && cur.ty != NO_TY && typeTagOf(m, cur.ty) == KTY_SLICE {
-        if strEq(mname, "len") {
-            return valE(usizeOf(c), sliceLen(inout m, inout c, cur.v))
-        }
-        if strEq(mname, "ptr") {
-            let pty = internPtr(inout m, sliceElemOf(m, cur.ty), false)
-            return valE(pty, slicePtr(inout m, inout c, cur.v))
-        }
+    const seqM = seqPseudoMemberE(inout m, inout c, cur, mSym, inout interner)
+    if seqM.v != NO_VAL {
+        return seqM
     }
     // Sprint 33: pointer-to-aggregate receivers (`ctx: Ctx*` param field
     // access) dereference to the pointee struct for field resolution;
@@ -550,22 +565,6 @@ export func thisFieldIndexOfNode(inout c: LCtx, inout interner: Interner, lhsId:
         f += 1
     }
     return NO_ITEM
-}
-
-// Sprint 45: per-function cache for trap loc addresses (values are
-// function-scoped; resetFrame clears). The loop bound is hoisted —
-// seed-era compilers mis-lower method-call bounds on nested fields.
-export func trapAddrCached(inout m: KirModule, inout c: LCtx, deltaId: u32): u32 uses { Alloc.Heap } {
-    let nk: usize = c.trap.trapAddrKeys.len()
-    for i in 0..nk {
-        if c.trap.trapAddrKeys.asSlice()[i] == deltaId {
-            return c.trap.trapAddrVals.asSlice()[i]
-        }
-    }
-    const v = rodataAddr(inout m, inout c, deltaId)
-    c.trap.trapAddrKeys.push(deltaId)
-    c.trap.trapAddrVals.push(v)
-    return v
 }
 
 export func tryPropAssign(
