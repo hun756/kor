@@ -1,5 +1,11 @@
 module syntax.expr_primary
 
+// Primary (prefix) expressions: literals, format strings, tuples and
+// grouping, array literals, blocks, unary prefixes, closures, control
+// expressions (`if`/`switch`/`while`/`for`/`with`), traps, labeled
+// statements, and identifiers. Each shape returns the checkpoint of the
+// node it built; an unknown token becomes an ErrorNode, never a skip.
+
 import std.str { Str }
 import syntax.kind { NodeKind, Token, TokKind }
 import syntax.builder { TreeBuilder }
@@ -15,6 +21,10 @@ import syntax.expr_control {
 }
 import syntax.expr_postfix { parseClosureExpr }
 import syntax.parse_hook { ParseHook }
+
+// Tokens that may follow a generic argument list and make it a type
+// instantiation rather than a comparison.
+func isGenericSuffix(src: Str, toks: Token[], at: usize): bool => at < toks.len && (tokIs(src, toks, at, ".") || tokIs(src, toks, at, "(") || tokIs(src, toks, at, "{") || tokIs(src, toks, at, "[") || tokIs(src, toks, at, ":") || tokIs(src, toks, at, "::") || tokIs(src, toks, at, ",") || tokIs(src, toks, at, ")"))
 
 func trySkipGenericAngles(src: Str, toks: Token[], openIdx: usize): usize {
     let angle: i32 = 0
@@ -35,7 +45,7 @@ func trySkipGenericAngles(src: Str, toks: Token[], openIdx: usize): usize {
             if angle == 0 {
                 let after = j + 1
                 skipTrivia(toks, inout after)
-                if after < toks.len && (tokIs(src, toks, after, ".") || tokIs(src, toks, after, "(") || tokIs(src, toks, after, "{") || tokIs(src, toks, after, "[") || tokIs(src, toks, after, ":") || tokIs(src, toks, after, "::") || tokIs(src, toks, after, ",") || tokIs(src, toks, after, ")")) {
+                if isGenericSuffix(src, toks, after) {
                     return j + 1
                 }
                 return 0
@@ -49,7 +59,7 @@ func trySkipGenericAngles(src: Str, toks: Token[], openIdx: usize): usize {
                 if angle == 0 {
                     let after2 = j + 1
                     skipTrivia(toks, inout after2)
-                    if after2 < toks.len && (tokIs(src, toks, after2, ".") || tokIs(src, toks, after2, "(") || tokIs(src, toks, after2, "{") || tokIs(src, toks, after2, "[") || tokIs(src, toks, after2, ":") || tokIs(src, toks, after2, "::") || tokIs(src, toks, after2, ",") || tokIs(src, toks, after2, ")")) {
+                    if isGenericSuffix(src, toks, after2) {
                         return j + 1
                     }
                 }
@@ -100,6 +110,239 @@ func hasTopLevelCommaParens(src: Str, toks: Token[], at: usize): bool {
     return false
 }
 
+// `f"..."` / `$"..."` format-string literal: literal segments, expression
+// holes, and spec tokens all stay in the stream.
+func parseFmtStringExpr(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    inout b: TreeBuilder,
+    start: usize,
+    inout hook: poly<ParseHook>
+): u32 uses { Alloc.Heap } {
+    const cp = b.startNode(NodeKind.FmtStringExpr, start)
+    pos += 1
+    loop {
+        if pos >= toks.len {
+            b.errorCount += 1
+            break
+        }
+        const tk = toks[pos].kind
+        if tk == TokKind.FmtStrEnd {
+            pos += 1
+            break
+        }
+        if tk == TokKind.FmtStrMid {
+            pos += 1
+            continue
+        }
+        if tk == TokKind.FmtSpecTok {
+            pos += 1
+            continue
+        }
+        hook.expr(src, toks, inout pos, inout b, 1, true, inout hook)
+        if pos < toks.len && toks[pos].kind == TokKind.FmtSpecTok {
+            pos += 1
+        }
+    }
+    b.finishNode(pos)
+    return cp
+}
+
+// `(a, b, ...)` tuple literal.
+func parseTupleExpr(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    inout b: TreeBuilder,
+    start: usize,
+    inout hook: poly<ParseHook>
+): u32 uses { Alloc.Heap } {
+    const cp = b.startNode(NodeKind.TupleExpr, start)
+    pos += 1
+    loop {
+        skipTrivia(toks, inout pos)
+        if pos >= toks.len {
+            b.errorCount += 1
+            break
+        }
+        if tokIs(src, toks, pos, ")") {
+            pos += 1
+            break
+        }
+        hook.expr(src, toks, inout pos, inout b, 1, true, inout hook)
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && tokIs(src, toks, pos, ",") {
+            pos += 1
+            continue
+        }
+        if pos < toks.len && tokIs(src, toks, pos, ")") {
+            pos += 1
+            break
+        }
+        b.errorCount += 1
+        break
+    }
+    b.finishNode(pos)
+    return cp
+}
+
+// `(expr)` grouping.
+func parseParenExpr(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    inout b: TreeBuilder,
+    start: usize,
+    inout hook: poly<ParseHook>
+): u32 uses { Alloc.Heap } {
+    const cp = b.startNode(NodeKind.ParenExpr, start)
+    pos += 1
+    skipTrivia(toks, inout pos)
+    hook.expr(src, toks, inout pos, inout b, 1, true, inout hook)
+    skipTrivia(toks, inout pos)
+    if pos < toks.len && tokIs(src, toks, pos, ")") {
+        pos += 1
+    } else {
+        b.errorCount += 1
+    }
+    b.finishNode(pos)
+    return cp
+}
+
+// `[a, b, c]`, `[]` or `[value; count]` array literal.
+func parseArrayLitExpr(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    inout b: TreeBuilder,
+    start: usize,
+    inout hook: poly<ParseHook>
+): u32 uses { Alloc.Heap } {
+    const cp = b.startNode(NodeKind.ArrayLitExpr, start)
+    pos += 1
+    skipTrivia(toks, inout pos)
+    if pos < toks.len && tokIs(src, toks, pos, "]") {
+        pos += 1
+    } else {
+        hook.expr(src, toks, inout pos, inout b, 1, true, inout hook)
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && tokIs(src, toks, pos, ";") {
+            pos += 1
+            skipTrivia(toks, inout pos)
+            hook.expr(src, toks, inout pos, inout b, 1, true, inout hook)
+        } else {
+            loop {
+                skipTrivia(toks, inout pos)
+                if pos < toks.len && tokIs(src, toks, pos, ",") {
+                    pos += 1
+                    skipTrivia(toks, inout pos)
+                    if pos < toks.len && tokIs(src, toks, pos, "]") {
+                        break
+                    }
+                    hook.expr(src, toks, inout pos, inout b, 1, true, inout hook)
+                    continue
+                }
+                break
+            }
+        }
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && tokIs(src, toks, pos, "]") {
+            pos += 1
+        } else {
+            b.errorCount += 1
+        }
+    }
+    b.finishNode(pos)
+    return cp
+}
+
+// Prefix `-` / `!` / `~` with the highest binding power.
+func parsePrefixUnary(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    inout b: TreeBuilder,
+    start: usize,
+    allowStructLit: bool,
+    inout hook: poly<ParseHook>
+): u32 uses { Alloc.Heap } {
+    const cp = b.startNode(NodeKind.UnaryExpr, start)
+    pos += 1
+    skipTrivia(toks, inout pos)
+    hook.expr(src, toks, inout pos, inout b, 15, allowStructLit, inout hook)
+    b.finishNode(pos)
+    return cp
+}
+
+// `trap(expr)`.
+func parseTrapExpr(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    inout b: TreeBuilder,
+    start: usize,
+    inout hook: poly<ParseHook>
+): u32 uses { Alloc.Heap } {
+    const cp = b.startNode(NodeKind.TrapExpr, start)
+    pos += 1
+    let paren = pos
+    skipTrivia(toks, inout paren)
+    if paren < toks.len && tokIs(src, toks, paren, "(") {
+        pos = paren + 1
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && !tokIs(src, toks, pos, ")") {
+            hook.expr(src, toks, inout pos, inout b, 1, true, inout hook)
+        }
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && tokIs(src, toks, pos, ")") {
+            pos += 1
+        } else {
+            b.errorCount += 1
+        }
+    }
+    b.finishNode(pos)
+    return cp
+}
+
+// `'label: while/loop/for` in expression position.
+func parseLabeledPrimary(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    inout b: TreeBuilder,
+    start: usize,
+    inout hook: poly<ParseHook>
+): u32 uses { Alloc.Heap } {
+    let afterL = pos + 1
+    skipTrivia(toks, inout afterL)
+    if afterL < toks.len && tokIs(src, toks, afterL, ":") {
+        let kwTok = afterL + 1
+        skipTrivia(toks, inout kwTok)
+        if kwTok < toks.len && (tokIs(src, toks, kwTok, "while") || tokIs(src, toks, kwTok, "loop")) {
+            const cp = b.checkpoint()
+            parseWhileStmt(
+                src,
+                toks,
+                inout pos,
+                inout b, start,
+                tokIs(src, toks, kwTok, "while")
+                , hook)
+            return cp
+        }
+        if kwTok < toks.len && tokIs(src, toks, kwTok, "for") {
+            const cp = b.checkpoint()
+            parseForStmt(src, toks, inout pos, inout b, start, hook)
+            return cp
+        }
+    }
+    b.errorCount += 1
+    pos += 1
+    const cp = b.startNode(NodeKind.ErrorNode, start)
+    b.finishNode(pos)
+    return cp
+}
+
 export func parsePrimary(
     src: Str,
     toks: Token[],
@@ -130,33 +373,7 @@ export func parsePrimary(
         return cp
     }
     if k == TokKind.FmtStrStart {
-        const cp = b.startNode(NodeKind.FmtStringExpr, start)
-        pos += 1
-        loop {
-            if pos >= toks.len {
-                b.errorCount += 1
-                break
-            }
-            const tk = toks[pos].kind
-            if tk == TokKind.FmtStrEnd {
-                pos += 1
-                break
-            }
-            if tk == TokKind.FmtStrMid {
-                pos += 1
-                continue
-            }
-            if tk == TokKind.FmtSpecTok {
-                pos += 1
-                continue
-            }
-            hook.expr(src, toks, inout pos, inout b, 1, true, inout hook)
-            if pos < toks.len && toks[pos].kind == TokKind.FmtSpecTok {
-                pos += 1
-            }
-        }
-        b.finishNode(pos)
-        return cp
+        return parseFmtStringExpr(src, toks, inout pos, inout b, start, hook)
     }
     if k == TokKind.IntLit || k == TokKind.FloatLit || k == TokKind.StringLit || k == TokKind.ByteLit || tokIs(
         src,
@@ -172,83 +389,11 @@ export func parsePrimary(
         return parseClosureExpr(src, toks, inout pos, inout b, start, allowStructLit, hook)
     } else if tokIs(src, toks, pos, "(") {
         if hasTopLevelCommaParens(src, toks, pos) {
-            const cp = b.startNode(NodeKind.TupleExpr, start)
-            pos += 1
-            loop {
-                skipTrivia(toks, inout pos)
-                if pos >= toks.len {
-                    b.errorCount += 1
-                    break
-                }
-                if tokIs(src, toks, pos, ")") {
-                    pos += 1
-                    break
-                }
-                hook.expr(src, toks, inout pos, inout b, 1, true, inout hook)
-                skipTrivia(toks, inout pos)
-                if pos < toks.len && tokIs(src, toks, pos, ",") {
-                    pos += 1
-                    continue
-                }
-                if pos < toks.len && tokIs(src, toks, pos, ")") {
-                    pos += 1
-                    break
-                }
-                b.errorCount += 1
-                break
-            }
-            b.finishNode(pos)
-            return cp
+            return parseTupleExpr(src, toks, inout pos, inout b, start, hook)
         }
-        const cp = b.startNode(NodeKind.ParenExpr, start)
-        pos += 1
-        skipTrivia(toks, inout pos)
-        hook.expr(src, toks, inout pos, inout b, 1, true, inout hook)
-        skipTrivia(toks, inout pos)
-        if pos < toks.len && tokIs(src, toks, pos, ")") {
-            pos += 1
-        } else {
-            b.errorCount += 1
-        }
-        b.finishNode(pos)
-        return cp
+        return parseParenExpr(src, toks, inout pos, inout b, start, hook)
     } else if tokIs(src, toks, pos, "[") {
-        const cp = b.startNode(NodeKind.ArrayLitExpr, start)
-        pos += 1
-        skipTrivia(toks, inout pos)
-        if pos < toks.len && tokIs(src, toks, pos, "]") {
-            pos += 1
-        } else {
-            hook.expr(src, toks, inout pos, inout b, 1, true, inout hook)
-            skipTrivia(toks, inout pos)
-            if pos < toks.len && tokIs(src, toks, pos, ";") {
-                pos += 1
-                skipTrivia(toks, inout pos)
-                hook.expr(src, toks, inout pos, inout b, 1, true, inout hook)
-            } else {
-                loop {
-                    skipTrivia(toks, inout pos)
-                    if pos < toks.len && tokIs(src, toks, pos, ",") {
-                        pos += 1
-                        skipTrivia(toks, inout pos)
-                        if pos < toks.len && tokIs(src, toks, pos, "]") {
-                            break
-                        }
-                        hook.expr(src, toks, inout pos, inout b, 1, true, inout hook)
-                        continue
-                    }
-                    break
-                }
-            }
-            skipTrivia(toks, inout pos)
-            if pos < toks.len && tokIs(src, toks, pos, "]") {
-                pos += 1
-            } else {
-                b.errorCount += 1
-            }
-        }
-        b.finishNode(pos)
-        return cp
+        return parseArrayLitExpr(src, toks, inout pos, inout b, start, hook)
     } else if tokIs(src, toks, pos, "{") {
         const cp = b.checkpoint()
         parseBlockImpl(src, toks, inout pos, inout b, NodeKind.Block, hook)
@@ -270,12 +415,7 @@ export func parsePrimary(
         pos,
         "~"
     ) {
-        const cp = b.startNode(NodeKind.UnaryExpr, start)
-        pos += 1
-        skipTrivia(toks, inout pos)
-        hook.expr(src, toks, inout pos, inout b, 15, allowStructLit, inout hook)
-        b.finishNode(pos)
-        return cp
+        return parsePrefixUnary(src, toks, inout pos, inout b, start, allowStructLit, hook)
     } else if tokIs(src, toks, pos, "move") && isClosureStart(src, toks, pos) {
         return parseClosureExpr(src, toks, inout pos, inout b, start, allowStructLit, hook)
     } else if tokIs(src, toks, pos, "fn") {
@@ -329,25 +469,7 @@ export func parsePrimary(
         parseSwitchExpr(src, toks, inout pos, inout b, hook)
         return cp
     } else if tokIs(src, toks, pos, "trap") {
-        const cp = b.startNode(NodeKind.TrapExpr, start)
-        pos += 1
-        let paren = pos
-        skipTrivia(toks, inout paren)
-        if paren < toks.len && tokIs(src, toks, paren, "(") {
-            pos = paren + 1
-            skipTrivia(toks, inout pos)
-            if pos < toks.len && !tokIs(src, toks, pos, ")") {
-                hook.expr(src, toks, inout pos, inout b, 1, true, inout hook)
-            }
-            skipTrivia(toks, inout pos)
-            if pos < toks.len && tokIs(src, toks, pos, ")") {
-                pos += 1
-            } else {
-                b.errorCount += 1
-            }
-        }
-        b.finishNode(pos)
-        return cp
+        return parseTrapExpr(src, toks, inout pos, inout b, start, hook)
     } else if tokIs(src, toks, pos, "while") || tokIs(src, toks, pos, "loop") {
         const cp = b.checkpoint()
         parseWhileStmt(
@@ -363,33 +485,7 @@ export func parsePrimary(
         parseForStmt(src, toks, inout pos, inout b, start, hook)
         return cp
     } else if k == TokKind.Label {
-        let afterL = pos + 1
-        skipTrivia(toks, inout afterL)
-        if afterL < toks.len && tokIs(src, toks, afterL, ":") {
-            let kwTok = afterL + 1
-            skipTrivia(toks, inout kwTok)
-            if kwTok < toks.len && (tokIs(src, toks, kwTok, "while") || tokIs(src, toks, kwTok, "loop")) {
-                const cp = b.checkpoint()
-                parseWhileStmt(
-                    src,
-                    toks,
-                    inout pos,
-                    inout b, start,
-                    tokIs(src, toks, kwTok, "while")
-                    , hook)
-                return cp
-            }
-            if kwTok < toks.len && tokIs(src, toks, kwTok, "for") {
-                const cp = b.checkpoint()
-                parseForStmt(src, toks, inout pos, inout b, start, hook)
-                return cp
-            }
-        }
-        b.errorCount += 1
-        pos += 1
-        const cp = b.startNode(NodeKind.ErrorNode, start)
-        b.finishNode(pos)
-        return cp
+        return parseLabeledPrimary(src, toks, inout pos, inout b, start, hook)
     } else if k == TokKind.Ident || k == TokKind.Keyword {
         if tokIs(src, toks, pos, "with") {
             let afterW = pos + 1

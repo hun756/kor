@@ -1,22 +1,34 @@
 module syntax.expr_postfix
 
-import std.str { Str, strEq }
-import syntax.kind { NodeKind, Token, TokKind }
+// Postfix and operator layer: the Pratt binary tail, the call/index/field/
+// generic/lens/struct-literal chain, call arguments, closures and struct
+// literal bodies. The chain stops - never skips - at a newline that ends a
+// statement, and every consumed token stays in the tree.
+
+import std.str { Str }
+import syntax.kind { NO_NODE, NodeKind, Token, TokKind }
 import syntax.builder { TreeBuilder }
 import syntax.parser_core {
     binPrecTok,
     hasNewlineBetween,
+    isStmtKeyword,
     prevLooksLikeType,
     prevSig,
     skipTrivia,
     tokIs,
-    tokText,
     tryGenericArgs
 }
 import syntax.parser_types { parseEffectList }
 import syntax.expr_control { parseBlockImpl }
 import syntax.expr_types { parseTypeRefImpl }
 import syntax.parse_hook { ParseHook }
+
+// True when `cp` is a checkpoint whose subtree is still a plain IdentExpr
+// (no wrapper): only then may `::` start a lens or a qualified call.
+func isPlainIdentCheckpoint(b: TreeBuilder, cp: u32): bool {
+    const ci = cp.toUsize()
+    return ci < b.evKind.len() && b.evKind.asSlice()[ci] == 0 && b.evNodeKind.asSlice()[ci] == NodeKind.IdentExpr && b.evFwd.asSlice()[ci] == NO_NODE
+}
 
 // Pratt tail: binary, assignment, catch and range operators at or above minPrec.
 export func parseBinaryTail(
@@ -79,37 +91,9 @@ export func parseBinaryTail(
         const _bw = b.startNodeAt(cp, nodeKind)
         if nodeKind == NodeKind.CatchExpr {
             // Optional binding form: `catch (err) => body`.
-            let bp = pos
-            if bp < toks.len && tokIs(src, toks, bp, "(") {
-                let q = bp + 1
-                skipTrivia(toks, inout q)
-                if q < toks.len && toks[q].kind == .Ident {
-                    let q2 = q + 1
-                    skipTrivia(toks, inout q2)
-                    if q2 < toks.len && tokIs(src, toks, q2, ")") {
-                        let q3 = q2 + 1
-                        skipTrivia(toks, inout q3)
-                        if q3 < toks.len && tokIs(src, toks, q3, "=>") {
-                            pos = q3 + 1
-                            skipTrivia(toks, inout pos)
-                            if pos < toks.len && tokIs(src, toks, pos, "{") {
-                                parseBlockImpl(
-                                    src,
-                                    toks,
-                                    inout pos,
-                                    inout b, NodeKind.Block
-                                    , hook)
-                            } else if pos < toks.len {
-                                hook.expr(src, toks, inout pos, inout b, 1, allowStructLit, inout hook)
-                            } else {
-                                b.errorCount += 1
-                            }
-                            b.finishNode(pos)
-                            lastTok = prevSig(toks, pos)
-                            continue
-                        }
-                    }
-                }
+            if parseCatchBinding(src, toks, inout pos, inout b, allowStructLit, hook) {
+                lastTok = prevSig(toks, pos)
+                continue
             }
         }
         let missingRhs = pos >= toks.len || toks[pos].kind == TokKind.Newline || tokIs(
@@ -123,11 +107,8 @@ export func parseBinaryTail(
             pos,
             ")"
         ) || tokIs(src, toks, pos, "]")
-        if !missingRhs && toks[pos].kind == TokKind.Keyword {
-            const kw = tokText(src, toks[pos])
-            if strEq(kw, "return") || strEq(kw, "let") || strEq(kw, "const") || strEq(kw, "guard") || strEq(kw, "defer") || strEq(kw, "errdefer") || strEq(kw, "break") || strEq(kw, "continue") {
-                missingRhs = true
-            }
+        if !missingRhs && isStmtKeyword(src, toks, pos) {
+            missingRhs = true
         }
         if missingRhs {
             b.emitDiag(105, toks[next].start.toU32())
@@ -144,6 +125,84 @@ export func parseBinaryTail(
         b.finishNode(pos)
         lastTok = prevSig(toks, pos)
     }
+}
+
+// Argument list of a call; `openParen` is the index of the `(`. Emits one
+// ArgList node covering the parentheses and parses comma-separated args.
+func parseArgList(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    inout b: TreeBuilder,
+    inout hook: poly<ParseHook>,
+    openParen: usize
+) uses { Alloc.Heap } {
+    const _al = b.startNode(NodeKind.ArgList, openParen)
+    pos = openParen + 1
+    skipTrivia(toks, inout pos)
+    if pos < toks.len && tokIs(src, toks, pos, ")") {
+        pos += 1
+    } else {
+        loop {
+            parseCallArg(src, toks, inout pos, inout b, hook)
+            skipTrivia(toks, inout pos)
+            if pos < toks.len && tokIs(src, toks, pos, ",") {
+                pos += 1
+                skipTrivia(toks, inout pos)
+                continue
+            }
+            break
+        }
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && tokIs(src, toks, pos, ")") {
+            pos += 1
+        } else {
+            b.errorCount += 1
+        }
+    }
+    b.finishNode(pos)
+}
+
+// Optional `catch (err) => body` binding arm. Returns true when it parsed
+// and closed the whole arm; false leaves pos untouched for the normal RHS.
+func parseCatchBinding(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    inout b: TreeBuilder,
+    allowStructLit: bool,
+    inout hook: poly<ParseHook>
+): bool uses { Alloc.Heap } {
+    let bp = pos
+    if bp >= toks.len || !tokIs(src, toks, bp, "(") {
+        return false
+    }
+    let q = bp + 1
+    skipTrivia(toks, inout q)
+    if q >= toks.len || toks[q].kind != .Ident {
+        return false
+    }
+    let q2 = q + 1
+    skipTrivia(toks, inout q2)
+    if q2 >= toks.len || !tokIs(src, toks, q2, ")") {
+        return false
+    }
+    let q3 = q2 + 1
+    skipTrivia(toks, inout q3)
+    if q3 >= toks.len || !tokIs(src, toks, q3, "=>") {
+        return false
+    }
+    pos = q3 + 1
+    skipTrivia(toks, inout pos)
+    if pos < toks.len && tokIs(src, toks, pos, "{") {
+        parseBlockImpl(src, toks, inout pos, inout b, NodeKind.Block, hook)
+    } else if pos < toks.len {
+        hook.expr(src, toks, inout pos, inout b, 1, allowStructLit, inout hook)
+    } else {
+        b.errorCount += 1
+    }
+    b.finishNode(pos)
+    return true
 }
 
 export func parseCallArg(
@@ -324,7 +383,7 @@ export func parsePostfix(
         if next >= toks.len {
             break
         }
-        if tokIs(src, toks, next, "::") && cp.toUsize() < b.evKind.len() && b.evKind.asSlice()[cp.toUsize()] == 0 && b.evNodeKind.asSlice()[cp.toUsize()] == NodeKind.IdentExpr && b.evFwd.asSlice()[cp.toUsize()] == NO_NODE {
+        if tokIs(src, toks, next, "::") && isPlainIdentCheckpoint(b, cp) {
             if hasNewlineBetween(toks, lastTok + 1, next) {
                 return true
             }
@@ -361,30 +420,7 @@ export func parsePostfix(
                 }
                 if paren < toks.len && tokIs(src, toks, paren, "(") {
                     const _qw = b.startNodeAt(cp, NodeKind.QualCallExpr)
-                    pos = paren + 1
-                    const _al = b.startNode(NodeKind.ArgList, paren)
-                    skipTrivia(toks, inout pos)
-                    if pos < toks.len && tokIs(src, toks, pos, ")") {
-                        pos += 1
-                    } else {
-                        loop {
-                            parseCallArg(src, toks, inout pos, inout b, hook)
-                            skipTrivia(toks, inout pos)
-                            if pos < toks.len && tokIs(src, toks, pos, ",") {
-                                pos += 1
-                                skipTrivia(toks, inout pos)
-                                continue
-                            }
-                            break
-                        }
-                        skipTrivia(toks, inout pos)
-                        if pos < toks.len && tokIs(src, toks, pos, ")") {
-                            pos += 1
-                        } else {
-                            b.errorCount += 1
-                        }
-                    }
-                    b.finishNode(pos)
+                    parseArgList(src, toks, inout pos, inout b, hook, paren)
                     b.finishNode(pos)
                     lastTok = prevSig(toks, pos)
                     continue
@@ -397,30 +433,7 @@ export func parsePostfix(
                 break
             }
             const _cw = b.startNodeAt(cp, NodeKind.CallExpr)
-            pos = next + 1
-            const _al = b.startNode(NodeKind.ArgList, next)
-            skipTrivia(toks, inout pos)
-            if pos < toks.len && tokIs(src, toks, pos, ")") {
-                pos += 1
-            } else {
-                loop {
-                    parseCallArg(src, toks, inout pos, inout b, hook)
-                    skipTrivia(toks, inout pos)
-                    if pos < toks.len && tokIs(src, toks, pos, ",") {
-                        pos += 1
-                        skipTrivia(toks, inout pos)
-                        continue
-                    }
-                    break
-                }
-                skipTrivia(toks, inout pos)
-                if pos < toks.len && tokIs(src, toks, pos, ")") {
-                    pos += 1
-                } else {
-                    b.errorCount += 1
-                }
-            }
-            b.finishNode(pos)
+            parseArgList(src, toks, inout pos, inout b, hook, next)
             b.finishNode(pos)
             lastTok = prevSig(toks, pos)
             continue
@@ -496,30 +509,7 @@ export func parsePostfix(
                 skipTrivia(toks, inout afterName)
                 if afterName < toks.len && tokIs(src, toks, afterName, "(") {
                     const _cw = b.startNodeAt(cp, NodeKind.OptCallExpr)
-                    pos = afterName + 1
-                    const _al = b.startNode(NodeKind.ArgList, afterName)
-                    skipTrivia(toks, inout pos)
-                    if pos < toks.len && tokIs(src, toks, pos, ")") {
-                        pos += 1
-                    } else {
-                        loop {
-                            parseCallArg(src, toks, inout pos, inout b, hook)
-                            skipTrivia(toks, inout pos)
-                            if pos < toks.len && tokIs(src, toks, pos, ",") {
-                                pos += 1
-                                skipTrivia(toks, inout pos)
-                                continue
-                            }
-                            break
-                        }
-                        skipTrivia(toks, inout pos)
-                        if pos < toks.len && tokIs(src, toks, pos, ")") {
-                            pos += 1
-                        } else {
-                            b.errorCount += 1
-                        }
-                    }
-                    b.finishNode(pos)
+                    parseArgList(src, toks, inout pos, inout b, hook, afterName)
                     b.finishNode(pos)
                     lastTok = prevSig(toks, pos)
                     continue

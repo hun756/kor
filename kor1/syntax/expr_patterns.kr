@@ -1,10 +1,16 @@
 module syntax.expr_patterns
 
+// Pattern and simple-statement parsing: switch patterns (literals, ranges,
+// variants, struct patterns, bindings), struct-pattern field lists, and the
+// `return` / `throw` / `yield` statements. Patterns recover by emitting an
+// ErrorNode and advancing one token; no token is ever dropped.
+
 import std.str { Str }
 import syntax.kind { NodeKind, Token, TokKind }
 import syntax.builder { TreeBuilder }
 import syntax.parser_core {
     hasNewlineBetween,
+    skipDottedPath,
     skipInline,
     skipParenTokens,
     skipTrivia,
@@ -62,6 +68,224 @@ export func parseStructPatFields(
     }
 }
 
+// `name @ pattern` binding; the name token stays in the stream.
+func parseBindingPattern(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    inout b: TreeBuilder,
+    start: usize,
+    k: TokKind
+): bool {
+    if k != TokKind.Ident {
+        return false
+    }
+    let afterName = pos + 1
+    skipTrivia(toks, inout afterName)
+    if afterName >= toks.len || !tokIs(src, toks, afterName, "@") {
+        return false
+    }
+    const _bp = b.startNode(NodeKind.BindingPattern, start)
+    pos = afterName + 1
+    skipTrivia(toks, inout pos)
+    parseSwitchPattern(src, toks, inout pos, inout b)
+    b.finishNode(pos)
+    return true
+}
+
+// Int/byte literal, optionally signed and optionally a `..` / `..=` range.
+func parseNumericPattern(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    inout b: TreeBuilder,
+    start: usize,
+    k: TokKind
+): bool {
+    if ! (k == TokKind.IntLit || k == TokKind.ByteLit || tokIs(src, toks, pos, "-")) {
+        return false
+    }
+    if tokIs(src, toks, pos, "-") {
+        pos += 1
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && (toks[pos].kind == .IntLit || toks[pos].kind == .ByteLit) {
+            pos += 1
+        } else {
+            b.errorCount += 1
+        }
+    } else {
+        pos += 1
+    }
+    let sawRange = false
+    let rangeOp = pos
+    skipTrivia(toks, inout rangeOp)
+    if rangeOp < toks.len && (tokIs(src, toks, rangeOp, "..") || tokIs(
+        src,
+        toks,
+        rangeOp,
+        "..="
+        )) {
+        sawRange = true
+        pos = rangeOp + 1
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && tokIs(src, toks, pos, "-") {
+            pos += 1
+            skipTrivia(toks, inout pos)
+        }
+        if pos < toks.len && (toks[pos].kind == .IntLit || toks[pos].kind == .ByteLit) {
+            pos += 1
+        } else {
+            b.errorCount += 1
+        }
+    }
+    const patKind: NodeKind = if sawRange {
+        .RangePattern
+    } else {
+        .LiteralPattern
+    }
+    const _sp = b.startNode(patKind, start)
+    b.finishNode(pos)
+    return true
+}
+
+// String / `true` / `false` / `null` literal pattern.
+func parseSimpleLiteralPattern(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    inout b: TreeBuilder,
+    start: usize,
+    k: TokKind
+): bool {
+    if ! (k == TokKind.StringLit || tokIs(src, toks, pos, "true") || tokIs(
+        src,
+        toks,
+        pos,
+        "false"
+        ) || tokIs(src, toks, pos, "null")) {
+        return false
+    }
+    pos += 1
+    const _sp = b.startNode(NodeKind.LiteralPattern, start)
+    b.finishNode(pos)
+    return true
+}
+
+// `.Variant(...)` / `.Variant { ... }`.
+func parseDotVariantPattern(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    inout b: TreeBuilder,
+    start: usize
+): bool {
+    if !tokIs(src, toks, pos, ".") {
+        return false
+    }
+    pos += 1
+    skipTrivia(toks, inout pos)
+    if pos < toks.len && (toks[pos].kind == .Ident || toks[pos].kind == .Keyword) {
+        pos += 1
+    } else {
+        b.errorCount += 1
+    }
+    let paren = pos
+    skipTrivia(toks, inout paren)
+    if paren < toks.len && tokIs(src, toks, paren, "{") {
+        const _sp = b.startNode(NodeKind.StructPattern, start)
+        const _qi = b.startNode(NodeKind.QualIdent, start)
+        b.finishNode(pos)
+        pos = paren
+        parseStructPatFields(src, toks, inout pos, inout b)
+        b.finishNode(pos)
+        return true
+    }
+    const atParen = tokIs(src, toks, paren, "(")
+    if paren < toks.len && atParen {
+        pos = paren
+        skipParenTokens(src, toks, inout pos)
+    }
+    const _sp = b.startNode(NodeKind.VariantPattern, start)
+    b.finishNode(pos)
+    return true
+}
+
+func parseWildcardPattern(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    inout b: TreeBuilder,
+    start: usize
+): bool {
+    if !tokIs(src, toks, pos, "_") {
+        return false
+    }
+    pos += 1
+    const _sp = b.startNode(NodeKind.WildcardPattern, start)
+    b.finishNode(pos)
+    return true
+}
+
+// Ident / Keyword: `Type { ... }` struct pattern, `Enum.Variant(...)` or a
+// plain identifier pattern.
+func parseIdentPattern(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    inout b: TreeBuilder,
+    start: usize,
+    k: TokKind
+): bool {
+    if ! (k == TokKind.Ident || k == TokKind.Keyword) {
+        return false
+    }
+    // Lookahead past the dotted path for a `{` before committing.
+    let pathEnd = pos + 1
+    skipDottedPath(src, toks, inout pathEnd, true)
+    let braceAt = pathEnd
+    skipTrivia(toks, inout braceAt)
+    if braceAt < toks.len && tokIs(src, toks, braceAt, "{") {
+        const _sp2 = b.startNode(NodeKind.StructPattern, start)
+        const _qi2 = b.startNode(NodeKind.QualIdent, start)
+        pos = pathEnd
+        b.finishNode(pos)
+        pos = braceAt
+        parseStructPatFields(src, toks, inout pos, inout b)
+        b.finishNode(pos)
+        return true
+    }
+    pos += 1
+    let dot = pos
+    skipTrivia(toks, inout dot)
+    if dot + 1 < toks.len && tokIs(src, toks, dot, ".") {
+        let after = dot + 1
+        skipTrivia(toks, inout after)
+        if after < toks.len && (toks[after].kind == .Ident || toks[after].kind == .Keyword) {
+            pos = after + 1
+            let paren = pos
+            skipTrivia(toks, inout paren)
+            if paren < toks.len && tokIs(src, toks, paren, "(") {
+                pos = paren
+                skipParenTokens(src, toks, inout pos)
+            }
+            const _sp = b.startNode(NodeKind.VariantPattern, start)
+            b.finishNode(pos)
+            return true
+        }
+    }
+    let paren2 = pos
+    skipTrivia(toks, inout paren2)
+    let patKind2: NodeKind = .IdentPattern
+    if paren2 < toks.len && tokIs(src, toks, paren2, "(") {
+        patKind2 = .VariantPattern
+        pos = paren2
+        skipParenTokens(src, toks, inout pos)
+    }
+    const _sp = b.startNode(patKind2, start)
+    b.finishNode(pos)
+    return true
+}
+
 // One pattern in a switch arm: `_`, ints/bytes with optional range, strings,
 // booleans, `.Variant(...)` or `Enum.Variant(...)`.
 export func parseSwitchPattern(
@@ -77,165 +301,22 @@ export func parseSwitchPattern(
     }
     const start = pos
     const k = toks[pos].kind
-    if k == TokKind.Ident {
-        let afterName = pos + 1
-        skipTrivia(toks, inout afterName)
-        if afterName < toks.len && tokIs(src, toks, afterName, "@") {
-            const _bp = b.startNode(NodeKind.BindingPattern, start)
-            pos = afterName + 1
-            skipTrivia(toks, inout pos)
-            parseSwitchPattern(src, toks, inout pos, inout b)
-            b.finishNode(pos)
-            return
-        }
-    }
-    if k == TokKind.IntLit || k == TokKind.ByteLit || tokIs(src, toks, pos, "-") {
-        if tokIs(src, toks, pos, "-") {
-            pos += 1
-            skipTrivia(toks, inout pos)
-            if pos < toks.len && (toks[pos].kind == .IntLit || toks[pos].kind == .ByteLit) {
-                pos += 1
-            } else {
-                b.errorCount += 1
-            }
-        } else {
-            pos += 1
-        }
-        let sawRange = false
-        let rangeOp = pos
-        skipTrivia(toks, inout rangeOp)
-        if rangeOp < toks.len && (tokIs(src, toks, rangeOp, "..") || tokIs(
-            src,
-            toks,
-            rangeOp,
-            "..="
-            )) {
-            sawRange = true
-            pos = rangeOp + 1
-            skipTrivia(toks, inout pos)
-            if pos < toks.len && tokIs(src, toks, pos, "-") {
-                pos += 1
-                skipTrivia(toks, inout pos)
-            }
-            if pos < toks.len && (toks[pos].kind == .IntLit || toks[pos].kind == .ByteLit) {
-                pos += 1
-            } else {
-                b.errorCount += 1
-            }
-        }
-        const patKind: NodeKind = if sawRange {
-            .RangePattern
-        } else {
-            .LiteralPattern
-        }
-        const _sp = b.startNode(patKind, start)
-        b.finishNode(pos)
+    if parseBindingPattern(src, toks, inout pos, inout b, start, k) {
         return
     }
-    if k == TokKind.StringLit || tokIs(src, toks, pos, "true") || tokIs(
-        src,
-        toks,
-        pos,
-        "false"
-    ) || tokIs(src, toks, pos, "null") {
-        pos += 1
-        const _sp = b.startNode(NodeKind.LiteralPattern, start)
-        b.finishNode(pos)
+    if parseNumericPattern(src, toks, inout pos, inout b, start, k) {
         return
     }
-    if tokIs(src, toks, pos, ".") {
-        pos += 1
-        skipTrivia(toks, inout pos)
-        if pos < toks.len && (toks[pos].kind == .Ident || toks[pos].kind == .Keyword) {
-            pos += 1
-        } else {
-            b.errorCount += 1
-        }
-        let paren = pos
-        skipTrivia(toks, inout paren)
-        if paren < toks.len && tokIs(src, toks, paren, "{") {
-            const _sp = b.startNode(NodeKind.StructPattern, start)
-            const _qi = b.startNode(NodeKind.QualIdent, start)
-            b.finishNode(pos)
-            pos = paren
-            parseStructPatFields(src, toks, inout pos, inout b)
-            b.finishNode(pos)
-            return
-        }
-        const atParen = tokIs(src, toks, paren, "(")
-        if paren < toks.len && atParen {
-            pos = paren
-            skipParenTokens(src, toks, inout pos)
-        }
-        const _sp = b.startNode(NodeKind.VariantPattern, start)
-        b.finishNode(pos)
+    if parseSimpleLiteralPattern(src, toks, inout pos, inout b, start, k) {
         return
     }
-    if tokIs(src, toks, pos, "_") {
-        pos += 1
-        const _sp = b.startNode(NodeKind.WildcardPattern, start)
-        b.finishNode(pos)
+    if parseDotVariantPattern(src, toks, inout pos, inout b, start) {
         return
     }
-    if k == TokKind.Ident || k == TokKind.Keyword {
-        // `Type { ... }` / `A.B.Type { ... }` struct pattern: lookahead past
-        // the dotted path for a `{` before committing to the ident branches.
-        let pathEnd = pos + 1
-        let scanningPath = true
-        while scanningPath {
-            let nd = pathEnd
-            skipTrivia(toks, inout nd)
-            if nd + 1 < toks.len && tokIs(src, toks, nd, ".") {
-                let seg = nd + 1
-                skipTrivia(toks, inout seg)
-                if seg < toks.len && (toks[seg].kind == .Ident || toks[seg].kind == .Keyword) {
-                    pathEnd = seg + 1
-                    continue
-                }
-            }
-            scanningPath = false
-        }
-        let braceAt = pathEnd
-        skipTrivia(toks, inout braceAt)
-        if braceAt < toks.len && tokIs(src, toks, braceAt, "{") {
-            const _sp2 = b.startNode(NodeKind.StructPattern, start)
-            const _qi2 = b.startNode(NodeKind.QualIdent, start)
-            pos = pathEnd
-            b.finishNode(pos)
-            pos = braceAt
-            parseStructPatFields(src, toks, inout pos, inout b)
-            b.finishNode(pos)
-            return
-        }
-        pos += 1
-        let dot = pos
-        skipTrivia(toks, inout dot)
-        if dot + 1 < toks.len && tokIs(src, toks, dot, ".") {
-            let after = dot + 1
-            skipTrivia(toks, inout after)
-            if after < toks.len && (toks[after].kind == .Ident || toks[after].kind == .Keyword) {
-                pos = after + 1
-                let paren = pos
-                skipTrivia(toks, inout paren)
-                if paren < toks.len && tokIs(src, toks, paren, "(") {
-                    pos = paren
-                    skipParenTokens(src, toks, inout pos)
-                }
-                const _sp = b.startNode(NodeKind.VariantPattern, start)
-                b.finishNode(pos)
-                return
-            }
-        }
-        let paren2 = pos
-        skipTrivia(toks, inout paren2)
-        let patKind2: NodeKind = .IdentPattern
-        if paren2 < toks.len && tokIs(src, toks, paren2, "(") {
-            patKind2 = .VariantPattern
-            pos = paren2
-            skipParenTokens(src, toks, inout pos)
-        }
-        const _sp = b.startNode(patKind2, start)
-        b.finishNode(pos)
+    if parseWildcardPattern(src, toks, inout pos, inout b, start) {
+        return
+    }
+    if parseIdentPattern(src, toks, inout pos, inout b, start, k) {
         return
     }
     b.errorCount += 1
@@ -251,7 +332,7 @@ export func parseYieldStmt(
     inout b: TreeBuilder,
     start: usize,
     inout hook: poly<ParseHook>) uses { Alloc.Heap } {
-    const id = b.startNode(NodeKind.YieldStmt, start)
+    const _ = b.startNode(NodeKind.YieldStmt, start)
     pos += 1
     skipTrivia(toks, inout pos)
     if pos < toks.len && tokIs(src, toks, pos, "inout") {

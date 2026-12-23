@@ -1,15 +1,19 @@
 module syntax.expr_types
 
+// Type-reference parsing (`parseTypeRefImpl`) plus the closure-start
+// lookahead and `let`/`const` statement parser it shares with the control
+// and postfix layers. Every branch is error-recovering: on a bad token it
+// bumps the builder's error count or emits a diagnostic, never skips input.
+
 import std.str { Str }
 import syntax.kind { NodeKind, Token }
 import syntax.builder { TreeBuilder }
-import syntax.parser_core { skipTrivia, tokIs }
+import syntax.parser_core { skipBraceTokens, skipDottedPath, skipTrivia, tokIs }
 import syntax.parser_types { ptrSuffixAdjacent }
 import syntax.parse_hook { ParseHook }
 
 // Primary (prefix) term; leaves pos just past the parsed term.
-export func skipTypeSpanLookahead(src: Str, toks: Token[], inout p: usize) uses { Alloc.Heap } {
-    skipTrivia(toks, inout p)
+export func skipTypeSpanLookahead(src: Str, toks: Token[], inout p: usize) uses { Alloc.Heap } { skipTrivia(toks, inout p)
     if p >= toks.len {
         return
     }
@@ -41,19 +45,7 @@ export func skipTypeSpanLookahead(src: Str, toks: Token[], inout p: usize) uses 
     } else {
         return
     }
-    loop {
-        let dot = p
-        skipTrivia(toks, inout dot)
-        if dot < toks.len && tokIs(src, toks, dot, ".") {
-            let seg = dot + 1
-            skipTrivia(toks, inout seg)
-            if seg < toks.len && (toks[seg].kind == .Ident || toks[seg].kind == .Keyword) {
-                p = seg + 1
-                continue
-            }
-        }
-        break
-    }
+    skipDottedPath(src, toks, inout p, true)
     let angle = p
     skipTrivia(toks, inout angle)
     if angle < toks.len && tokIs(src, toks, angle, "<") {
@@ -189,6 +181,48 @@ func hasTopLevelCommaInParens(src: Str, toks: Token[], at: usize): bool {
     return false
 }
 
+// Parameter list of a function type; pos starts just past `(` and ends just
+// past the matching `)`. Each parameter is a FnParam node covering an
+// optional mode, an optional `name:` prefix, and the parameter type.
+func parseFnParams(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    inout b: TreeBuilder,
+    inout hook: poly<ParseHook>) uses { Alloc.Heap } {
+    loop {
+        skipTrivia(toks, inout pos)
+        if pos >= toks.len {
+            b.errorCount += 1
+            break
+        }
+        if tokIs(src, toks, pos, ")") {
+            pos += 1
+            break
+        }
+        if tokIs(src, toks, pos, ",") {
+            pos += 1
+            continue
+        }
+        const fpStart = pos
+        const _fp = b.startNode(NodeKind.FnParam, fpStart)
+        if pos < toks.len && (tokIs(src, toks, pos, "in") || tokIs(src, toks, pos, "inout") || tokIs(src, toks, pos, "move")) {
+            pos += 1
+            skipTrivia(toks, inout pos)
+        }
+        if pos < toks.len && (toks[pos].kind == .Ident || toks[pos].kind == .Keyword) {
+            let afterName = pos + 1
+            skipTrivia(toks, inout afterName)
+            if afterName < toks.len && tokIs(src, toks, afterName, ":") {
+                pos = afterName + 1
+                skipTrivia(toks, inout pos)
+            }
+        }
+        parseTypeRefImpl(src, toks, inout pos, inout b, hook)
+        b.finishNode(pos)
+    }
+}
+
 export func parseTypeRefImpl(
     src: Str,
     toks: Token[],
@@ -196,43 +230,13 @@ export func parseTypeRefImpl(
     inout b: TreeBuilder,
     inout hook: poly<ParseHook>) uses { Alloc.Heap } {
     const start = pos
-    const id = b.startNode(NodeKind.TypeRef, start)
+    const _ = b.startNode(NodeKind.TypeRef, start)
     skipTrivia(toks, inout pos)
     if pos < toks.len && tokIs(src, toks, pos, "(") && isClosureStart(src, toks, pos) {
         const fnStart = pos
         const _fn = b.startNode(NodeKind.FnTypeRef, fnStart)
         pos += 1
-        loop {
-            skipTrivia(toks, inout pos)
-            if pos >= toks.len {
-                b.errorCount += 1
-                break
-            }
-            if tokIs(src, toks, pos, ")") {
-                pos += 1
-                break
-            }
-            if tokIs(src, toks, pos, ",") {
-                pos += 1
-                continue
-            }
-            const fpStart = pos
-            const _fp = b.startNode(NodeKind.FnParam, fpStart)
-            if pos < toks.len && (tokIs(src, toks, pos, "in") || tokIs(src, toks, pos, "inout") || tokIs(src, toks, pos, "move")) {
-                pos += 1
-                skipTrivia(toks, inout pos)
-            }
-            if pos < toks.len && (toks[pos].kind == .Ident || toks[pos].kind == .Keyword) {
-                let afterName = pos + 1
-                skipTrivia(toks, inout afterName)
-                if afterName < toks.len && tokIs(src, toks, afterName, ":") {
-                    pos = afterName + 1
-                    skipTrivia(toks, inout pos)
-                }
-            }
-            parseTypeRefImpl(src, toks, inout pos, inout b, hook)
-            b.finishNode(pos)
-        }
+        parseFnParams(src, toks, inout pos, inout b, hook)
         skipTrivia(toks, inout pos)
         if pos < toks.len && tokIs(src, toks, pos, "=>") {
             pos += 1
@@ -296,37 +300,7 @@ export func parseTypeRefImpl(
             const fnStart = pos
             const _fn = b.startNode(NodeKind.FnTypeRef, fnStart)
             pos = afterFn + 1
-            loop {
-                skipTrivia(toks, inout pos)
-                if pos >= toks.len {
-                    b.errorCount += 1
-                    break
-                }
-                if tokIs(src, toks, pos, ")") {
-                    pos += 1
-                    break
-                }
-                if tokIs(src, toks, pos, ",") {
-                    pos += 1
-                    continue
-                }
-                const fpStart = pos
-                const _fp = b.startNode(NodeKind.FnParam, fpStart)
-                if pos < toks.len && (tokIs(src, toks, pos, "in") || tokIs(src, toks, pos, "inout") || tokIs(src, toks, pos, "move")) {
-                    pos += 1
-                    skipTrivia(toks, inout pos)
-                }
-                if pos < toks.len && (toks[pos].kind == .Ident || toks[pos].kind == .Keyword) {
-                    let afterName = pos + 1
-                    skipTrivia(toks, inout afterName)
-                    if afterName < toks.len && tokIs(src, toks, afterName, ":") {
-                        pos = afterName + 1
-                        skipTrivia(toks, inout pos)
-                    }
-                }
-                parseTypeRefImpl(src, toks, inout pos, inout b, hook)
-                b.finishNode(pos)
-            }
+            parseFnParams(src, toks, inout pos, inout b, hook)
             let colon = pos
             skipTrivia(toks, inout colon)
             if colon < toks.len && tokIs(src, toks, colon, ":") {
@@ -364,16 +338,7 @@ export func parseTypeRefImpl(
                     pos = kw + 1
                     skipTrivia(toks, inout pos)
                     if pos < toks.len && tokIs(src, toks, pos, "{") {
-                        let depth = 1
-                        pos += 1
-                        while pos < toks.len && depth > 0 {
-                            if tokIs(src, toks, pos, "{") {
-                                depth += 1
-                            } else if tokIs(src, toks, pos, "}") {
-                                depth -= 1
-                            }
-                            pos += 1
-                        }
+                        skipBraceTokens(src, toks, inout pos)
                     } else {
                         parseTypeRefImpl(src, toks, inout pos, inout b, hook)
                     }
@@ -384,16 +349,7 @@ export func parseTypeRefImpl(
                     pos = kw + 1
                     skipTrivia(toks, inout pos)
                     if pos < toks.len && tokIs(src, toks, pos, "{") {
-                        let depthF = 1
-                        pos += 1
-                        while pos < toks.len && depthF > 0 {
-                            if tokIs(src, toks, pos, "{") {
-                                depthF += 1
-                            } else if tokIs(src, toks, pos, "}") {
-                                depthF -= 1
-                            }
-                            pos += 1
-                        }
+                        skipBraceTokens(src, toks, inout pos)
                     } else {
                         parseTypeRefImpl(src, toks, inout pos, inout b, hook)
                     }
@@ -433,16 +389,7 @@ export func parseTypeRefImpl(
                 pos = fb + 1
                 skipTrivia(toks, inout pos)
                 if pos < toks.len && tokIs(src, toks, pos, "{") {
-                    let depth2 = 1
-                    pos += 1
-                    while pos < toks.len && depth2 > 0 {
-                        if tokIs(src, toks, pos, "{") {
-                            depth2 += 1
-                        } else if tokIs(src, toks, pos, "}") {
-                            depth2 -= 1
-                        }
-                        pos += 1
-                    }
+                    skipBraceTokens(src, toks, inout pos)
                 } else {
                     parseTypeRefImpl(src, toks, inout pos, inout b, hook)
                 }
@@ -494,19 +441,7 @@ export func parseTypeRefImpl(
         b.errorCount += 1
     }
     // dotted path like `mod.Type`
-    loop {
-        let dot = pos
-        skipTrivia(toks, inout dot)
-        if dot + 1 < toks.len && tokIs(src, toks, dot, ".") {
-            let after = dot + 1
-            skipTrivia(toks, inout after)
-            if after < toks.len && toks[after].kind == .Ident {
-                pos = after + 1
-                continue
-            }
-        }
-        break
-    }
+    skipDottedPath(src, toks, inout pos, false)
     b.finishNode(pos)
     // generic arguments <T, U, 6>
     let angle = pos
@@ -549,16 +484,7 @@ export func parseTypeRefImpl(
                     skipTrivia(toks, inout pos)
                     if pos < toks.len && tokIs(src, toks, pos, "{") {
                         const _ce = b.startNode(NodeKind.ConstraintExpr, pos)
-                        let depthB = 1
-                        pos += 1
-                        while pos < toks.len && depthB > 0 {
-                            if tokIs(src, toks, pos, "{") {
-                                depthB += 1
-                            } else if tokIs(src, toks, pos, "}") {
-                                depthB -= 1
-                            }
-                            pos += 1
-                        }
+                        skipBraceTokens(src, toks, inout pos)
                         b.finishNode(pos)
                     } else {
                         const _eu = b.startNode(NodeKind.ErrorUnion, pos)
@@ -606,16 +532,7 @@ export func parseTypeRefImpl(
                 parseTypeRefImpl(src, toks, inout pos, inout b, hook)
             } else if tokIs(src, toks, pos, "{") {
                 // Sprint 51: effects-kind generic argument (`{}`, `{ Fs.Read }`).
-                let depthFx = 1
-                pos += 1
-                while pos < toks.len && depthFx > 0 {
-                    if tokIs(src, toks, pos, "{") {
-                        depthFx += 1
-                    } else if tokIs(src, toks, pos, "}") {
-                        depthFx -= 1
-                    }
-                    pos += 1
-                }
+                skipBraceTokens(src, toks, inout pos)
             } else {
                 hook.expr(src, toks, inout pos, inout b, 1, true, inout hook)
             }
@@ -678,11 +595,11 @@ export func parseTypeRefImpl(
             pos = next + 1
             continue
         }
-        if tokIs(src, toks, next, "*?") && ptrSuffixAdjacent(toks, pos, next) {
+        if tokIs(src, toks, next, "*?") && ptrSuffixAdjacent(toks, next) {
             pos = next + 1
             continue
         }
-        if tokIs(src, toks, next, "*") && ptrSuffixAdjacent(toks, pos, next) {
+        if tokIs(src, toks, next, "*") && ptrSuffixAdjacent(toks, next) {
             pos = next + 1
             continue
         }
