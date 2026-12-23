@@ -1,6 +1,6 @@
 module sys.sync
 
-import core.atomic { Atomic, Ordering }
+import core.atomic { Atomic, LoadOrd, Ordering, StoreOrd }
 import core.intrinsics { trap }
 import sys.pal {
     alloc,
@@ -264,43 +264,49 @@ export class Thread {
 // cannot import std.list (List<u64>) without crossing the layer DAG.
 // ------------------------------------------------------------------
 
-// The cancellation cell is a heap-allocated u64 (8 bytes). Every access
-// goes through `core.atomic` as `Atomic<u64>` so the parent's cancel()
-// and workers' isCancelled()/check() are data-race-free: cancel stores
-// Release, readers load Acquire. The raw cell pointer keeps
-// CancelToken.new(cell: u64*) source-compatible.
-private func loadCancelCell(cell: u64*): u64 {
-    const atom: Atomic<u64>* = raw {
-        ptrCast<Atomic<u64>> (cell)
+// The cancellation cell is a heap-allocated Atomic<u8>. Every access goes
+// through `core.atomic` so the parent's cancel() and workers'
+// isCancelled()/check() are data-race-free: cancel stores Release, readers
+// load Acquire. The raw cell pointer keeps CancelToken.new(cell: u64*)
+// source-compatible with pre-migration callers (the cell is only ever 0/1,
+// so reading its low byte as Atomic<u8> is exact on every supported target).
+private func loadCancelCell(cell: Atomic<u8>*): u8 {
+    return raw {
+        cell.*.loadOrd(LoadOrd.Acquire)
     }
-    return atom.*.load(Ordering.Acquire)
 }
 
-private func storeCancelCell(cell: u64*, v: u64) {
-    const atom: Atomic<u64>* = raw {
-        ptrCast<Atomic<u64>> (cell)
+private func storeCancelCell(cell: Atomic<u8>*, v: u8) {
+    raw {
+        cell.*.storeOrd(v, StoreOrd.Release)
     }
-    atom.*.store(v, Ordering.Release)
 }
 
 // The token shares the scope's cancellation cell by pointer value: copying
 // the cell pointer is what makes the flag shared. A null cell (the default
-// placeholder token used in fixtures) reads as never cancelled.
-export class CancelToken {
-    private cell: u64*
+// placeholder token used in fixtures) reads as never cancelled. The raw
+// pointer field is also what keeps the token in the callback region (rho_cb)
+// so it cannot silently escape the scope that owns the cell; a full
+// `CancelToken<'scope>` borrow is not expressible in KOR-1 yet.
+export struct CancelToken: Send + Share {
+    private flag: Atomic<u8>*
 
     export static func new(cell: u64*): CancelToken {
-        return CancelToken { cell }
+        return CancelToken { flag: raw {
+                ptrCast<Atomic<u8>> (cell)
+            } }
     }
 
-    export func isCancelled(): bool {
-        if this.cell == raw { ptrNull<u64>() } {
+    @inline(.always)
+    export pure in func isCancelled(): bool {
+        if this.flag == raw { ptrNull<Atomic<u8>> () } {
             return false
         }
-        return loadCancelCell(this.cell) != 0
+        return loadCancelCell(this.flag) != 0
     }
 
-    export func check() ! CancelErr {
+    @inline(.always)
+    export in func check(): void ! CancelErr {
         if this.isCancelled() {
             throw CancelErr.Cancelled
         }
@@ -315,7 +321,7 @@ export class TaskScope {
     private handles: u64*
     private handleCount: usize
     private handleCap: usize
-    private cancelledCell: u64*
+    private cancelledCell: Atomic<u8>*
 
     export init() {
         this.handles = raw {
@@ -330,11 +336,9 @@ export class TaskScope {
             trap()
         }
         this.cancelledCell = raw {
-            ptrCast<u64>(cellRaw)
+            ptrCast<Atomic<u8>> (cellRaw)
         }
-        raw {
-            ptrWrite(this.cancelledCell, 0)
-        }
+        storeCancelCell(this.cancelledCell, 0)
     }
 
     export func spawn<F, T>(entry: F, arg: T*) uses { Spawn, Alloc.Heap } {
@@ -379,17 +383,17 @@ export class TaskScope {
         this.handleCount += 1
     }
 
-    export func token(): CancelToken => CancelToken { cell: this.cancelledCell }
+    export func token(): CancelToken => CancelToken { flag: this.cancelledCell }
 
     export inout func cancel() {
-        if this.cancelledCell == raw { ptrNull<u64>() } {
+        if this.cancelledCell == raw { ptrNull<Atomic<u8>> () } {
             return
         }
         storeCancelCell(this.cancelledCell, 1)
     }
 
     export func isCancelled(): bool {
-        if this.cancelledCell == raw { ptrNull<u64>() } {
+        if this.cancelledCell == raw { ptrNull<Atomic<u8>> () } {
             return false
         }
         return loadCancelCell(this.cancelledCell) != 0
@@ -424,7 +428,7 @@ export class TaskScope {
                 alignOf<u64>()
             )
         }
-        if this.cancelledCell != raw { ptrNull<u64>() } {
+        if this.cancelledCell != raw { ptrNull<Atomic<u8>> () } {
             dealloc(
                 raw { ptrCast<u8>(this.cancelledCell) },
                 CELL_BYTES,
