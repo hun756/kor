@@ -527,6 +527,144 @@ func findRangeOp(src: Str, toks: Token[], from: usize, stop: usize): usize {
     return stop
 }
 
+struct TypeSuffix {
+    hasSlice: bool
+    hasArray: bool
+    arrLen: u32
+    arrLenSym: u32
+    hasPtr: bool
+    ptrMut: bool
+    hasOption: bool
+    bad: bool
+    prev: usize
+}
+
+// Suffix loop of one TypeRef (`[]`, `[N]`, `[ * ]`, `?`, `*`, `ro*`, `ro[*]`).
+// `prev` is the last consumed token, or `head` when there is no suffix.
+func scanTypeSuffixes(src: Str, toks: Token[], head: usize, stop: usize): TypeSuffix {
+    let prev = head
+    let hasSlice = false
+    let hasArray = false
+    let arrLen: u32 = 0
+    let arrLenSym: u32 = 0
+    let hasPtr = false
+    let ptrMut = false
+    let hasOption = false
+    let bad = false
+    loop {
+        const at = nextSig(toks, prev + 1)
+        if at >= stop {
+            break
+        }
+        if tokIs(src, toks, at, "[") {
+            const close = matchDelim(src, toks, at, stop, "[", "]")
+            // `T[*]` is the multi-pointer spelling of `T*`: a pointer suffix,
+            // never a zero-length array. A second pointer suffix is rejected.
+            if close == at + 2 && tokIs(src, toks, nextSig(toks, at + 1), "*") {
+                if hasPtr {
+                    bad = true
+                    break
+                }
+                hasPtr = true
+                ptrMut = true
+                prev = close
+                continue
+            }
+            if close >= toks.len || hasSlice || hasArray {
+                bad = true
+                break
+            }
+            if close == at + 1 {
+                hasSlice = true
+            } else {
+                hasArray = true
+                const lenTok = nextSig(toks, at + 1)
+                if lenTok < close {
+                    if toks[lenTok].kind == .IntLit {
+                        arrLen = intLitU32(src, toks, lenTok)
+                    } else if toks[lenTok].kind == .Ident && nextSig(toks, lenTok + 1) >= close {
+                        arrLenSym = toks[lenTok].sym
+                    }
+                }
+            }
+            prev = close
+            continue
+        }
+        if tokIs(src, toks, at, "?") {
+            if hasOption {
+                bad = true
+                break
+            }
+            hasOption = true
+            prev = at
+            continue
+        }
+        if tokIs(src, toks, at, "ro") {
+            const star = at + 1
+            if star >= stop {
+                break
+            }
+            // `T ro[*]` is the read-only multi-pointer spelling of `T ro*`.
+            if tokIs(src, toks, star, "[") {
+                const closeRo = matchDelim(src, toks, star, stop, "[", "]")
+                if closeRo >= toks.len {
+                    bad = true
+                    break
+                }
+                if closeRo == star + 2 && tokIs(src, toks, nextSig(toks, star + 1), "*") {
+                    if hasPtr {
+                        bad = true
+                        break
+                    }
+                    hasPtr = true
+                    ptrMut = false
+                    prev = closeRo
+                    continue
+                }
+                break
+            }
+            if !tokIs(src, toks, star, "*") && !tokIs(src, toks, star, "*?") {
+                break
+            }
+            if hasPtr || !isAttached(toks, at, star) {
+                bad = true
+                break
+            }
+            hasPtr = true
+            ptrMut = false
+            hasOption = hasOption || tokIs(src, toks, star, "*?")
+            prev = star
+            continue
+        }
+        if tokIs(src, toks, at, "*") || tokIs(src, toks, at, "*?") {
+            if !isAttached(toks, prev, at) {
+                break
+            }
+            if hasPtr {
+                bad = true
+                break
+            }
+            hasPtr = true
+            ptrMut = tokIs(src, toks, at, "*") || tokIs(src, toks, at, "*?")
+            hasOption = hasOption || tokIs(src, toks, at, "*?")
+            prev = at
+            continue
+        }
+        break
+    }
+    return TypeSuffix {
+        hasSlice,
+        hasArray,
+        arrLen,
+        arrLenSym,
+        hasPtr,
+        ptrMut,
+        hasOption,
+        bad,
+        prev
+    }
+}
+
 export func pushTypeSpec(
     src: Str,
     toks: Token[],
@@ -1055,129 +1193,21 @@ export func pushTypeSpec(
         }
         prev = gt
     }
-    let hasSlice = false
-    let hasArray = false
-    let arrLen: u32 = 0
-    let arrLenSym: u32 = 0
-    let hasPtr = false
-    let ptrMut = false
-    let hasOption = false
-    let bad = false
-    loop {
-        const at = nextSig(toks, prev + 1)
-        if at >= stop {
-            break
-        }
-        if tokIs(src, toks, at, "[") {
-            const close = matchDelim(src, toks, at, stop, "[", "]")
-            // `T[*]` is the multi-pointer spelling of `T*`: a pointer suffix,
-            // never a zero-length array. A second pointer suffix is rejected.
-            if close == at + 2 && tokIs(src, toks, nextSig(toks, at + 1), "*") {
-                if hasPtr {
-                    bad = true
-                    break
-                }
-                hasPtr = true
-                ptrMut = true
-                prev = close
-                continue
-            }
-            if close >= toks.len || hasSlice || hasArray {
-                bad = true
-                break
-            }
-            if close == at + 1 {
-                hasSlice = true
-            } else {
-                hasArray = true
-                const lenTok = nextSig(toks, at + 1)
-                if lenTok < close {
-                    if toks[lenTok].kind == .IntLit {
-                        arrLen = intLitU32(src, toks, lenTok)
-                    } else if toks[lenTok].kind == .Ident && nextSig(toks, lenTok + 1) >= close {
-                        arrLenSym = toks[lenTok].sym
-                    }
-                }
-            }
-            prev = close
-            continue
-        }
-        if tokIs(src, toks, at, "?") {
-            if hasOption {
-                bad = true
-                break
-            }
-            hasOption = true
-            prev = at
-            continue
-        }
-        if tokIs(src, toks, at, "ro") {
-            const star = at + 1
-            if star >= stop {
-                break
-            }
-            // `T ro[*]` is the read-only multi-pointer spelling of `T ro*`.
-            if tokIs(src, toks, star, "[") {
-                const closeRo = matchDelim(src, toks, star, stop, "[", "]")
-                if closeRo >= toks.len {
-                    bad = true
-                    break
-                }
-                if closeRo == star + 2 && tokIs(src, toks, nextSig(toks, star + 1), "*") {
-                    if hasPtr {
-                        bad = true
-                        break
-                    }
-                    hasPtr = true
-                    ptrMut = false
-                    prev = closeRo
-                    continue
-                }
-                break
-            }
-            if !tokIs(src, toks, star, "*") && !tokIs(src, toks, star, "*?") {
-                break
-            }
-            if hasPtr || !isAttached(toks, at, star) {
-                bad = true
-                break
-            }
-            hasPtr = true
-            ptrMut = false
-            hasOption = hasOption || tokIs(src, toks, star, "*?")
-            prev = star
-            continue
-        }
-        if tokIs(src, toks, at, "*") || tokIs(src, toks, at, "*?") {
-            if !isAttached(toks, prev, at) {
-                break
-            }
-            if hasPtr {
-                bad = true
-                break
-            }
-            hasPtr = true
-            ptrMut = tokIs(src, toks, at, "*") || tokIs(src, toks, at, "*?")
-            hasOption = hasOption || tokIs(src, toks, at, "*?")
-            prev = at
-            continue
-        }
-        break
-    }
-    const trail = nextSig(toks, prev + 1)
-    if bad || (trail < stop && ! (tokIs(src, toks, trail, ">>") && trail + 1 == stop)) {
+    const sfx = scanTypeSuffixes(src, toks, prev, stop)
+    const trail = nextSig(toks, sfx.prev + 1)
+    if sfx.bad || (trail < stop && ! (tokIs(src, toks, trail, ">>") && trail + 1 == stop)) {
         return pushUnknownSpec(inout prog)
     }
     const idx = prog.typeSpecs.len().toU32()
     let sp10 = blankSpec()
     sp10.baseSym = toks[head].sym
-    sp10.hasSlice = hasSlice
-    sp10.hasArray = hasArray
-    sp10.arrLen = arrLen
-    sp10.arrLenSym = arrLenSym
-    sp10.hasPtr = hasPtr
-    sp10.ptrMut = ptrMut
-    sp10.hasOption = hasOption
+    sp10.hasSlice = sfx.hasSlice
+    sp10.hasArray = sfx.hasArray
+    sp10.arrLen = sfx.arrLen
+    sp10.arrLenSym = sfx.arrLenSym
+    sp10.hasPtr = sfx.hasPtr
+    sp10.ptrMut = sfx.ptrMut
+    sp10.hasOption = sfx.hasOption
     sp10.argStart = argStart
     sp10.argCount = argCount
     sp10.projectionBaseSym = projectionBaseSym
