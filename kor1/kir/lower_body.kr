@@ -474,16 +474,192 @@ export func evalKirMetaOr(inout c: LCtx, mv: ModView, inout pos: usize, inout ok
     return v
 }
 
+// Comparison layer (`== != < <= > >=`) above the bitwise chain, mirroring
+// sema.scan_decl.evalMetaCompare. Results are 0/1.
+export func evalKirMetaCmp(inout c: LCtx, mv: ModView, inout pos: usize, inout ok: bool): u64 uses { Alloc.Heap } {
+    let v = evalKirMetaOr(inout c, mv, inout pos, inout ok)
+    loop {
+        skipTrivia(mv.toks, inout pos)
+        if pos >= mv.toks.len {
+            break
+        }
+        let op: u8 = 0
+        if tokIs(mv.src, mv.toks, pos, "==") {
+            op = 1
+        } else if tokIs(mv.src, mv.toks, pos, "!=") {
+            op = 2
+        } else if tokIs(mv.src, mv.toks, pos, "<=") {
+            op = 3
+        } else if tokIs(mv.src, mv.toks, pos, ">=") {
+            op = 4
+        } else if tokIs(mv.src, mv.toks, pos, "<") {
+            op = 5
+        } else if tokIs(mv.src, mv.toks, pos, ">") {
+            op = 6
+        }
+        if op == 0 {
+            break
+        }
+        pos += 1
+        const r = evalKirMetaOr(inout c, mv, inout pos, inout ok)
+        if op == 1 {
+            v = if v == r {
+                1
+            } else {
+                0
+            }
+        } else if op == 2 {
+            v = if v != r {
+                1
+            } else {
+                0
+            }
+        } else if op == 3 {
+            v = if v <= r {
+                1
+            } else {
+                0
+            }
+        } else if op == 4 {
+            v = if v >= r {
+                1
+            } else {
+                0
+            }
+        } else if op == 5 {
+            v = if v < r {
+                1
+            } else {
+                0
+            }
+        } else {
+            v = if v > r {
+                1
+            } else {
+                0
+            }
+        }
+    }
+    return v
+}
+
+// Index of the `}` matching the `{` at `open`, or the token count when the
+// braces are unbalanced (the meta fold then fails through `ok`).
+func metaMatchBrace(mv: ModView, open: usize): usize {
+    let depth: i32 = 0
+    let i = open
+    while i < mv.toks.len {
+        if tokIs(mv.src, mv.toks, i, "{") {
+            depth += 1
+        } else if tokIs(mv.src, mv.toks, i, "}") {
+            depth -= 1
+            if depth == 0 {
+                return i
+            }
+        }
+        i += 1
+    }
+    return mv.toks.len
+}
+
+// `if meta <cond> { <expr> } else { <expr> }`, mirroring
+// sema.scan_decl.evalMetaIf: the condition is a comparison chain and only
+// the selected branch is evaluated. `else if` chains fall out naturally.
+// Branches are evaluated in place: the precedence chain stops at the closing
+// brace, so no explicit stop bound is needed.
+export func evalKirMetaIf(inout c: LCtx, mv: ModView, inout pos: usize, inout ok: bool): u64 uses { Alloc.Heap } {
+    pos += 1
+    skipTrivia(mv.toks, inout pos)
+    if pos < mv.toks.len && tokIs(mv.src, mv.toks, pos, "meta") {
+        pos += 1
+    } else {
+        ok = false
+    }
+    skipTrivia(mv.toks, inout pos)
+    const cond = evalKirMetaCmp(inout c, mv, inout pos, inout ok)
+    let open = pos
+    while open < mv.toks.len && !tokIs(mv.src, mv.toks, open, "{") {
+        open += 1
+    }
+    if open >= mv.toks.len {
+        ok = false
+        pos = mv.toks.len
+        return 0
+    }
+    const close = metaMatchBrace(mv, open)
+    let elseStart = mv.toks.len
+    if close < mv.toks.len {
+        let el = close + 1
+        skipTrivia(mv.toks, inout el)
+        if el < mv.toks.len && tokIs(mv.src, mv.toks, el, "else") {
+            let eo = el + 1
+            skipTrivia(mv.toks, inout eo)
+            if eo < mv.toks.len && tokIs(mv.src, mv.toks, eo, "{") {
+                const ec = metaMatchBrace(mv, eo)
+                elseStart = eo + 1
+                pos = if ec < mv.toks.len {
+                    ec + 1
+                } else {
+                    mv.toks.len
+                }
+            } else {
+                elseStart = eo
+                pos = mv.toks.len
+            }
+        } else {
+            pos = close + 1
+        }
+    } else {
+        pos = mv.toks.len
+    }
+    if cond != 0 {
+        let p2 = open + 1
+        skipTrivia(mv.toks, inout p2)
+        return evalKirMetaCmp(inout c, mv, inout p2, inout ok)
+    }
+    if elseStart < mv.toks.len {
+        let p3 = elseStart
+        skipTrivia(mv.toks, inout p3)
+        return evalKirMetaCmp(inout c, mv, inout p3, inout ok)
+    }
+    return 0
+}
+
 export func evalKirMetaUnary(inout c: LCtx, mv: ModView, inout pos: usize, inout ok: bool): u64 uses { Alloc.Heap } {
     skipTrivia(mv.toks, inout pos)
     if pos >= mv.toks.len {
         ok = false
         return 0
     }
+    if tokIs(mv.src, mv.toks, pos, "if") {
+        return evalKirMetaIf(inout c, mv, inout pos, inout ok)
+    }
+    if tokIs(mv.src, mv.toks, pos, "!") {
+        pos += 1
+        const v = evalKirMetaUnary(inout c, mv, inout pos, inout ok)
+        return if v == 0 {
+            1
+        } else {
+            0
+        }
+    }
     if tokIs(mv.src, mv.toks, pos, "-") {
         pos += 1
         const v = evalKirMetaUnary(inout c, mv, inout pos, inout ok)
         return 0 -% v
+    }
+    if tokIs(mv.src, mv.toks, pos, ".") {
+        let d = pos + 1
+        skipTrivia(mv.toks, inout d)
+        if d < mv.toks.len && (mv.toks[d].kind == TokKind.Ident || mv.toks[d].kind == TokKind.Keyword) {
+            const dv = metaVariantOf(tokText(mv.src, mv.toks[d]))
+            pos = d + 1
+            if dv.found {
+                return dv.value.toU64()
+            }
+        }
+        ok = false
+        return 0
     }
     if tokIs(mv.src, mv.toks, pos, "(") {
         pos += 1
@@ -504,7 +680,32 @@ export func evalKirMetaUnary(inout c: LCtx, mv: ModView, inout pos: usize, inout
     if mv.toks[pos].kind == TokKind.Ident || mv.toks[pos].kind == TokKind.Keyword {
         const sym = mv.toks[pos].sym
         const text = tokText(mv.src, mv.toks[pos])
+        if strEq(text, "Target") {
+            let p2 = pos + 1
+            skipTrivia(mv.toks, inout p2)
+            if p2 < mv.toks.len && tokIs(mv.src, mv.toks, p2, ".") {
+                p2 += 1
+                skipTrivia(mv.toks, inout p2)
+                if p2 < mv.toks.len {
+                    const sel = tokText(mv.src, mv.toks[p2])
+                    if strEq(sel, "arch") {
+                        pos = p2 + 1
+                        return c.module.targetArch.toU64()
+                    }
+                    if strEq(sel, "endian") {
+                        pos = p2 + 1
+                        return c.module.targetEndian.toU64()
+                    }
+                }
+            }
+        }
         pos += 1
+        if strEq(text, "true") {
+            return 1
+        }
+        if strEq(text, "false") {
+            return 0
+        }
         const slot = metaFind(c, sym)
         if slot != NO_SLOT {
             return metaLoAt(c, slot)
