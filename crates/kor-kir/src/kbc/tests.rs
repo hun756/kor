@@ -85,6 +85,45 @@ fn kbc_round_trips() {
 }
 
 #[test]
+fn kbc_round_trips_128_bit_scalars() {
+    let mut builder = KirBuilder::new("wide");
+    let i128_ty = builder.ty(KirType::I128);
+    let u128_ty = builder.ty(KirType::U128);
+    let region = builder.begin_region(vec![]).unwrap();
+    let signed = builder.emit_const_int(i128_ty, i128::MIN + 7).unwrap();
+    let unsigned = builder.emit_const_int(u128_ty, i128::MAX).unwrap();
+    builder
+        .finish_region(region, vec![signed, unsigned])
+        .unwrap();
+    let sig = builder.ty_fn_sig(vec![], vec![i128_ty, u128_ty]);
+    let main = builder.begin_lambda("wide", sig, CallingConv::Kor);
+    builder.finish_lambda(main, region);
+    let omega = builder.finish();
+
+    assert_eq!(
+        crate::layout::layout_of(&omega, i128_ty),
+        crate::layout::KirLayout {
+            size: 16,
+            align: 16
+        }
+    );
+    for encoded in [
+        emit_kbc(&omega, u64::MAX).unwrap(),
+        emit_kbc3(&omega, u64::MAX).unwrap(),
+    ] {
+        let decoded = decode_kbc(&encoded).unwrap();
+        assert_eq!(decoded.omega.types.len(), omega.types.len());
+        assert!(
+            crate::verify::verify_module(&decoded.omega, u64::MAX).is_ok(),
+            "128-bit scalars must survive the KBC roundtrip and verify"
+        );
+        let text = crate::text::emit_text(&decoded.omega);
+        assert!(text.contains("i128"));
+        assert!(text.contains("u128"));
+    }
+}
+
+#[test]
 fn kbc_round_trips_array_and_slice_operations() {
     let mut builder = KirBuilder::new("arrays");
     let i32_ty = builder.ty_i32();

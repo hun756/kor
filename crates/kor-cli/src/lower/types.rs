@@ -164,6 +164,8 @@ fn ty_from_name(name: &str) -> Ty {
         "u16" => Ty::U16,
         "u32" => Ty::U32,
         "u64" => Ty::U64,
+        "i128" => Ty::I128,
+        "u128" => Ty::U128,
         "isize" => Ty::Isize,
         "usize" => Ty::Usize,
         "f32" => Ty::F32,
@@ -202,9 +204,8 @@ pub(super) fn monoty_is_place_value(arena: &GlobalTypeArena, ty: &MonoTy) -> boo
 
 /// Maps a mono scalar onto its KIR type.
 ///
-/// 128-bit scalars are a semantic-only feature for now: the KBC type set and
-/// the Cranelift backend have no `i128`/`u128` representation, so lowering
-/// reports an explicit error here instead of truncating to 64 bits.
+/// 128-bit scalars are carried as their own `I128`/`U128` KIR types (16-byte
+/// values, KBC tags 25/26); no path truncates them to 64 bits.
 pub(super) fn kir_scalar_from_mono(
     builder: &mut KirBuilder,
     ty: &MonoTy,
@@ -220,15 +221,12 @@ pub(super) fn kir_scalar_from_mono(
         MonoTy::U16 => KirType::U16,
         MonoTy::U32 => KirType::U32,
         MonoTy::U64 => KirType::U64,
+        MonoTy::I128 => KirType::I128,
+        MonoTy::U128 => KirType::U128,
         MonoTy::Isize => KirType::Isize,
         MonoTy::Usize => KirType::Usize,
         MonoTy::F32 => KirType::F32,
         MonoTy::F64 => KirType::F64,
-        MonoTy::I128 | MonoTy::U128 => {
-            return Err(LowerError::new(
-                "128-bit scalars are not supported by the KIR/KBC type set or the Cranelift backend yet",
-            ));
-        }
         MonoTy::Ptr { .. } | MonoTy::Aggregate(_) | MonoTy::Enum(_) => KirType::U8,
         MonoTy::GenericApp { .. } | MonoTy::Tuple(_) => KirType::I32,
         MonoTy::Array { .. } | MonoTy::Slice { .. } => KirType::I32,
@@ -528,4 +526,25 @@ pub(super) fn mono_size_align(arena: &GlobalTypeArena, ty: &MonoTy) -> (u32, u32
 fn align_up_u32(value: u32, align: u32) -> u32 {
     let align = align.max(1);
     value.saturating_add(align - 1) / align * align
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kor_kir::KirType;
+
+    #[test]
+    fn wide_scalar_annotations_map_to_wide_kir_types() {
+        assert_eq!(ty_from_name("i128"), Ty::I128);
+        assert_eq!(ty_from_name("u128"), Ty::U128);
+        let mut builder = kor_kir::KirBuilder::new("wide");
+        let Ok(signed) = kir_scalar_from_mono(&mut builder, &MonoTy::I128) else {
+            panic!("i128 has a KIR scalar type");
+        };
+        let Ok(unsigned) = kir_scalar_from_mono(&mut builder, &MonoTy::U128) else {
+            panic!("u128 has a KIR scalar type");
+        };
+        assert_eq!(builder.type_at(signed), Some(&KirType::I128));
+        assert_eq!(builder.type_at(unsigned), Some(&KirType::U128));
+    }
 }

@@ -1591,6 +1591,7 @@ impl FunctionLowerer<'_, '_, '_> {
             KirType::I16 | KirType::U16 => 16,
             KirType::I32 | KirType::U32 => 32,
             KirType::I64 | KirType::U64 => 64,
+            KirType::I128 | KirType::U128 => 128,
             KirType::Isize | KirType::Usize => self.pointer_bits,
             _ => 0,
         }

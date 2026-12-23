@@ -5,7 +5,7 @@
 //! the build here instead of silently falling through.
 
 use cranelift_codegen::ir::immediates::{Ieee32, Ieee64};
-use cranelift_codegen::ir::{InstBuilder, Type, Value};
+use cranelift_codegen::ir::{InstBuilder, Type, Value, types};
 use kor_kir::{KirOp, KirType, KirValId};
 
 use crate::CodegenError;
@@ -148,6 +148,17 @@ impl FunctionLowerer<'_, '_, '_> {
         }
     }
 
+    /// Materializes a 128-bit integer constant. Cranelift's `iconst` only
+    /// takes a 64-bit immediate, so the value is built as `iconcat(lo, hi)`.
+    fn const_i128(&mut self, value: i128) -> Value {
+        let lo = self.builder.ins().iconst(types::I64, value as u64 as i64);
+        let hi = self
+            .builder
+            .ins()
+            .iconst(types::I64, (value >> 64) as u64 as i64);
+        self.builder.ins().iconcat(lo, hi)
+    }
+
     fn zero_value(&mut self, ty: &KirType, clif: Type) -> Result<Value, CodegenError> {
         match ty {
             KirType::F32 => Ok(self.builder.ins().f32const(Ieee32::with_bits(0))),
@@ -163,6 +174,7 @@ impl FunctionLowerer<'_, '_, '_> {
             | KirType::U64
             | KirType::Isize
             | KirType::Usize => Ok(self.builder.ins().iconst(clif, 0)),
+            KirType::I128 | KirType::U128 => Ok(self.const_i128(0)),
             KirType::Ptr { .. } => Ok(self.builder.ins().iconst(clif, 0)),
             KirType::Linear(inner) => {
                 let inner_ty = self.omega.types.get(*inner).cloned().ok_or_else(|| {

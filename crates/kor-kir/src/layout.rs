@@ -42,7 +42,7 @@ fn layout_at(omega: &Omega, ty: KirTypeId, depth: u32) -> KirLayout {
         KirType::I64 | KirType::U64 | KirType::Isize | KirType::Usize | KirType::F64 => {
             KirLayout { size: 8, align: 8 }
         }
-        KirType::Simd { .. } => KirLayout {
+        KirType::Simd { .. } | KirType::I128 | KirType::U128 => KirLayout {
             size: 16,
             align: 16,
         },
@@ -64,7 +64,7 @@ fn layout_at(omega: &Omega, ty: KirTypeId, depth: u32) -> KirLayout {
                 align: (*align).max(1),
             }
         }
-        KirType::Linear(inner) => layout_at(omega, *inner, depth + 1),
+        KirType::Linear(inner) | KirType::InteriorMut(inner) => layout_at(omega, *inner, depth + 1),
         KirType::Option(inner) => {
             let inner_layout = layout_at(omega, *inner, depth + 1);
             let align = inner_layout.align.max(1);

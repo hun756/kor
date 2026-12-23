@@ -30,6 +30,10 @@ pub enum KirType {
     U16,
     U32,
     U64,
+    /// 128-bit signed scalar (KBC tag 25, size 16, align 16).
+    I128,
+    /// 128-bit unsigned scalar (KBC tag 26, size 16, align 16).
+    U128,
     Isize,
     Usize,
     F32,
@@ -81,6 +85,14 @@ pub enum KirType {
         elem: KirTypeId,
         lanes: u8,
     },
+    /// `InteriorMut` pointer capability (KBC tag 27). Wraps exactly one
+    /// read-only pointer type, `InteriorMut<ptr.ro<T>>`, and is the only
+    /// sanctioned source for projecting `ptr.ro<T>` to `ptr<T>`: the
+    /// projection must keep the pointee identical and `PtrCast` can never
+    /// manufacture the capability. It is a runtime pointer with the wrapped
+    /// type's representation, produced by the frontend for `@interior_mut`
+    /// owners (an ownership fact L3 cannot verify).
+    InteriorMut(KirTypeId),
 }
 
 impl KirType {

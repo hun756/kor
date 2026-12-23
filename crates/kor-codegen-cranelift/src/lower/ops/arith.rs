@@ -28,7 +28,11 @@ impl FunctionLowerer<'_, '_, '_> {
                 let ty = self.value_type_clif(result)?.ok_or_else(|| {
                     CodegenError::UnsupportedOp("ConstInt result is not a runtime type".into())
                 })?;
-                let value = self.builder.ins().iconst(ty, *value as i64);
+                let value = if ty == types::I128 {
+                    self.const_i128(*value)
+                } else {
+                    self.builder.ins().iconst(ty, *value as i64)
+                };
                 Ok(single_scalar(value))
             }
             KirOp::ConstBool(value) => {
@@ -246,6 +250,11 @@ impl FunctionLowerer<'_, '_, '_> {
         results: &[KirValId],
     ) -> Result<NodeOutcome, CodegenError> {
         let (lhs, ty, clif) = self.operand_type(a)?;
+        if matches!(ty, KirType::I128 | KirType::U128) {
+            return Err(CodegenError::UnsupportedOp(format!(
+                "checked division is not implemented for {ty:?}"
+            )));
+        }
         let rhs = self.eval_operand(b)?;
         let zero = self.zero_value(&ty, clif)?;
         let divided_by_zero = self.builder.ins().icmp(IntCC::Equal, rhs, zero);
@@ -304,6 +313,9 @@ impl FunctionLowerer<'_, '_, '_> {
         clif: Type,
         remainder: bool,
     ) -> Result<Value, CodegenError> {
+        if matches!(ty, KirType::I128 | KirType::U128) {
+            return self.lower_wide_div_exact(lhs, rhs, ty, remainder);
+        }
         let zero_clif = self.builder.ins().iconst(clif, 0);
         let rhs_zero = self.builder.ins().icmp(IntCC::Equal, rhs, zero_clif);
         self.emit_cond_trap(
@@ -346,6 +358,136 @@ impl FunctionLowerer<'_, '_, '_> {
         }
     }
 
+    /// 128-bit signed/unsigned division and remainder. Cranelift's x64
+    /// backend only legalizes `udiv`/`sdiv`/`urem`/`srem` up to 64 bits, so
+    /// the 128-bit case is a shift-subtract long division expressed with the
+    /// I128 ops the backend does support. Division by zero and the signed
+    /// `MIN / -1` overflow trap exactly like the narrow path.
+    fn lower_wide_div_exact(
+        &mut self,
+        lhs: Value,
+        rhs: Value,
+        ty: &KirType,
+        remainder: bool,
+    ) -> Result<Value, CodegenError> {
+        let signed = is_signed(ty);
+        let zero = self.const_i128(0);
+        let rhs_zero = self.builder.ins().icmp(IntCC::Equal, rhs, zero);
+        self.emit_cond_trap(
+            rhs_zero,
+            crate::lower::TRAP_CODE_DIV_ZERO,
+            TrapCode::INTEGER_DIVISION_BY_ZERO,
+        );
+        let (dividend, divisor, lhs_negative, rhs_negative) = if signed {
+            let min = self.const_i128(i128::MIN);
+            let neg_one = self.const_i128(-1);
+            let lhs_min = self.builder.ins().icmp(IntCC::Equal, lhs, min);
+            let rhs_neg_one = self.builder.ins().icmp(IntCC::Equal, rhs, neg_one);
+            let overflow = self.builder.ins().band(lhs_min, rhs_neg_one);
+            self.emit_cond_trap(
+                overflow,
+                crate::lower::TRAP_CODE_OVERFLOW,
+                TrapCode::INTEGER_OVERFLOW,
+            );
+            let lhs_negative = self.builder.ins().icmp(IntCC::SignedLessThan, lhs, zero);
+            let rhs_negative = self.builder.ins().icmp(IntCC::SignedLessThan, rhs, zero);
+            let negated_lhs = self.builder.ins().ineg(lhs);
+            let negated_rhs = self.builder.ins().ineg(rhs);
+            let abs_lhs = self.builder.ins().select(lhs_negative, negated_lhs, lhs);
+            let abs_rhs = self.builder.ins().select(rhs_negative, negated_rhs, rhs);
+            (abs_lhs, abs_rhs, Some(lhs_negative), Some(rhs_negative))
+        } else {
+            (lhs, rhs, None, None)
+        };
+        let (quotient, wide_remainder) = self.lower_u128_divrem(dividend, divisor)?;
+        match (lhs_negative, rhs_negative) {
+            (Some(lhs_negative), Some(rhs_negative)) => {
+                let quotient_negative = self.builder.ins().bxor(lhs_negative, rhs_negative);
+                let negated_quotient = self.builder.ins().ineg(quotient);
+                let signed_quotient =
+                    self.builder
+                        .ins()
+                        .select(quotient_negative, negated_quotient, quotient);
+                let negated_remainder = self.builder.ins().ineg(wide_remainder);
+                let signed_remainder =
+                    self.builder
+                        .ins()
+                        .select(lhs_negative, negated_remainder, wide_remainder);
+                Ok(if remainder {
+                    signed_remainder
+                } else {
+                    signed_quotient
+                })
+            }
+            _ => Ok(if remainder { wide_remainder } else { quotient }),
+        }
+    }
+
+    /// Unsigned 128-bit `(quotient, remainder)` as a 128-iteration
+    /// shift-subtract loop over I128 values.
+    fn lower_u128_divrem(
+        &mut self,
+        dividend: Value,
+        divisor: Value,
+    ) -> Result<(Value, Value), CodegenError> {
+        let header = self.builder.create_block();
+        let exit = self.builder.create_block();
+        self.builder.append_block_param(header, types::I128);
+        self.builder.append_block_param(header, types::I128);
+        self.builder.append_block_param(header, types::I32);
+        self.builder.append_block_param(exit, types::I128);
+        self.builder.append_block_param(exit, types::I128);
+        let zero = self.const_i128(0);
+        let one = self.const_i128(1);
+        let start = self.builder.ins().iconst(types::I32, 127);
+        self.builder.ins().jump(header, &[zero, zero, start]);
+
+        self.builder.switch_to_block(header);
+        let params = self.builder.block_params(header).to_vec();
+        let [quotient, remainder, index] = params[..] else {
+            return Err(CodegenError::UnsupportedOp(
+                "128-bit division loop lost its parameters".into(),
+            ));
+        };
+        let index_wide = self.builder.ins().uextend(types::I128, index);
+        let bit = self.builder.ins().ushr(dividend, index_wide);
+        let bit = self.builder.ins().band(bit, one);
+        let shifted = self.builder.ins().ishl(remainder, one);
+        let trial = self.builder.ins().bor(shifted, bit);
+        let at_least_divisor =
+            self.builder
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThanOrEqual, trial, divisor);
+        let reduced = self.builder.ins().isub(trial, divisor);
+        let next_remainder = self.builder.ins().select(at_least_divisor, reduced, trial);
+        let mask = self.builder.ins().ishl(one, index_wide);
+        let marked = self.builder.ins().bor(quotient, mask);
+        let next_quotient = self
+            .builder
+            .ins()
+            .select(at_least_divisor, marked, quotient);
+        let next_index = self.builder.ins().iadd_imm(index, -1);
+        let done = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::SignedLessThan, next_index, 0);
+        self.builder.ins().brif(
+            done,
+            exit,
+            &[next_quotient, next_remainder],
+            header,
+            &[next_quotient, next_remainder, next_index],
+        );
+        self.builder.switch_to_block(exit);
+        let exit_params = self.builder.block_params(exit).to_vec();
+        let [quotient, remainder] = exit_params[..] else {
+            return Err(CodegenError::UnsupportedOp(
+                "128-bit division loop lost its results".into(),
+            ));
+        };
+        Ok((quotient, remainder))
+    }
+
     fn lower_saturating(
         &mut self,
         lhs: Value,
@@ -354,6 +496,11 @@ impl FunctionLowerer<'_, '_, '_> {
         clif: Type,
         operation: SaturatingOp,
     ) -> Result<Value, CodegenError> {
+        if matches!(ty, KirType::I128 | KirType::U128) {
+            return Err(CodegenError::UnsupportedOp(format!(
+                "saturating arithmetic is not implemented for {ty:?}"
+            )));
+        }
         let bits = self.bits_for_type(ty);
         if bits == 0 {
             return Err(CodegenError::UnsupportedOp(format!(
@@ -398,6 +545,11 @@ impl FunctionLowerer<'_, '_, '_> {
         ty: &KirType,
         clif: Type,
     ) -> Result<Value, CodegenError> {
+        if matches!(ty, KirType::I128 | KirType::U128) {
+            return Err(CodegenError::UnsupportedOp(format!(
+                "saturating multiplication is not implemented for {ty:?}"
+            )));
+        }
         let bits = self.bits_for_type(ty);
         if bits == 0 {
             return Err(unsupported_integer_op("MulSat", ty));
@@ -496,11 +648,17 @@ impl FunctionLowerer<'_, '_, '_> {
         } else {
             rhs
         };
-        let width = i64::from(clif.bits());
-        let out_of_range =
+        let width = clif.bits();
+        let out_of_range = if clif == types::I128 {
+            let width = self.const_i128(i128::from(width));
             self.builder
                 .ins()
-                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, rhs, width);
+                .icmp(IntCC::UnsignedGreaterThanOrEqual, rhs, width)
+        } else {
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, rhs, i64::from(width))
+        };
         self.emit_cond_trap(
             out_of_range,
             crate::lower::TRAP_CODE_OVERFLOW,
@@ -589,14 +747,14 @@ impl FunctionLowerer<'_, '_, '_> {
 pub(super) fn is_signed(ty: &KirType) -> bool {
     matches!(
         ty,
-        KirType::I8 | KirType::I16 | KirType::I32 | KirType::I64 | KirType::Isize
+        KirType::I8 | KirType::I16 | KirType::I32 | KirType::I64 | KirType::I128 | KirType::Isize
     )
 }
 
 pub(super) fn is_unsigned(ty: &KirType) -> bool {
     matches!(
         ty,
-        KirType::U8 | KirType::U16 | KirType::U32 | KirType::U64 | KirType::Usize
+        KirType::U8 | KirType::U16 | KirType::U32 | KirType::U64 | KirType::U128 | KirType::Usize
     )
 }
 

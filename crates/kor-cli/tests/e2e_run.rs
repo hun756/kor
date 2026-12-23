@@ -3051,3 +3051,25 @@ fn formats_kor1_and_0_0_2_corpus_idempotently_and_renders_spans() {
     let _ = std::fs::remove_dir_all(&scratch);
     let _ = std::fs::remove_file(&exe);
 }
+
+#[test]
+fn runs_128_bit_scalars_through_the_stage0_pipeline() {
+    let path = std::env::temp_dir().join(format!("kor-e2e-wide-{}.kr", std::process::id()));
+    std::fs::write(
+        &path,
+        "module demo.wide\n\nexport func main(): i32 {\n  let a: u128 = 170141183460469231731687303715884105727\n  let b: u128 = 12345678901234567890\n  let q = a / b\n  let r = a % b\n  let mixed = (q << 4) | r\n  return mixed.toI32()\n}\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(&path)
+        .arg("--stage0")
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("result = -839909443"),
+        "{output:?}"
+    );
+}

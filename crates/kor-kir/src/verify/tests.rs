@@ -180,6 +180,139 @@ fn rejects_read_only_to_mutable_pointer_coercion() {
     );
 }
 
+struct PointerShape {
+    capability: bool,
+    mutable: bool,
+    pointee: crate::types::KirType,
+}
+
+fn shape(capability: bool, mutable: bool, pointee: crate::types::KirType) -> PointerShape {
+    PointerShape {
+        capability,
+        mutable,
+        pointee,
+    }
+}
+
+fn shaped_pointer(builder: &mut KirBuilder, shape: &PointerShape) -> crate::types::KirTypeId {
+    let pointee = builder.ty(shape.pointee.clone());
+    let pointer = builder.ty(crate::types::KirType::Ptr {
+        pointee,
+        mutable: shape.mutable,
+    });
+    if shape.capability {
+        builder.ty(crate::types::KirType::InteriorMut(pointer))
+    } else {
+        pointer
+    }
+}
+
+fn ptr_cast_module(source: PointerShape, destination: PointerShape) -> Omega {
+    let mut builder = KirBuilder::new("ptr-cast");
+    let source_ty = shaped_pointer(&mut builder, &source);
+    let destination_ty = shaped_pointer(&mut builder, &destination);
+    let value = builder.alloc_value(source_ty);
+    let region = builder.begin_region(vec![value]).unwrap();
+    let cast = builder
+        .emit_op(
+            KirOp::PtrCast {
+                ptr: value,
+                dst_ptr_ty: destination_ty,
+            },
+            vec![destination_ty],
+        )
+        .unwrap()[0];
+    builder.finish_region(region, vec![cast]).unwrap();
+    let sig = builder.ty_fn_sig(vec![source_ty], vec![destination_ty]);
+    let main = builder.begin_lambda("main", sig, CallingConv::Kor);
+    builder.finish_lambda(main, region);
+    builder.finish()
+}
+
+#[test]
+fn interior_mut_projection_verifies_and_roundtrips_through_kbc() {
+    use crate::types::KirType;
+    let omega = ptr_cast_module(
+        shape(true, false, KirType::I32),
+        shape(false, true, KirType::I32),
+    );
+    assert!(verify_module(&omega, u64::MAX).is_ok());
+    for bytes in [
+        crate::kbc::emit_kbc(&omega, u64::MAX).unwrap(),
+        crate::kbc::emit_kbc3(&omega, u64::MAX).unwrap(),
+    ] {
+        let decoded = crate::kbc::decode_kbc(&bytes).unwrap();
+        assert!(verify_module(&decoded.omega, u64::MAX).is_ok());
+        assert!(crate::text::emit_text(&decoded.omega).contains("interior_mut"));
+    }
+}
+
+#[test]
+fn interior_mut_projection_cannot_change_the_pointee() {
+    use crate::types::KirType;
+    let errors = verify_module(
+        &ptr_cast_module(
+            shape(true, false, KirType::I32),
+            shape(false, true, KirType::U32),
+        ),
+        u64::MAX,
+    )
+    .unwrap_err();
+    assert!(errors.iter().any(|error| {
+        error.code == DiagCode::KirPortTypeMismatch
+            && error.message.contains("keep the pointee type identical")
+    }));
+}
+
+#[test]
+fn plain_pointer_cast_cannot_manufacture_interior_mut() {
+    use crate::types::KirType;
+    let errors = verify_module(
+        &ptr_cast_module(
+            shape(false, false, KirType::I32),
+            shape(true, false, KirType::I32),
+        ),
+        u64::MAX,
+    )
+    .unwrap_err();
+    assert!(errors.iter().any(|error| {
+        error.code == DiagCode::KirPortTypeMismatch
+            && error.message.contains("manufacture an InteriorMut")
+    }));
+}
+
+#[test]
+fn interior_mut_must_wrap_a_read_only_pointer() {
+    use crate::types::KirType;
+    let errors = verify_module(
+        &ptr_cast_module(
+            shape(true, true, KirType::I32),
+            shape(false, true, KirType::I32),
+        ),
+        u64::MAX,
+    )
+    .unwrap_err();
+    assert!(errors.iter().any(|error| {
+        error.code == DiagCode::KirPortTypeMismatch && error.message.contains("read-only pointer")
+    }));
+}
+
+#[test]
+fn plain_read_only_pointer_still_cannot_gain_mutability() {
+    use crate::types::KirType;
+    let errors = verify_module(
+        &ptr_cast_module(
+            shape(false, false, KirType::I32),
+            shape(false, true, KirType::I32),
+        ),
+        u64::MAX,
+    )
+    .unwrap_err();
+    assert!(errors.iter().any(|error| {
+        error.code == DiagCode::KirPortTypeMismatch && error.message.contains("exclusive pointer")
+    }));
+}
+
 fn extern_pointer_module(pass_read_only_to_mutable: bool) -> Omega {
     let mut builder = KirBuilder::new("extern-ptr-ro");
     let i32_ty = builder.ty_i32();
@@ -883,4 +1016,67 @@ fn atomic_verifier_rejects_illegal_orderings_and_unsupported_widths() {
             error.code == DiagCode::KirPortTypeMismatch && error.message.contains("AtomicLoad")
         }));
     }
+    for wide in [KirType::I128, KirType::U128] {
+        for probe in [AtomicProbe::Load, AtomicProbe::Store, AtomicProbe::Rmw] {
+            let errors =
+                verify_module(&atomic_probe_module(wide.clone(), probe, 0), u64::MAX).unwrap_err();
+            assert!(
+                errors.iter().any(|error| {
+                    error.code == DiagCode::KirPortTypeMismatch && error.message.contains("128-bit")
+                }),
+                "128-bit atomics must be rejected honestly for {wide:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn accepts_128_bit_integer_arithmetic() {
+    use crate::types::KirType;
+    let mut builder = KirBuilder::new("wide-arith");
+    let i128_ty = builder.ty(KirType::I128);
+    let u128_ty = builder.ty(KirType::U128);
+    let bool_ty = builder.ty_bool();
+    let a = builder.alloc_value(i128_ty);
+    let b = builder.alloc_value(i128_ty);
+    let c = builder.alloc_value(u128_ty);
+    let region = builder.begin_region(vec![a, b, c]).unwrap();
+    let constant = builder.emit_const_int(i128_ty, -7).unwrap();
+    let sum = builder
+        .emit_op(KirOp::AddWrap(a, b), vec![i128_ty])
+        .unwrap()[0];
+    let diff = builder
+        .emit_op(KirOp::SubWrap(sum, constant), vec![i128_ty])
+        .unwrap()[0];
+    let product = builder
+        .emit_op(KirOp::MulWrap(sum, diff), vec![i128_ty])
+        .unwrap()[0];
+    let quotient = builder
+        .emit_op(KirOp::DivExact(product, b), vec![i128_ty])
+        .unwrap()[0];
+    let remainder = builder
+        .emit_op(KirOp::RemExact(product, b), vec![i128_ty])
+        .unwrap()[0];
+    let shifted = builder
+        .emit_op(KirOp::ShlExact(quotient, b), vec![i128_ty])
+        .unwrap()[0];
+    let compared = builder
+        .emit_op(KirOp::CmpSlt(shifted, remainder), vec![bool_ty])
+        .unwrap()[0];
+    let casted = builder
+        .emit_op(
+            KirOp::IntCast {
+                val: c,
+                dst_ty: i128_ty,
+            },
+            vec![i128_ty],
+        )
+        .unwrap()[0];
+    builder
+        .finish_region(region, vec![compared, casted])
+        .unwrap();
+    let sig = builder.ty_fn_sig(vec![i128_ty, i128_ty, u128_ty], vec![bool_ty, i128_ty]);
+    let main = builder.begin_lambda("main", sig, CallingConv::Kor);
+    builder.finish_lambda(main, region);
+    assert!(verify_module(&builder.finish(), u64::MAX).is_ok());
 }

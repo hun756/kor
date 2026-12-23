@@ -24,6 +24,7 @@ import kir.ctx_eval {
     RS_SRET,
     RS_VALUE,
     boolOf,
+    cloEnvTyOf,
     cloLambdaOf
 }
 import kir.ctx {
@@ -35,11 +36,13 @@ import kir.ctx {
 import kir.ctx_types { i32Of, pointeeOf }
 import kir.ctx_lookup {
     isForwardImplItem,
+    setCloEnvTy,
     setCloLambda,
     setItemPlan,
     setItemRet,
     voidOf
 }
+import kir.mono { NONE_MONO }
 import kir.emit { addLambda, addLambdaHinted, internPtr }
 import kir.emit_inst { allocVal, endRegion }
 import kir.emit_ops { beginRegion }
@@ -465,11 +468,12 @@ export func declareFieldDefaultGetter(
     return addLambda(inout m, gname, sig, root)
 }
 
-func declareClosureLambda(
+export func declareClosureLambda(
     inout m: KirModule,
     inout c: LCtx,
     inout interner: Interner,
-    cloId: u32
+    cloId: u32,
+    nameSuffix: u32
 ): u32 uses { Alloc.Heap } {
     let idx = cloId.toUsize()
     if idx >= c.poly.cloRetTy.len {
@@ -558,12 +562,55 @@ func declareClosureLambda(
     rs.pushSmall(retTy)
     rs.pushSmall(c.types.kState)
     let sig = internFnSig(inout m, ps.asSlice(), rs.asSlice())
-    let gname = c.poly.cloNameSym[idx]
+    let gname = if nameSuffix == 0 {
+        c.poly.cloNameSym[idx]
+    } else {
+        monoDefaultGetterName(inout interner, c.poly.cloNameSym[idx], nameSuffix)
+    }
     let root = beginRegion(inout m, inout c, vals.asSlice())
     endRegion(inout c)
     let lam = addLambda(inout m, gname, sig, root)
     setCloLambda(inout c, cloId, lam)
     return lam
+}
+
+// A closure inside a monomorphized body cannot keep the lambda declared in
+// the generic pass: its parameter, capture and return types still mention the
+// type parameters. Rebuild the lambda under the active substitution and
+// record it per (closure, mono method). lowerOneMonoMethod drains the bodies
+// once the enclosing body is complete, because lowerClosureBody installs its
+// own frame.
+export func ensureMonoClosure(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    cloId: u32
+): u32 uses { Alloc.Heap } {
+    const mono = c.types.mono.curMonoIdx
+    if mono == NONE_MONO || c.types.activeSubst.len() == 0 {
+        return NO_VAL
+    }
+    for i in 0..c.poly.cloMonoClo.len() {
+        if c.poly.cloMonoClo.asSlice()[i] == cloId && c.poly.cloMonoAt.asSlice()[i] == mono {
+            const lamI = c.poly.cloMonoLam.asSlice()[i]
+            const envI = c.poly.cloMonoEnv.asSlice()[i]
+            setCloLambda(inout c, cloId, lamI)
+            setCloEnvTy(inout c, cloId, envI)
+            return i.toU32()
+        }
+    }
+    // envStructTyOf memoizes per closure; drop the generic type so the
+    // substituted capture types build a fresh env struct.
+    setCloEnvTy(inout c, cloId, NO_TY)
+    const lam = declareClosureLambda(inout m, inout c, inout interner, cloId, mono +% 1)
+    if lam == NO_VAL {
+        return NO_VAL
+    }
+    c.poly.cloMonoClo.push(cloId)
+    c.poly.cloMonoAt.push(mono)
+    c.poly.cloMonoLam.push(lam)
+    c.poly.cloMonoEnv.push(cloEnvTyOf(c, cloId))
+    return (c.poly.cloMonoClo.len() - 1).toU32()
 }
 
 export func registerClosureSignatures(
@@ -573,7 +620,7 @@ export func registerClosureSignatures(
 ) uses { Alloc.Heap } {
     for ci in 0..c.poly.cloModIdx.len {
         if cloLambdaOf(c, ci.toU32()) == NO_VAL {
-            let _ = declareClosureLambda(inout m, inout c, inout interner, ci.toU32())
+            let _ = declareClosureLambda(inout m, inout c, inout interner, ci.toU32(), 0)
         }
     }
 }

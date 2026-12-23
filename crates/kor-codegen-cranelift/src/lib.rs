@@ -183,6 +183,14 @@ fn host_isa_for_module(
     flags
         .set("is_pic", if is_pic { "true" } else { "false" })
         .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
+    // 128-bit scalars appear in signatures as one I128 value. Without the
+    // LLVM ABI extensions Cranelift's x64 ABI panics on any I128 argument or
+    // return; with them it splits the value into two I64 registers, which is
+    // exactly the SysV `__int128` convention and a well-defined KOR
+    // convention on Windows (where the MS C ABI passes it indirectly).
+    flags
+        .set("enable_llvm_abi_extensions", "true")
+        .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
     if preserve_frame_pointers {
         flags
             .set("preserve_frame_pointers", "true")

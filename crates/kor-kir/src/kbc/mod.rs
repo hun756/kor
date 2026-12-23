@@ -816,9 +816,9 @@ fn validate_omega_refs(omega: &Omega) -> Result<(), KbcError> {
     }
     for (_, ty) in omega.types.iter() {
         let valid = match ty {
-            KirType::Ptr { pointee, .. } | KirType::Linear(pointee) => {
-                (pointee.raw_u32() as usize) < type_len
-            }
+            KirType::Ptr { pointee, .. }
+            | KirType::Linear(pointee)
+            | KirType::InteriorMut(pointee) => (pointee.raw_u32() as usize) < type_len,
             KirType::Struct { fields, .. } => {
                 fields.iter().all(|id| (id.raw_u32() as usize) < type_len)
             }

@@ -433,18 +433,11 @@ struct NumberScan {
 
 fn scan_number(text: &str) -> NumberScan {
     if text.starts_with("0x") || text.starts_with("0b") || text.starts_with("0o") {
-        let mut length = 2;
-        while length < text.len() {
-            let Some(character) = text[length..].chars().next() else {
-                break;
-            };
-            if character == '_' || is_radix_digit(character, &text[..2]) {
-                length += 1;
-            } else {
-                break;
-            }
-        }
-        if length == 2 {
+        let prefix = &text[..2];
+        let (body, digits_valid) =
+            scan_digits(&text[2..], |character| is_radix_digit(character, prefix));
+        let mut length = 2 + body;
+        if body == 0 {
             return NumberScan {
                 length,
                 kind: SyntaxKind::ErrorToken,
@@ -456,7 +449,7 @@ fn scan_number(text: &str) -> NumberScan {
             character.is_ascii_alphanumeric() || character == '_'
         });
         let suffix = &text[suffix_start..length];
-        let valid = suffix.is_empty() || INT_SUFFIXES.contains(&suffix);
+        let valid = digits_valid && (suffix.is_empty() || INT_SUFFIXES.contains(&suffix));
         return NumberScan {
             length,
             kind: if valid {
@@ -468,9 +461,8 @@ fn scan_number(text: &str) -> NumberScan {
         };
     }
 
-    let mut length = consume_while(text, |character| {
-        character.is_ascii_digit() || character == '_'
-    });
+    let (integer_digits, mut valid) = scan_digits(text, |character| character.is_ascii_digit());
+    let mut length = integer_digits;
     let mut has_float = false;
 
     if length < text.len()
@@ -481,9 +473,10 @@ fn scan_number(text: &str) -> NumberScan {
             .is_some_and(u8::is_ascii_digit)
     {
         length += 1;
-        length += consume_while(&text[length..], |character| {
-            character.is_ascii_digit() || character == '_'
-        });
+        let (fraction_digits, fraction_valid) =
+            scan_digits(&text[length..], |character| character.is_ascii_digit());
+        length += fraction_digits;
+        valid &= fraction_valid;
         has_float = true;
     }
 
@@ -498,8 +491,8 @@ fn scan_number(text: &str) -> NumberScan {
         {
             exponent_length += 1;
         }
-        let digits = consume_while(&text[exponent_length..], |character| {
-            character.is_ascii_digit() || character == '_'
+        let (digits, digits_valid) = scan_digits(&text[exponent_length..], |character| {
+            character.is_ascii_digit()
         });
         if digits == 0 {
             length = exponent_length;
@@ -510,6 +503,7 @@ fn scan_number(text: &str) -> NumberScan {
             };
         }
         length = exponent_length + digits;
+        valid &= digits_valid;
         has_float = true;
     }
 
@@ -519,11 +513,12 @@ fn scan_number(text: &str) -> NumberScan {
     });
     let suffix = &text[suffix_start..length];
     has_float |= matches!(suffix, "f16" | "bf16" | "f32" | "f64");
-    let valid = if has_float {
-        suffix.is_empty() || matches!(suffix, "f16" | "bf16" | "f32" | "f64")
-    } else {
-        suffix.is_empty() || INT_SUFFIXES.contains(&suffix)
-    };
+    let valid = valid
+        && if has_float {
+            suffix.is_empty() || matches!(suffix, "f16" | "bf16" | "f32" | "f64")
+        } else {
+            suffix.is_empty() || INT_SUFFIXES.contains(&suffix)
+        };
     let kind = if !valid {
         SyntaxKind::ErrorToken
     } else if has_float {
@@ -536,6 +531,36 @@ fn scan_number(text: &str) -> NumberScan {
         kind,
         valid,
     }
+}
+
+/// Consumes digits plus `_` separators and reports whether the run is well
+/// formed: at least one digit, and every separator sits between two digits
+/// (no leading, trailing or doubled `_`). The token text is kept verbatim so
+/// the lossless CST invariant still holds for malformed input.
+fn scan_digits(text: &str, is_digit: impl Fn(char) -> bool) -> (usize, bool) {
+    let mut length = 0usize;
+    let mut saw_digit = false;
+    let mut separator_pending = false;
+    let mut valid = true;
+    for character in text.chars() {
+        if is_digit(character) {
+            saw_digit = true;
+            separator_pending = false;
+            length += character.len_utf8();
+        } else if character == '_' {
+            if !saw_digit || separator_pending {
+                valid = false;
+            }
+            separator_pending = true;
+            length += 1;
+        } else {
+            break;
+        }
+    }
+    if separator_pending {
+        valid = false;
+    }
+    (length, valid && saw_digit)
 }
 
 fn scan_malformed_number_tail(text: &str, mut length: usize) -> usize {
@@ -712,6 +737,54 @@ mod tests {
                 SyntaxKind::Eof,
             ]
         );
+    }
+
+    #[test]
+    fn lexes_numeric_digit_separators() {
+        assert_eq!(
+            significant_kinds(
+                "1_000_000 0xFFFF_FFFF_FFFF_FFFF 0b1010_0101 0o7_5_5 1_000.5_25 1_0e1_0 0xFF_FFu64"
+            ),
+            vec![
+                SyntaxKind::IntNumber,
+                SyntaxKind::IntNumber,
+                SyntaxKind::IntNumber,
+                SyntaxKind::IntNumber,
+                SyntaxKind::FloatNumber,
+                SyntaxKind::FloatNumber,
+                SyntaxKind::IntNumber,
+                SyntaxKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn digit_separators_keep_the_token_text_verbatim() {
+        let source = "1_000_000 0xFFFF_FFFF_FFFF_FFFF 1_000.5_25";
+        let mut diagnostics = DiagnosticBag::default();
+        let tokens = lex(source, FileId(0), &mut diagnostics);
+        let rebuilt: String = tokens.iter().map(|token| token.text).collect();
+        assert_eq!(rebuilt, source);
+        assert!(tokens.iter().any(|token| token.text == "1_000.5_25"));
+    }
+
+    #[test]
+    fn rejects_misplaced_digit_separators() {
+        for source in [
+            "1_", "1__0", "0x_FF", "0xFF_", "0b_1", "0o7_", "1_e5", "1e_3", "1e3_", "1_.5",
+        ] {
+            let mut diagnostics = DiagnosticBag::default();
+            let tokens = lex(source, FileId(0), &mut diagnostics);
+            assert_eq!(
+                tokens[0].kind,
+                SyntaxKind::ErrorToken,
+                "expected an error token for {source:?}"
+            );
+            assert!(
+                diagnostics.has_errors(),
+                "expected a diagnostic for {source:?}"
+            );
+        }
     }
 
     #[test]
