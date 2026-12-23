@@ -398,8 +398,8 @@ fn kor1_actively_dogfoods_wave1_collections_and_rfc0005_features() {
     assert!(mono.contains("typeIndex: FlatMap<u64, u32>"));
     assert!(mono.contains("methodIndex: FlatMap<u64, u32>"));
     assert!(mono.contains("kirTypeIndex: FlatMap<u32, u32>"));
-    let ctrl03 = std::fs::read_to_string(root.join("kor1/kir/ctrl_03.kr")).unwrap();
-    assert!(ctrl03.contains("SmallList<u32, 8>"));
+    let ctrl_derive = std::fs::read_to_string(root.join("kor1/kir/ctrl_derive.kr")).unwrap();
+    assert!(ctrl_derive.contains("SmallList<u32, 8>"));
     let interner = std::fs::read_to_string(root.join("kor1/std/interner.kr")).unwrap();
     assert!(interner.contains("FlatMap<u64, u32>"));
     assert!(interner.contains("withCapacity(cap: 64)"));
