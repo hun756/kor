@@ -1,5 +1,8 @@
 module sema.check_extra
 
+// Pass 2.5: resolve TypeRef specs into the TyPool (aliases, generics,
+// refinements, defaults) and validate the declarations that feed them.
+
 import hir.types { FN_SELF_SIG, FN_THREAD_LOCAL, LAYOUT_PACKED }
 import sema.diag { DiagKind, SemaDiag }
 import sema.model {
@@ -327,185 +330,27 @@ func resolveTypeRefSpecCtx(
         return prog.pool.internTuple(tmembers.asSlice())
     }
     if spec.baseSym == ERR_UNION_SYM {
-        let members = List<TyId>.withCapacity(spec.argCount)
-        defer {
-            (move members).free()
-        }
-        let genMembers = List<TyId>.withCapacity(spec.argCount)
-        defer {
-            (move genMembers).free()
-        }
-        for aiU in 0..spec.argCount {
-            const childIdxU = prog.typeArgSpecs.asSlice()[spec.argStart + aiU].toUsize()
-            if childIdxU >= prog.typeSpecs.len() {
-                continue
-            }
-            const childSpecU = prog.typeSpecs.asSlice()[childIdxU]
-            const termU = resolveTypeRefSpecCtx(
-                inout prog,
-                modIdx,
-                childSpecU,
-                ownerGenericStart,
-                ownerGenericCount,
-                itemGenericStart,
-                itemGenericCount,
-                ctxItem, inout interner
-            )
-            if termU == TY_NONE || termU == TY_UNKNOWN || termU == TY_VOID {
-                continue
-            }
-            const kindU = prog.pool.get(termU).kind
-            if kindU == .ErrorUnion {
-                const un = prog.pool.errorUnionLen(termU)
-                for ui in 0..un {
-                    const subU = prog.pool.errorUnionAt(termU, ui)
-                    if subU == TY_NONE || subU == TY_UNKNOWN || subU == TY_VOID {
-                        continue
-                    }
-                    if prog.pool.get(subU).kind == .TypeParam {
-                        genMembers.push(subU)
-                    } else {
-                        members.push(subU)
-                    }
-                }
-            } else if kindU == .TypeParam {
-                genMembers.push(termU)
-            } else {
-                members.push(termU)
-            }
-        }
-        const totalU = members.len() + genMembers.len()
-        if totalU == 0 {
-            return TY_NONE
-        }
-        if totalU >= 2 {
-            for mi in 0..members.len() {
-                const mt = members.asSlice()[mi]
-                if prog.pool.get(mt).kind == .Enum && enumHasPayloadField(prog, mt) {
-                    const enumItemU = prog.pool.get(mt).data
-                    let subjU: u32 = 0
-                    let tokU: usize = 0
-                    if enumItemU.toUsize() < prog.items.len() {
-                        const eit = prog.items.asSlice()[enumItemU.toUsize()]
-                        subjU = eit.nameSym
-                        tokU = eit.tokStart
-                    }
-                    const modSymU = if modIdx.toUsize() < prog.modules.len() {
-                        prog.modules.asSlice()[modIdx.toUsize()].modSym
-                    } else {
-                        0
-                    }
-                    pushDeferredDiag(inout prog, .TypeMismatch, modSymU, subjU, tokU)
-                }
-            }
-        }
-        let allTerms = List<TyId>.withCapacity(totalU)
-        defer {
-            (move allTerms).free()
-        }
-        for mi in 0..members.len() {
-            allTerms.push(members.asSlice()[mi])
-        }
-        for gi in 0..genMembers.len() {
-            allTerms.push(genMembers.asSlice()[gi])
-        }
-        return prog.pool.internErrorUnion(allTerms.asSlice())
+        return resolveErrUnionSpec(
+            inout prog,
+            modIdx,
+            spec,
+            ownerGenericStart,
+            ownerGenericCount,
+            itemGenericStart,
+            itemGenericCount,
+            ctxItem, inout interner
+        )
     }
     if spec.isFn {
-        let fargs = List<TyId>.withCapacity(spec.argCount)
-        defer {
-            (move fargs).free()
-        }
-        for ai in 0..spec.argCount {
-            let childIdx = prog.typeArgSpecs.asSlice()[spec.argStart + ai].toUsize()
-            let childSpec = prog.typeSpecs.asSlice()[childIdx]
-            fargs.push(resolveTypeRefSpecCtx(
-                inout prog,
-                modIdx,
-                childSpec,
-                ownerGenericStart,
-                ownerGenericCount,
-                itemGenericStart,
-                itemGenericCount,
-                ctxItem, inout interner
-                ))
-        }
-        let fret: TyId = TY_VOID
-        if spec.fnRetSpec != 0xFFFFFFFF && spec.fnRetSpec.toUsize() < prog.typeSpecs.len() {
-            let retSpec = prog.typeSpecs.asSlice()[spec.fnRetSpec.toUsize()]
-            fret = resolveTypeRefSpecCtx(
-                inout prog,
-                modIdx,
-                retSpec,
-                ownerGenericStart,
-                ownerGenericCount,
-                itemGenericStart,
-                itemGenericCount,
-                ctxItem, inout interner
-            )
-        }
-        let ferr: TyId = TY_NONE
-        if spec.fnErrSpec != 0xFFFFFFFF && spec.fnErrSpec.toUsize() < prog.typeSpecs.len() {
-            let errSpec = prog.typeSpecs.asSlice()[spec.fnErrSpec.toUsize()]
-            const ety = resolveTypeRefSpecCtx(
-                inout prog,
-                modIdx,
-                errSpec,
-                ownerGenericStart,
-                ownerGenericCount,
-                itemGenericStart,
-                itemGenericCount,
-                ctxItem, inout interner
-            )
-            if ety != TY_NONE && ety != TY_UNKNOWN {
-                ferr = ety
-            }
-        }
-        let usesMask: u64 = spec.fnUsesMask
-        for ui in 0..spec.fnUsesSymCount {
-            const sIdx = spec.fnUsesSymStart + ui
-            if sIdx < prog.fnFxSymA.len() && sIdx < prog.fnFxSymB.len() {
-                const rU = resolveFnFxAtom(
-                    inout interner,
-                    prog,
-                    prog.fnFxSymA.asSlice()[sIdx],
-                    prog.fnFxSymB.asSlice()[sIdx],
-                    ownerGenericStart,
-                    ownerGenericCount,
-                    itemGenericStart,
-                    itemGenericCount
-                )
-                usesMask = usesMask | rU.eff
-            }
-        }
-        let forbMask: u64 = spec.fnForbidsMask
-        let forbProp: u32 = spec.fnForbidsProp
-        for fi in 0..spec.fnForbidsSymCount {
-            const fIdx = spec.fnForbidsSymStart + fi
-            if fIdx < prog.fnFxSymA.len() && fIdx < prog.fnFxSymB.len() {
-                const rF = resolveFnFxAtom(
-                    inout interner,
-                    prog,
-                    prog.fnFxSymA.asSlice()[fIdx],
-                    prog.fnFxSymB.asSlice()[fIdx],
-                    ownerGenericStart,
-                    ownerGenericCount,
-                    itemGenericStart,
-                    itemGenericCount
-                )
-                forbMask = forbMask | rF.eff
-                forbProp = forbProp | rF.propBits
-            }
-        }
-        return prog.pool.internFnType(
-            fargs.asSlice(),
-            spec.fnParamModes,
-            fret,
-            0,
-            ferr,
-            usesMask,
-            forbMask,
-            forbProp
+        return resolveFnSpec(
+            inout prog,
+            modIdx,
+            spec,
+            ownerGenericStart,
+            ownerGenericCount,
+            itemGenericStart,
+            itemGenericCount,
+            ctxItem, inout interner
         )
     }
     if spec.isPoly {
@@ -1001,6 +846,214 @@ func resolveTypeRefSpecCtx(
         base = prog.pool.intern(wrappedTy(.Option, base, 0, false))
     }
     return base
+}
+
+// Error-union member list (`A ! B`): flattens nested unions, keeps generic
+// terms last and rejects payload enums in a multi-term union.
+func resolveErrUnionSpec(
+    inout prog: SemaProgram,
+    modIdx: u32,
+    spec: TypeRefSpec,
+    ownerGenericStart: usize,
+    ownerGenericCount: usize,
+    itemGenericStart: usize,
+    itemGenericCount: usize,
+    ctxItem: u32,
+    inout interner: Interner
+): TyId uses { Alloc.Heap } {
+    let members = List<TyId>.withCapacity(spec.argCount)
+    defer {
+        (move members).free()
+    }
+    let genMembers = List<TyId>.withCapacity(spec.argCount)
+    defer {
+        (move genMembers).free()
+    }
+    for aiU in 0..spec.argCount {
+        const childIdxU = prog.typeArgSpecs.asSlice()[spec.argStart + aiU].toUsize()
+        if childIdxU >= prog.typeSpecs.len() {
+            continue
+        }
+        const childSpecU = prog.typeSpecs.asSlice()[childIdxU]
+        const termU = resolveTypeRefSpecCtx(
+            inout prog,
+            modIdx,
+            childSpecU,
+            ownerGenericStart,
+            ownerGenericCount,
+            itemGenericStart,
+            itemGenericCount,
+            ctxItem, inout interner
+        )
+        if termU == TY_NONE || termU == TY_UNKNOWN || termU == TY_VOID {
+            continue
+        }
+        const kindU = prog.pool.get(termU).kind
+        if kindU == .ErrorUnion {
+            const un = prog.pool.errorUnionLen(termU)
+            for ui in 0..un {
+                const subU = prog.pool.errorUnionAt(termU, ui)
+                if subU == TY_NONE || subU == TY_UNKNOWN || subU == TY_VOID {
+                    continue
+                }
+                if prog.pool.get(subU).kind == .TypeParam {
+                    genMembers.push(subU)
+                } else {
+                    members.push(subU)
+                }
+            }
+        } else if kindU == .TypeParam {
+            genMembers.push(termU)
+        } else {
+            members.push(termU)
+        }
+    }
+    const totalU = members.len() + genMembers.len()
+    if totalU == 0 {
+        return TY_NONE
+    }
+    if totalU >= 2 {
+        for mi in 0..members.len() {
+            const mt = members.asSlice()[mi]
+            if prog.pool.get(mt).kind == .Enum && enumHasPayloadField(prog, mt) {
+                const enumItemU = prog.pool.get(mt).data
+                let subjU: u32 = 0
+                let tokU: usize = 0
+                if enumItemU.toUsize() < prog.items.len() {
+                    const eit = prog.items.asSlice()[enumItemU.toUsize()]
+                    subjU = eit.nameSym
+                    tokU = eit.tokStart
+                }
+                const modSymU = if modIdx.toUsize() < prog.modules.len() {
+                    prog.modules.asSlice()[modIdx.toUsize()].modSym
+                } else {
+                    0
+                }
+                pushDeferredDiag(inout prog, .TypeMismatch, modSymU, subjU, tokU)
+            }
+        }
+    }
+    let allTerms = List<TyId>.withCapacity(totalU)
+    defer {
+        (move allTerms).free()
+    }
+    for mi in 0..members.len() {
+        allTerms.push(members.asSlice()[mi])
+    }
+    for gi in 0..genMembers.len() {
+        allTerms.push(genMembers.asSlice()[gi])
+    }
+    return prog.pool.internErrorUnion(allTerms.asSlice())
+}
+
+// Function-type spec (`fn(A, B): R ! E uses ...`): resolves parameters,
+// result, error set and the effect/forbids symbol tables.
+func resolveFnSpec(
+    inout prog: SemaProgram,
+    modIdx: u32,
+    spec: TypeRefSpec,
+    ownerGenericStart: usize,
+    ownerGenericCount: usize,
+    itemGenericStart: usize,
+    itemGenericCount: usize,
+    ctxItem: u32,
+    inout interner: Interner
+): TyId uses { Alloc.Heap } {
+    let fargs = List<TyId>.withCapacity(spec.argCount)
+    defer {
+        (move fargs).free()
+    }
+    for ai in 0..spec.argCount {
+        let childIdx = prog.typeArgSpecs.asSlice()[spec.argStart + ai].toUsize()
+        let childSpec = prog.typeSpecs.asSlice()[childIdx]
+        fargs.push(resolveTypeRefSpecCtx(
+            inout prog,
+            modIdx,
+            childSpec,
+            ownerGenericStart,
+            ownerGenericCount,
+            itemGenericStart,
+            itemGenericCount,
+            ctxItem, inout interner
+            ))
+    }
+    let fret: TyId = TY_VOID
+    if spec.fnRetSpec != 0xFFFFFFFF && spec.fnRetSpec.toUsize() < prog.typeSpecs.len() {
+        let retSpec = prog.typeSpecs.asSlice()[spec.fnRetSpec.toUsize()]
+        fret = resolveTypeRefSpecCtx(
+            inout prog,
+            modIdx,
+            retSpec,
+            ownerGenericStart,
+            ownerGenericCount,
+            itemGenericStart,
+            itemGenericCount,
+            ctxItem, inout interner
+        )
+    }
+    let ferr: TyId = TY_NONE
+    if spec.fnErrSpec != 0xFFFFFFFF && spec.fnErrSpec.toUsize() < prog.typeSpecs.len() {
+        let errSpec = prog.typeSpecs.asSlice()[spec.fnErrSpec.toUsize()]
+        const ety = resolveTypeRefSpecCtx(
+            inout prog,
+            modIdx,
+            errSpec,
+            ownerGenericStart,
+            ownerGenericCount,
+            itemGenericStart,
+            itemGenericCount,
+            ctxItem, inout interner
+        )
+        if ety != TY_NONE && ety != TY_UNKNOWN {
+            ferr = ety
+        }
+    }
+    let usesMask: u64 = spec.fnUsesMask
+    for ui in 0..spec.fnUsesSymCount {
+        const sIdx = spec.fnUsesSymStart + ui
+        if sIdx < prog.fnFxSymA.len() && sIdx < prog.fnFxSymB.len() {
+            const rU = resolveFnFxAtom(
+                inout interner,
+                prog,
+                prog.fnFxSymA.asSlice()[sIdx],
+                prog.fnFxSymB.asSlice()[sIdx],
+                ownerGenericStart,
+                ownerGenericCount,
+                itemGenericStart,
+                itemGenericCount
+            )
+            usesMask = usesMask | rU.eff
+        }
+    }
+    let forbMask: u64 = spec.fnForbidsMask
+    let forbProp: u32 = spec.fnForbidsProp
+    for fi in 0..spec.fnForbidsSymCount {
+        const fIdx = spec.fnForbidsSymStart + fi
+        if fIdx < prog.fnFxSymA.len() && fIdx < prog.fnFxSymB.len() {
+            const rF = resolveFnFxAtom(
+                inout interner,
+                prog,
+                prog.fnFxSymA.asSlice()[fIdx],
+                prog.fnFxSymB.asSlice()[fIdx],
+                ownerGenericStart,
+                ownerGenericCount,
+                itemGenericStart,
+                itemGenericCount
+            )
+            forbMask = forbMask | rF.eff
+            forbProp = forbProp | rF.propBits
+        }
+    }
+    return prog.pool.internFnType(
+        fargs.asSlice(),
+        spec.fnParamModes,
+        fret,
+        0,
+        ferr,
+        usesMask,
+        forbMask,
+        forbProp
+    )
 }
 
 func threadLocalScalarOk(prog: SemaProgram, ty: TyId): bool {
