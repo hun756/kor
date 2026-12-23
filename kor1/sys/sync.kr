@@ -101,7 +101,13 @@ private func trapSyncErr(e: SyncErr): never {
 // Mutex / OsMutex
 // ------------------------------------------------------------------
 
-export class Mutex<T> {
+// `@interior_mut` + `: Share`: the PAL mutex serialises access, so a
+// `Mutex<T>` is shareable across threads whenever `T` is Send. The `handle`
+// and `value` field names and the static `withLock` shape are load-bearing:
+// kir lowering (ctrl_13.kr) intercepts them by owner/name and projects both
+// fields directly, so they cannot be renamed or turned into an instance form.
+@interior_mut
+export class Mutex<T>: Share {
     private handle: u64
     private value: T
 
@@ -145,7 +151,7 @@ export class Mutex<T> {
     // `unlock` releases it. Callers must not suspend, block, call foreign
     // code or take another lock between lock and unlock, and must unlock on
     // every path (there is no guard object in KOR-1).
-    export inout func lock() uses { Suspend, Lock } {
+    export in func lock() uses { Suspend, Lock } {
         mutexLock(PalHandle { rawId: this.handle })
     }
 
@@ -157,6 +163,22 @@ export class Mutex<T> {
         yield inout this.value
     }
 
+    @inline(.always)
+    export pure inout func getMut(): yield inout T {
+        yield inout this.value
+    }
+
+    // Moves the protected value out and releases the PAL mutex exactly once:
+    // `consume(move this)` suppresses the implicit `destroy` that would
+    // otherwise call `mutexDestroy` a second time on the same handle.
+    @inline(.always)
+    export move func intoInner(): T {
+        const val = move this.value
+        mutexDestroy(PalHandle { rawId: this.handle })
+        consume(move this)
+        return move val
+    }
+
     destroy {
         mutexDestroy(PalHandle { rawId: this.handle })
     }
@@ -166,7 +188,8 @@ export class Mutex<T> {
 // contract forbids Suspend/Blocking/Foreign/Lock body effects; the call
 // itself is `Blocking + Lock` rather than fiber `Suspend + Lock`, and it
 // is not cancellable (no CancelErr in the return error set).
-export class OsMutex<T> {
+@interior_mut
+export class OsMutex<T>: Share {
     private handle: u64
     private value: T
 
@@ -190,6 +213,11 @@ export class OsMutex<T> {
         // OS wait is treated as Blocking at source level. Unreachable
         // when intercepted.
         trap()
+    }
+
+    @inline(.always)
+    export pure inout func getMut(): yield inout T {
+        yield inout this.value
     }
 
     destroy {
