@@ -1,16 +1,28 @@
 module syntax.lexer
 
+// Lossless lexer: every byte of the source lands in exactly one token,
+// trivia included, so the CST can reproduce the input byte for byte.
+// Malformed input is never skipped: it becomes an Error token plus a
+// diagnostic, and the scan always advances by at least one byte.
+// Token kinds live in syntax.kind; the parser never re-lexes.
+
 import std.str { Str }
 import std.list { List }
 import std.interner { Interner }
 import syntax.kind { TokKind, Token }
 
+// ---------------------------------------------------------------- byte classes
+
 func isNewline(c: u8): bool => c == b'\n' || c == b'\r'
+
+func isSpace(c: u8): bool => c == b' ' || c == b'\t'
 
 func isDigit(c: u8): bool => switch c {
     b'0'..=b'9' => true,
     _ => false
 }
+
+func isHexDigit(c: u8): bool => isDigit(c) || (c >= b'a' && c <= b'f') || (c >= b'A' && c <= b'F')
 
 func isIdentStart(c: u8): bool => switch c {
     b'a'..=b'z',
@@ -195,6 +207,109 @@ func bidiLen(src: Str, i: usize): usize {
     return 0
 }
 
+// ------------------------------------------------------------- shared scanners
+
+// End of a line comment: the newline itself stays for the Newline token.
+func scanLineEnd(src: Str, from: usize): usize {
+    let i = from
+    while i < src.len && !isNewline(src[i]) {
+        i += 1
+    }
+    return i
+}
+
+struct CommentScan {
+    end: usize
+    closed: bool
+}
+
+// Nested block comment starting at `from` (the `/` of `/*`).
+func scanBlockComment(src: Str, from: usize): CommentScan {
+    let i = from + 2
+    let depth: i32 = 1
+    while i < src.len && depth > 0 {
+        if src[i] == b'/' && i + 1 < src.len && src[i + 1] == b'*' {
+            depth += 1
+            i += 2
+        } else if src[i] == b'*' && i + 1 < src.len && src[i + 1] == b'/' {
+            depth -= 1
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    return CommentScan { end: i, closed: depth == 0 }
+}
+
+// One quoted literal body, starting just after the opening quote. Escapes
+// consume the next byte; scanning stops after the closing quote, at a
+// newline, or at end of input.
+struct QuotedScan {
+    end: usize
+    closed: bool
+}
+
+func scanQuoted(src: Str, from: usize, quote: u8): QuotedScan {
+    let i = from
+    while i < src.len && !isNewline(src[i]) {
+        if src[i] == b'\\' && i + 1 < src.len {
+            i += 2
+        } else if src[i] == quote {
+            i += 1
+            return QuotedScan { end: i, closed: true }
+        } else {
+            i += 1
+        }
+    }
+    return QuotedScan { end: i, closed: false }
+}
+
+// Length of the run of `c` starting at `from`.
+func runLen(src: Str, from: usize, c: u8): usize {
+    let run: usize = 0
+    while from + run < src.len && src[from + run] == c {
+        run += 1
+    }
+    return run
+}
+
+// Digits with `_` separators; `hex` selects the 0-9a-fA-F set.
+func scanDigits(src: Str, from: usize, hex: bool): usize {
+    let i = from
+    while i < src.len {
+        const c = src[i]
+        const digit = if hex {
+            isHexDigit(c)
+        } else {
+            isDigit(c)
+        }
+        if !digit && c != b'_' {
+            break
+        }
+        i += 1
+    }
+    return i
+}
+
+func scanIdent(src: Str, from: usize): usize {
+    let i = from
+    while i < src.len && isIdentCont(src[i]) {
+        i += 1
+    }
+    return i
+}
+
+func emit(inout out: List<Token>, kind: TokKind, start: usize, end: usize, sym: u32) uses { Alloc.Heap } {
+    out.push(Token { kind, start, len: end - start, sym })
+}
+
+func pushDiag(inout codes: List<u32>, inout starts: List<u32>, code: u32, at: usize) uses { Alloc.Heap } {
+    codes.push(code);
+    starts.push(at.toU32())
+}
+
+// ------------------------------------------------------------- format strings
+
 struct FmtScan {
     close: usize
     specAt: usize
@@ -211,62 +326,23 @@ func scanFmtExpr(src: Str, from: usize, braceK: u32): FmtScan {
         const c = src[j]
         if c == b'"' {
             const quoteAt = j
-            j += 1
-            let closed = false
-            while j < src.len {
-                if src[j] == b'\\' && j + 1 < src.len {
-                    j += 2
-                } else if src[j] == b'"' {
-                    j += 1
-                    closed = true
-                    break
-                } else if isNewline(src[j]) {
-                    break
-                } else {
-                    j += 1
-                }
-            }
-            if !closed {
+            const quoted = scanQuoted(src, j + 1, b'"')
+            j = quoted.end
+            if !quoted.closed {
                 return FmtScan { close: quoteAt, specAt, ok: false }
             }
             continue
         }
         if c == b'b' && j + 1 < src.len && src[j + 1] == b'\'' {
-            j += 2
-            while j < src.len {
-                if src[j] == b'\\' && j + 1 < src.len {
-                    j += 2
-                } else if src[j] == b'\'' {
-                    j += 1
-                    break
-                } else if isNewline(src[j]) {
-                    break
-                } else {
-                    j += 1
-                }
-            }
+            j = scanQuoted(src, j + 2, b'\'').end
             continue
         }
         if c == b'/' && j + 1 < src.len && src[j + 1] == b'/' {
-            while j < src.len && !isNewline(src[j]) {
-                j += 1
-            }
+            j = scanLineEnd(src, j)
             continue
         }
         if c == b'/' && j + 1 < src.len && src[j + 1] == b'*' {
-            j += 2
-            let depth: i32 = 1
-            while j < src.len && depth > 0 {
-                if src[j] == b'/' && j + 1 < src.len && src[j + 1] == b'*' {
-                    depth += 1
-                    j += 2
-                } else if src[j] == b'*' && j + 1 < src.len && src[j + 1] == b'/' {
-                    depth -= 1
-                    j += 2
-                } else {
-                    j += 1
-                }
-            }
+            j = scanBlockComment(src, j).end
             continue
         }
         if c == b'(' {
@@ -300,14 +376,11 @@ func scanFmtExpr(src: Str, from: usize, braceK: u32): FmtScan {
         }
         if c == b'}' {
             if braces == 0 && parens == 0 && brackets == 0 {
-                let run: u32 = 0
-                while j + run.toUsize() < src.len && src[j + run.toUsize()] == b'}' {
-                    run += 1
-                }
-                if run >= braceK {
+                const run = runLen(src, j, b'}')
+                if run >= braceK.toUsize() {
                     return FmtScan { close: j, specAt, ok: true }
                 }
-                j += run.toUsize()
+                j += run
                 continue
             }
             if braces > 0 {
@@ -406,16 +479,12 @@ func lexFmtString(
             continue
         }
         if c == b'}' && braceK == 1 {
-            diagCodes.push(101);
-            diagStarts.push(i.toU32())
+            pushDiag(inout diagCodes, inout diagStarts, 101, i)
             i += 1
             continue
         }
         if c == b'{' {
-            let run: usize = 0
-            while i + run < src.len && src[i + run] == b'{' {
-                run += 1
-            }
+            const run = runLen(src, i, b'{')
             if run < braceCount {
                 i += run
                 continue
@@ -435,12 +504,11 @@ func lexFmtString(
             i += braceCount
             const scan = scanFmtExpr(src, i, braceK)
             if !scan.ok {
-                diagCodes.push(101);
-                diagStarts.push(i.toU32())
+                pushDiag(inout diagCodes, inout diagStarts, 101, i)
                 if scan.close < src.len {
-                    let closeRun: usize = 0
-                    while closeRun < braceCount && scan.close + closeRun < src.len && src[scan.close + closeRun] == b'}' {
-                        closeRun += 1
+                    let closeRun = runLen(src, scan.close, b'}')
+                    if closeRun > braceCount {
+                        closeRun = braceCount
                     }
                     const errEnd = if braceCount > 1 && closeRun == braceCount {
                         scan.close + braceCount
@@ -528,10 +596,11 @@ func lexFmtString(
         }
         i += 1
     }
-    diagCodes.push(102);
-    diagStarts.push(fmtStart.toU32())
+    pushDiag(inout diagCodes, inout diagStarts, 102, fmtStart)
     emitFmtSegment(inout out, inout interner, src, litStart, i, .FmtStrEnd)
 }
+
+// ---------------------------------------------------------------- entry point
 
 export func lexLossless(
     src: Str,
@@ -546,71 +615,41 @@ export func lexLossless(
         // Sprint 50: bidi controls are multi-byte UTF-8 sequences (lead
         // bytes 0xD8/0xE2); pure ASCII bytes can never start one.
         if src[i] >= 0x80 && bidiLen(src, i) > 0 {
-            diagCodes.push(3);
-            diagStarts.push(i.toU32())
+            pushDiag(inout diagCodes, inout diagStarts, 3, i)
         }
     }
     let i: usize = 0
     while i < src.len {
         const start = i
         const c = src[i]
-        if c == b' ' || c == b'\t' {
-            while i < src.len {
-                const w = src[i]
-                if w != b' ' && w != b'\t' {
-                    break
-                }
+        if isSpace(c) {
+            while i < src.len && isSpace(src[i]) {
                 i += 1
             }
-            out.push(Token { kind: .Whitespace, start, len: i - start, sym: 0 })
-        } else if c == b'\n' || c == b'\r' {
-            while i < src.len {
-                const w = src[i]
-                if w != b'\n' && w != b'\r' {
-                    break
-                }
+            emit(inout out, .Whitespace, start, i, 0)
+        } else if isNewline(c) {
+            while i < src.len && isNewline(src[i]) {
                 i += 1
             }
-            out.push(Token { kind: .Newline, start, len: i - start, sym: 0 })
+            emit(inout out, .Newline, start, i, 0)
         } else if c == b'/' && i + 1 < src.len && src[i + 1] == b'/' {
             const isDoc = i + 2 < src.len && src[i + 2] == b'/'
-            while i < src.len {
-                const w = src[i]
-                if w == b'\n' || w == b'\r' {
-                    break
-                }
-                i += 1
-            }
+            i = scanLineEnd(src, i)
             const kind: TokKind = if isDoc {
                 .DocComment
             } else {
                 .LineComment
             }
-            out.push(Token { kind, start, len: i - start, sym: 0 })
+            emit(inout out, kind, start, i, 0)
         } else if c == b'/' && i + 1 < src.len && src[i + 1] == b'*' {
-            i += 2
-            let depth: i32 = 1
-            while i < src.len && depth > 0 {
-                if src[i] == b'/' && i + 1 < src.len && src[i + 1] == b'*' {
-                    depth += 1
-                    i += 2
-                } else if src[i] == b'*' && i + 1 < src.len && src[i + 1] == b'/' {
-                    depth -= 1
-                    i += 2
-                } else {
-                    i += 1
-                }
+            const scan = scanBlockComment(src, i)
+            i = scan.end
+            if !scan.closed {
+                pushDiag(inout diagCodes, inout diagStarts, 102, start)
             }
-            if depth > 0 {
-                diagCodes.push(102);
-                diagStarts.push(start.toU32())
-            }
-            out.push(Token { kind: .BlockComment, start, len: i - start, sym: 0 })
+            emit(inout out, .BlockComment, start, i, 0)
         } else if c == b'$' {
-            let run: usize = 0
-            while i + run < src.len && src[i + run] == b'$' {
-                run += 1
-            }
+            const run = runLen(src, i, b'$')
             if i + run < src.len && src[i + run] == b'"' {
                 lexFmtString(
                     src,
@@ -623,7 +662,7 @@ export func lexLossless(
                 )
             } else {
                 i += 1
-                out.push(Token { kind: .Punct, start, len: 1, sym: 0 })
+                emit(inout out, .Punct, start, i, 0)
             }
         } else if c == b'f' && i + 1 < src.len && src[i + 1] == b'"' {
             lexFmtString(
@@ -636,31 +675,11 @@ export func lexLossless(
                 1
             )
         } else if c == b'"' {
-            i += 1
-            while i < src.len && !isNewline(src[i]) {
-                if src[i] == b'\\' && i + 1 < src.len {
-                    i += 2
-                } else if src[i] == b'"' {
-                    i += 1
-                    break
-                } else {
-                    i += 1
-                }
-            }
-            out.push(Token { kind: .StringLit, start, len: i - start, sym: 0 })
+            i = scanQuoted(src, i + 1, b'"').end
+            emit(inout out, .StringLit, start, i, 0)
         } else if c == b'b' && i + 1 < src.len && src[i + 1] == b'\'' {
-            i += 2
-            while i < src.len && !isNewline(src[i]) {
-                if src[i] == b'\\' && i + 1 < src.len {
-                    i += 2
-                } else if src[i] == b'\'' {
-                    i += 1
-                    break
-                } else {
-                    i += 1
-                }
-            }
-            out.push(Token { kind: .ByteLit, start, len: i - start, sym: 0 })
+            i = scanQuoted(src, i + 2, b'\'').end
+            emit(inout out, .ByteLit, start, i, 0)
         } else if c == b'\'' {
             let isChar = false
             let charLen: usize = 0
@@ -673,87 +692,56 @@ export func lexLossless(
             }
             if isChar {
                 i += charLen
-                out.push(Token { kind: .ByteLit, start, len: charLen, sym: 0 })
+                emit(inout out, .ByteLit, start, i, 0)
             } else if i + 1 < src.len && isIdentStart(src[i + 1]) {
-                let j = i + 1
-                while j < src.len && isIdentCont(src[j]) {
-                    j += 1
-                }
+                const j = scanIdent(src, i + 1)
                 if j < src.len && src[j] == b'\'' {
                     i += 1
-                    out.push(Token { kind: .Error, start, len: 1, sym: 0 })
-                    diagCodes.push(2);
-                    diagStarts.push(i.toU32())
+                    emit(inout out, .Error, start, i, 0)
+                    pushDiag(inout diagCodes, inout diagStarts, 2, i)
                 } else {
-                    let sym = interner.intern(src[i + 1..j])
-                    out.push(Token { kind: .Label, start, len: j - start, sym })
+                    const sym = interner.intern(src[i + 1..j])
+                    emit(inout out, .Label, start, j, sym)
                     i = j
                 }
             } else {
                 i += 1
-                out.push(Token { kind: .Error, start, len: 1, sym: 0 })
-                diagCodes.push(2);
-                diagStarts.push(i.toU32())
+                emit(inout out, .Error, start, i, 0)
+                pushDiag(inout diagCodes, inout diagStarts, 2, i)
             }
-        } else if c >= b'0' && c <= b'9' {
+        } else if isDigit(c) {
             let kind: TokKind = .IntLit
             if c == b'0' && i + 1 < src.len && (src[i + 1] == b'x' || src[i + 1] == b'X') {
                 i += 2
-                while i < src.len {
-                    const w = src[i]
-                    // `_` separators stay in the token text (lossless CST); the
-                    // value parsers skip them.
-                    if ! ((w >= b'0' && w <= b'9') || (w >= b'a' && w <= b'f') || (w >= b'A' && w <= b'F') || w == b'_') {
-                        break
-                    }
-                    i += 1
-                }
+                // `_` separators stay in the token text (lossless CST); the
+                // value parsers skip them.
+                i = scanDigits(src, i, true)
             } else {
-                while i < src.len {
-                    const w = src[i]
-                    if (w < b'0' || w > b'9') && w != b'_' {
-                        break
-                    }
-                    i += 1
-                }
-                if i + 1 < src.len && src[i] == b'.' && src[i + 1] >= b'0' && src[i + 1] <= b'9' {
+                i = scanDigits(src, i, false)
+                if i + 1 < src.len && src[i] == b'.' && isDigit(src[i + 1]) {
                     kind = .FloatLit
                     i += 1
-                    while i < src.len {
-                        const w = src[i]
-                        if (w < b'0' || w > b'9') && w != b'_' {
-                            break
-                        }
-                        i += 1
-                    }
+                    i = scanDigits(src, i, false)
                 }
             }
-            out.push(Token { kind, start, len: i - start, sym: 0 })
-        } else if (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_' {
-            while i < src.len {
-                const w = src[i]
-                if ! ((w >= b'a' && w <= b'z') || (w >= b'A' && w <= b'Z') || (w >= b'0' && w <= b'9') || w == b'_') {
-                    break
-                }
-                i += 1
-            }
-            const word = src[start..i]
-            const sym = interner.intern(word)
+            emit(inout out, kind, start, i, 0)
+        } else if isIdentStart(c) {
+            i = scanIdent(src, i)
+            const sym = interner.intern(src[start..i])
             const kind: TokKind = if isKeywordText(src, start, i - start) {
                 .Keyword
             } else {
                 .Ident
             }
-            out.push(Token { kind, start, len: i - start, sym })
+            emit(inout out, kind, start, i, sym)
         } else if isPunctByte(c) {
             const len = punctLenAt(src, i)
             i += len
-            out.push(Token { kind: .Punct, start, len, sym: 0 })
+            emit(inout out, .Punct, start, i, 0)
         } else {
             i += 1
-            out.push(Token { kind: .Error, start, len: 1, sym: 0 })
-            diagCodes.push(2);
-            diagStarts.push(i.toU32())
+            emit(inout out, .Error, start, i, 0)
+            pushDiag(inout diagCodes, inout diagStarts, 2, i)
         }
     }
 }
