@@ -1,0 +1,214 @@
+// #expect_result(42)
+module conformance.m4_core_time_ok
+
+import core.time {
+    Duration,
+    Instant,
+    Monotonic,
+    Boottime,
+    SubsecNanos,
+    UtcTime,
+    TaiTime,
+    NS_PER_MS,
+    NS_PER_SEC,
+    NS_PER_DAY
+}
+import core.time.rate { Tick, FixedStepLoop, convertTick }
+import core.time.civil { CivilDate, CivilTime, CivilDateTime, Weekday, isLeapYear, daysInMonth }
+import std.time { SimClock, TimerHandle, formatDuration, parseDuration }
+import std.fmt { FixedWriter }
+import std.str { strEq }
+
+// Lane M4: core.time Duration/Instant, core.time.rate Tick/FixedStepLoop,
+// core.time.civil Hinnant calendar, and the std.time clocks.
+
+func rejectsInvalidDate(): bool {
+    let rejected = false
+    const d = CivilDate.new(2023, 2, 29) catch (e) => {
+        rejected = true
+        CivilDate.fromDaysSinceUnixEpoch(0)
+    }
+    return rejected
+}
+
+export func main(): i32 uses { Alloc.Heap, Clock, Suspend } {
+    // --- Duration ---
+    const d = Duration.fromMillis(1_500)
+    if d.asNanos() != 1_500_000_000 {
+        return 1
+    }
+    if d.asMillis() != 1_500 {
+        return 2
+    }
+    if d.asSecs() != 1 {
+        return 3
+    }
+    const sub: SubsecNanos = d.subsecNanos()
+    if sub != 500_000_000 {
+        return 4
+    }
+    if d.asMillisCeil() != 1_500 {
+        return 5
+    }
+    if Duration.fromNanos(1).asMillisCeil() != 1 {
+        return 6
+    }
+    if !Duration.zero().isZero() {
+        return 7
+    }
+    if Duration.max().asNanos() != 0xFFFF_FFFF_FFFF_FFFF {
+        return 8
+    }
+    if Duration.max().addSat(Duration.fromNanos(1)).asNanos() != 0xFFFF_FFFF_FFFF_FFFF {
+        return 9
+    }
+    if const sum = d.checkedAdd(Duration.fromNanos(1)) {
+        if sum.asNanos() != 1_500_000_001 {
+            return 10
+        }
+    } else {
+        return 11
+    }
+    if d.checkedDiv(0) != null {
+        return 12
+    }
+    if d.checkedSub(Duration.fromSecs(2)) != null {
+        return 13
+    }
+    if NS_PER_DAY != 86_400 * NS_PER_SEC {
+        return 15
+    }
+
+    // --- Instant<D> (phantom domain) ---
+    const t0 = Instant<Monotonic>.fromTicks(1_000)
+    const t1 = Instant<Monotonic>.fromTicks(4_500)
+    if t1.saturatingSince(t0).asNanos() != 3_500 {
+        return 16
+    }
+    if t1.checkedSince(t0) == null {
+        return 17
+    }
+    if t0.checkedSub(Duration.fromNanos(2_000)) != null {
+        return 18
+    }
+    if t0.addSat(Duration.fromNanos(5)).ticks() != 1_005 {
+        return 19
+    }
+
+    // --- Tick rates ---
+    if Tick<48_000, 1>.of(48_000).toDuration().asSecs() != 1 {
+        return 20
+    }
+    if Tick<1_000, 1>.of(1_000).toDuration().asMillis() != 1_000 {
+        return 21
+    }
+    if Tick<1_000, 1>.fromDuration(Duration.fromMillis(1_000)).value() != 1_000 {
+        return 22
+    }
+    const conv = convertTick<1_000, 1, 2_000, 1>(Tick<1_000, 1>.of(500))
+    if conv.value() != 1_000 {
+        return 23
+    }
+
+    // --- FixedStepLoop ---
+    let fsl = FixedStepLoop<60, 1>.new(Duration.fromMillis(100), 4)
+    const steps = fsl.advance(Duration.fromMillis(50))
+    if steps != 3 {
+        return 24
+    }
+    if fsl.currentTick().value() != 3 {
+        return 25
+    }
+
+    // --- Civil calendar (Hinnant) ---
+    if !isLeapYear(2024) {
+        return 26
+    }
+    if daysInMonth(2023, 2) != 28 {
+        return 27
+    }
+    if daysInMonth(2024, 2) != 29 {
+        return 28
+    }
+    const date = CivilDate.new(2024, 2, 29) catch (e) => CivilDate.fromDaysSinceUnixEpoch(0)
+    if date.daysSinceUnixEpoch() != 19_782 {
+        return 30
+    }
+    const back = CivilDate.fromDaysSinceUnixEpoch(19_782)
+    if back.year() != 2024 || back.month() != 2 || back.day() != 29 {
+        return 31
+    }
+    if back.weekday() != Weekday.Thu {
+        return 32
+    }
+    // Roundtrip both directions across the epoch (negative days included).
+    for z in -100_000..100_000 {
+        if CivilDate.fromDaysSinceUnixEpoch(z.toI64()).daysSinceUnixEpoch() != z.toI64() {
+            return 33
+        }
+    }
+    if CivilDate.fromDaysSinceUnixEpoch(0).year() != 1970 {
+        return 34
+    }
+    if CivilDate.fromDaysSinceUnixEpoch(-25_508).year() != 1900 {
+        return 35
+    }
+    if !rejectsInvalidDate() {
+        return 36
+    }
+
+    // --- CivilTime / CivilDateTime <-> UtcTime ---
+    const clock = CivilTime.new(12, 34, 56, 789_000_000) catch (e) => CivilTime.fromSecsSinceMidnight(0, 0)
+    const stamp = CivilDateTime.new(date, clock)
+    const utc = stamp.toUtc()
+    const stamp2 = CivilDateTime.fromUtc(utc)
+    if stamp2.date().day() != 29 || stamp2.time().hour() != 12 || stamp2.time().subsecNanos() != 789_000_000 {
+        return 38
+    }
+
+    // --- UtcTime / TaiTime ---
+    const wall = UtcTime.fromUnix(1_700_000_000, 250_000_000)
+    if wall.unixMillis() != 1_700_000_000_250 {
+        return 39
+    }
+    const tai = TaiTime.fromTai(1_700_000_037, 250_000_000)
+    if tai.toUtc(37).unixSeconds() != 1_700_000_000 {
+        return 40
+    }
+
+    // --- std.time clocks ---
+    // NOTE: nowMonotonicNs() is intermittently 0 on Windows (the PAL returns 0
+    // when QueryPerformanceFrequency fails), so nothing here loops on it.
+    let sim = SimClock.new(1_000_000_000, 1_700_000_000_000_000_000)
+    const before = sim.now().ticks()
+    sim.advance(Duration.fromMillis(250))
+    if sim.now().ticks() != before + 250_000_000 {
+        return 42
+    }
+    if sim.wallNow().unixSeconds() != 1_700_000_000 {
+        return 43
+    }
+    let handle = TimerHandle.atNanos(0x7FFF_FFFF_FFFF_FFFF)
+    if handle.expired() {
+        return 44
+    }
+    consume(move handle)
+
+    // --- formatting / parsing ---
+    let fw = FixedWriter.new()
+    formatDuration(inout fw, Duration.fromNanos(1_500_000))
+    if !strEq(fw.asStr(), "1.50ms") {
+        return 47
+    }
+    if const parsed = parseDuration("1h30m") {
+        if parsed.asSecs() != 5_400 {
+            return 48
+        }
+    } else {
+        return 49
+    }
+    if parseDuration("12parsec") != null {
+        return 50
+    }
+    return 42
+}
