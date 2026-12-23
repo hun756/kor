@@ -1,0 +1,449 @@
+module core.text
+
+// Text primitives for the core layer: ASCII/UTF-8 refined types, a
+// zero-copy ASCII view, hashing and sink contracts, and a lifetime-free
+// pattern protocol. No OS, heap or sys.pal dependency (layer core).
+
+// =============================================================================
+// 1. Refined text types
+// =============================================================================
+
+// Byte range refinement: every AsciiByte is statically < 0x80, so a
+// UTF-8 boundary check on one is never needed at run time.
+export type AsciiByte = u8 in 0..=127
+
+export enum Step: u8 { Next, Stop }
+
+export struct Utf8Err {
+    export validUpTo: usize
+    export errorLen: u8?
+}
+
+export enum StrErr: u8 {
+    OutOfBounds,
+    NotCharBoundary
+}
+
+// Zero-copy ASCII view. The private field makes `asAsciiStr` the only
+// constructor outside this module, so every AsciiStr holds proved-ASCII
+// bytes and indexing is O(1) and safe. KOR1's `distinct struct` form is not
+// used: methods reading the synthetic `.value` field mis-lower there, while
+// a private named field behaves like any struct field.
+export struct AsciiStr {
+    private inner: str
+
+    export pure in func asStr(): str => this.inner
+
+    export pure in func len(): usize => this.inner.bytes.len
+
+    export pure in func bytes(): u8[] => this.inner.bytes
+
+    export pure in func at(i: usize): AsciiByte => this.inner.bytes[i] as AsciiByte
+}
+
+// `str` is a builtin type with no item to extend, so core.text names the
+// extendable spelling here; `extend Text` methods resolve for `str`
+// receivers. KOR1 extends aliases of slice types, but parameterized extend
+// methods on an alias mis-lower their arguments, so only zero-argument
+// helpers live in the extend below; everything else is a free function.
+export type Text = str
+
+// Optional-returning static methods in `extend` mis-lower (they return
+// null), so the fallible constructor is a free function.
+export pure func asAsciiStr(s: str): AsciiStr? {
+    if isAsciiStr(s) {
+        return AsciiStr { inner: s }
+    }
+    return null
+}
+
+export pure func isAsciiStr(s: str): bool {
+    let i: usize = 0
+    while i < s.bytes.len {
+        if s.bytes[i] >= 0x80 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// =============================================================================
+// 2. Hasher and string sink contracts
+// =============================================================================
+
+// A hash algorithm is not baked into `str`: every hasher implements the
+// same byte-feed contract (WyHash, SipHash, BLAKE3, ...).
+export interface IHasher {
+    inout func writeBytes(data: u8[])
+}
+
+// Interpolation target: error/effect polymorphic with a capacity hint.
+export interface IStringSink {
+    type Err: error = never
+    type Effects: effects = {}
+    type Forbids: forbids = {}
+
+    // Default no-op; a growing sink narrows this to one reservation.
+    inout func reserveHint(minBytes: usize): void ! Err uses Effects forbids Forbids {
+    }
+
+    inout func writeStr(s: str): void ! Err uses Effects forbids Forbids
+
+    inout func writeChar(c: char): void ! Err uses Effects forbids Forbids {
+        let tmp: u8[4] = [0; 4]
+        const n = encodeUtf8(c, inout tmp[0..])
+        this.writeStr(strFromUtf8Unchecked(tmp[0..n]))
+    }
+}
+
+// Encodes one scalar value as UTF-8 into `out` and returns the byte count.
+// A slice parameter is used instead of `u8[4]`: KOR1 does not propagate
+// writes through `inout` array parameters.
+export func encodeUtf8(c: char, inout out: u8[]): usize {
+    const v = c.toU32()
+    if v < 0x80 {
+        out[0] = v.toU8()
+        return 1
+    }
+    if v < 0x800 {
+        out[0] = (0xC0 | (v >> 6)).toU8()
+        out[1] = (0x80 | (v & 0x3F)).toU8()
+        return 2
+    }
+    if v < 0x10000 {
+        out[0] = (0xE0 | (v >> 12)).toU8()
+        out[1] = (0x80 | ((v >> 6) & 0x3F)).toU8()
+        out[2] = (0x80 | (v & 0x3F)).toU8()
+        return 3
+    }
+    out[0] = (0xF0 | (v >> 18)).toU8()
+    out[1] = (0x80 | ((v >> 12) & 0x3F)).toU8()
+    out[2] = (0x80 | ((v >> 6) & 0x3F)).toU8()
+    out[3] = (0x80 | (v & 0x3F)).toU8()
+    return 4
+}
+
+// KIR has no lowering for the `str.from_utf8_unchecked` intrinsic, so the
+// equivalent is the u8[] -> str representation coercion. The caller must
+// have validated the bytes (see validateUtf8); nothing is checked here.
+export pure func strFromUtf8Unchecked(bytes: u8[]): str => bytes
+
+// =============================================================================
+// 3. Pattern protocol (no lifetimes: patterns are ordinary values)
+// =============================================================================
+
+export struct MatchSpan {
+    export start: usize
+    export end: usize
+}
+
+export interface IStrPattern {
+    pure in func findIn(haystack: str): MatchSpan?
+    pure in func rFindIn(haystack: str): MatchSpan?
+    pure in func matchPrefix(haystack: str): usize?
+    pure in func matchSuffix(haystack: str): usize?
+}
+
+// AsciiByte cannot be extended (scalar alias: receiver mis-lowers), so the
+// byte pattern is a small value wrapper with the same single-byte match.
+export struct AsciiBytePattern {
+    export byte: AsciiByte
+}
+
+export pure func bytePattern(byte: AsciiByte): AsciiBytePattern => AsciiBytePattern { byte: byte }
+
+extend AsciiBytePattern implements IStrPattern {
+    export pure in func findIn(h: str): MatchSpan? {
+        guard const at = findByteIn(h.bytes, this.byte) else {
+            return null
+        }
+        return MatchSpan { start: at, end: at + 1 }
+    }
+
+    export pure in func rFindIn(h: str): MatchSpan? {
+        guard const at = rFindByteIn(h.bytes, this.byte) else {
+            return null
+        }
+        return MatchSpan { start: at, end: at + 1 }
+    }
+
+    export pure in func matchPrefix(h: str): usize? {
+        if h.bytes.len > 0 && h.bytes[0] == this.byte {
+            return 1
+        }
+        return null
+    }
+
+    export pure in func matchSuffix(h: str): usize? {
+        if h.bytes.len > 0 && h.bytes[h.bytes.len - 1] == this.byte {
+            return 1
+        }
+        return null
+    }
+}
+
+// `char` is a builtin scalar with no extensible item, so it gets the same
+// wrapper treatment as AsciiByte.
+export struct CharPattern {
+    export ch: char
+}
+
+export pure func charPattern(ch: char): CharPattern => CharPattern { ch: ch }
+
+extend CharPattern implements IStrPattern {
+    export pure in func findIn(h: str): MatchSpan? {
+        let tmp: u8[4] = [0; 4]
+        const n = encodeUtf8(this.ch, inout tmp[0..])
+        guard const at = findBytesIn(h.bytes, tmp[0..n]) else {
+            return null
+        }
+        return MatchSpan { start: at, end: at + n }
+    }
+
+    export pure in func rFindIn(h: str): MatchSpan? {
+        let tmp: u8[4] = [0; 4]
+        const n = encodeUtf8(this.ch, inout tmp[0..])
+        guard const at = rFindBytesIn(h.bytes, tmp[0..n]) else {
+            return null
+        }
+        return MatchSpan { start: at, end: at + n }
+    }
+
+    export pure in func matchPrefix(h: str): usize? {
+        let tmp: u8[4] = [0; 4]
+        const n = encodeUtf8(this.ch, inout tmp[0..])
+        if startsWithBytes(h.bytes, tmp[0..n]) {
+            return n
+        }
+        return null
+    }
+
+    export pure in func matchSuffix(h: str): usize? {
+        let tmp: u8[4] = [0; 4]
+        const n = encodeUtf8(this.ch, inout tmp[0..])
+        if endsWithBytes(h.bytes, tmp[0..n]) {
+            return n
+        }
+        return null
+    }
+}
+
+// =============================================================================
+// 4. Text helpers
+// =============================================================================
+
+// Zero-argument extend helpers are the reliable subset on an alias receiver.
+extend Text {
+    export pure in func trimStart(): str {
+        const b = this.bytes
+        let s: usize = 0
+        while s < b.len && isAsciiSpace(b[s]) {
+            s += 1
+        }
+        return this.sliceBytes(s, b.len)
+    }
+
+    export pure in func trimEnd(): str {
+        const b = this.bytes
+        let e = b.len
+        while e > 0 && isAsciiSpace(b[e - 1]) {
+            e -= 1
+        }
+        return this.sliceBytes(0, e)
+    }
+}
+
+// True when idx sits on a UTF-8 character boundary (or at either end).
+export pure func isCharBoundary(s: str, idx: usize): bool {
+    if idx == 0 {
+        return true
+    }
+    if idx == s.bytes.len {
+        return true
+    }
+    if idx > s.bytes.len {
+        return false
+    }
+    return (s.bytes[idx] & 0xC0) != 0x80
+}
+
+// Largest UTF-8 boundary at or below idx (clamped to the text length).
+export pure func floorCharBoundary(s: str, idx: usize): usize {
+    let i = if idx > s.bytes.len {
+        s.bytes.len
+    } else {
+        idx
+    }
+    while i > 0 && (s.bytes[i] & 0xC0) == 0x80 {
+        i -= 1
+    }
+    return i
+}
+
+// Fallible slicing for dynamic indices; the checked variant of the builtin
+// `sliceBytes` (which traps on bad bounds).
+export pure func checkedSlice(s: str, start: usize, end: usize): str ! StrErr {
+    if start > end || end > s.bytes.len {
+        throw StrErr.OutOfBounds
+    }
+    if !isCharBoundary(s, start) || !isCharBoundary(s, end) {
+        throw StrErr.NotCharBoundary
+    }
+    return s.sliceBytes(start, end)
+}
+
+// Hasher feed for a text value; generic free functions lower reliably.
+export func hashStr<H: IHasher>(s: str, inout hasher: H) {
+    hasher.writeBytes(s.bytes)
+}
+
+@inline(.always)
+func isAsciiSpace(b: u8): bool => b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' || b == 0x0C
+
+// =============================================================================
+// 5. Byte search helpers (scalar: SIMD lives in sys.simd, not the core layer)
+// =============================================================================
+
+export pure func findByteIn(haystack: u8[], target: u8): usize? {
+    let i: usize = 0
+    while i < haystack.len {
+        if haystack[i] == target {
+            return i
+        }
+        i += 1
+    }
+    return null
+}
+
+export pure func rFindByteIn(haystack: u8[], target: u8): usize? {
+    let i = haystack.len
+    while i > 0 {
+        i -= 1
+        if haystack[i] == target {
+            return i
+        }
+    }
+    return null
+}
+
+export pure func findBytesIn(haystack: u8[], needle: u8[]): usize? {
+    if needle.len == 0 {
+        return 0
+    }
+    let start: usize = 0
+    while start + needle.len <= haystack.len {
+        if bytesMatchAt(haystack, needle, start) {
+            return start
+        }
+        start += 1
+    }
+    return null
+}
+
+export pure func rFindBytesIn(haystack: u8[], needle: u8[]): usize? {
+    if needle.len == 0 {
+        return haystack.len
+    }
+    if needle.len > haystack.len {
+        return null
+    }
+    let start = haystack.len - needle.len + 1
+    while start > 0 {
+        start -= 1
+        if bytesMatchAt(haystack, needle, start) {
+            return start
+        }
+    }
+    return null
+}
+
+pure func bytesMatchAt(h: u8[], n: u8[], at: usize): bool {
+    for j in 0..n.len {
+        if h[at + j] != n[j] {
+            return false
+        }
+    }
+    return true
+}
+
+export pure func startsWithBytes(haystack: u8[], prefix: u8[]): bool {
+    if prefix.len > haystack.len {
+        return false
+    }
+    for i in 0..prefix.len {
+        if haystack[i] != prefix[i] {
+            return false
+        }
+    }
+    return true
+}
+
+export pure func endsWithBytes(haystack: u8[], suffix: u8[]): bool {
+    if suffix.len > haystack.len {
+        return false
+    }
+    const off = haystack.len - suffix.len
+    for i in 0..suffix.len {
+        if haystack[off + i] != suffix[i] {
+            return false
+        }
+    }
+    return true
+}
+
+// =============================================================================
+// 6. UTF-8 validation
+// =============================================================================
+
+// Returns null for valid UTF-8, or the offset of the first invalid
+// sequence plus the length of the offending bytes (`errorLen = null`
+// means the input ended in the middle of a sequence).
+export pure func validateUtf8(bytes: u8[]): Utf8Err? {
+    let i: usize = 0
+    while i < bytes.len {
+        const b0 = bytes[i]
+        if b0 < 0x80 {
+            i += 1
+            continue
+        }
+        let need: usize = 0
+        let lo: u8 = 0x80
+        let hi: u8 = 0xBF
+        if b0 >= 0xC2 && b0 <= 0xDF {
+            need = 1
+        } else if b0 == 0xE0 {
+            need = 2
+            lo = 0xA0
+        } else if (b0 >= 0xE1 && b0 <= 0xEC) || b0 == 0xEE || b0 == 0xEF {
+            need = 2
+        } else if b0 == 0xED {
+            need = 2
+            hi = 0x9F
+        } else if b0 == 0xF0 {
+            need = 3
+            lo = 0x90
+        } else if b0 >= 0xF1 && b0 <= 0xF3 {
+            need = 3
+        } else if b0 == 0xF4 {
+            need = 3
+            hi = 0x8F
+        } else {
+            return Utf8Err { validUpTo: i, errorLen: 1 }
+        }
+        if i + need >= bytes.len {
+            return Utf8Err { validUpTo: i, errorLen: null }
+        }
+        if bytes[i + 1] < lo || bytes[i + 1] > hi {
+            return Utf8Err { validUpTo: i, errorLen: (need + 1).toU8() }
+        }
+        for j in 2..need + 1 {
+            const b = bytes[i + j]
+            if b < 0x80 || b > 0xBF {
+                return Utf8Err { validUpTo: i, errorLen: (j + 1).toU8() }
+            }
+        }
+        i += need + 1
+    }
+    return null
+}

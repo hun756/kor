@@ -2,6 +2,7 @@ module std.string
 
 import std.alloc { AllocErr, HeapAlloc, ISIZE_MAX, MemLayout, trapAllocErr }
 import core.intrinsics { memCopy }
+import core.text { IStringSink as CoreStringSink, StrErr, encodeUtf8, isCharBoundary }
 import std.str { Str, strEq }
 import std.fmt { Writer }
 
@@ -26,25 +27,38 @@ func tryReallocAddr(ptrAddr: usize, oldLayout: MemLayout, newLayout: MemLayout):
 }
 
 // Owning UTF-8 string with a 24-byte small-string-inline layout (RFC-0001):
-// bytes [0..16] hold short content inline; when the string outgrows the
-// inline buffer, the first 8 bytes instead hold a heap pointer to the
-// `cap`-byte allocation. `cap <= SSO_CAP` means inline mode. The class
-// owns its heap buffer and frees it in `destroy` (RAII).
+// up to 16 bytes live inline; when the string outgrows the inline buffer,
+// the representation switches to a heap pointer to the `cap`-byte
+// allocation. `cap <= SSO_CAP` means inline mode. The class owns its heap
+// buffer and frees it in `destroy` (RAII).
 export meta const SSO_CAP: u32 = 16
 export meta const HEAP_MIN_CAP: u32 = 32
 export meta const PTR_ALIGN: usize = 8
+
+// Overlapping inline/heap storage. KOR1 initializes a union literal through
+// its first field only, so every construction starts inline and a heap
+// transition assigns `heapAddr`; the address is kept as a usize because
+// pointer-typed union members are rejected. Reading the other member is the
+// explicit active-variant discipline `raw` is for.
+@layout(.c)
+union SsoRepr {
+    inlineBuf: u8[16]
+    heapAddr: usize
+}
 
 // No Writer conformance is declared: writeBytes grows the buffer
 // (! Alloc), which the pure Writer contract forbids. The format
 // machinery reaches writeBytes structurally, and interp holes
 // monomorphize over the concrete type.
-export class String {
-    buf: u8[16]
+export class String: CoreStringSink {
+    type Effects: effects = { Alloc.Heap }
+
+    repr: SsoRepr
     len: u32
     cap: u32
 
     export static func new(): String {
-        return String { buf: [0; 16], len: 0, cap: SSO_CAP }
+        return String { repr: SsoRepr { inlineBuf: [0; 16] }, len: 0, cap: SSO_CAP }
     }
 
     export static func withCapacity(cap: u32): String uses { Alloc.Heap } {
@@ -74,14 +88,12 @@ export class String {
 
     func heapPtr(): u8* {
         return raw {
-            ptrRead(ptrCast<u8*>(ptrCast<u8>(this.buf[0..16].ptr)))
+            ptrFromAddr<u8>(this.repr.heapAddr)
         }
     }
 
-    func storeHeapPtr(p: u8*) {
-        raw {
-            ptrWrite(ptrCast<u8*>(ptrCast<u8>(this.buf[0..16].ptr)), p)
-        }
+    inout func storeHeapPtr(p: u8*) {
+        this.repr.heapAddr = ptrToAddr(p)
     }
 
     export func isHeap(): bool => this.cap > SSO_CAP
@@ -94,7 +106,7 @@ export class String {
 
     export func asStr(): Str {
         if this.cap <= SSO_CAP {
-            return this.buf[0..this.len.toUsize()]
+            return this.repr.inlineBuf[0..this.len.toUsize()]
         }
         let hp = this.heapPtr()
         let n = this.len.toUsize()
@@ -102,6 +114,8 @@ export class String {
             ptrSlice<u8>(hp, n)
         }
     }
+
+    export func asBytes(): u8[] => this.asStr()
 
     export func byteAt(idx: usize): u8 {
         if idx >= this.len.toUsize() {
@@ -142,7 +156,7 @@ export class String {
             const n = this.len.toUsize()
             if n > 0 {
                 raw {
-                    memCopy(rawNew, this.buf[0..n].ptr, n)
+                    memCopy(rawNew, this.repr.inlineBuf[0..n].ptr, n)
                 }
             }
             this.storeHeapPtr(rawNew)
@@ -163,7 +177,7 @@ export class String {
         }
         let idx = this.len.toUsize()
         if this.cap <= SSO_CAP {
-            this.buf[idx] = b
+            this.repr.inlineBuf[idx] = b
         } else {
             let hp = this.heapPtr()
             raw {
@@ -203,7 +217,7 @@ export class String {
             let hp = this.heapPtr()
             for i in 0..this.len.toUsize() {
                 let b: u8 = raw { ptrRead(ptrAdd(hp, i)) }
-                this.buf[i] = b
+                this.repr.inlineBuf[i] = b
             }
             const layout = MemLayout { size: this.cap.toUsize(), align: PTR_ALIGN }
             let ha = HeapAlloc {}
@@ -225,6 +239,55 @@ export class String {
 
     export inout func writeBytes(bytes: u8[]) uses { Alloc.Heap } {
         this.appendBytes(bytes)
+    }
+
+    // --- core.text.IStringSink surface ---
+
+    export inout func reserveHint(minBytes: usize) uses { Alloc.Heap } {
+        const need = this.len.toUsize() + minBytes
+        if need > this.cap.toUsize() {
+            this.reserveExact(need)
+        }
+    }
+
+    export inout func writeStr(s: str) uses { Alloc.Heap } {
+        this.appendBytes(s.bytes)
+    }
+
+    export inout func writeChar(c: char) uses { Alloc.Heap } {
+        let tmp: u8[4] = [0; 4]
+        const n = encodeUtf8(c, inout tmp[0..])
+        this.appendBytes(tmp[0..n])
+    }
+
+    // `$"..."` streams into writeBytes at this call site (CG_SINK).
+    export inout func writeFmt(s: str) uses { Alloc.Heap } {
+        this.appendBytes(s.bytes)
+    }
+
+    export inout func pushStr(s: str) uses { Alloc.Heap } {
+        this.appendBytes(s.bytes)
+    }
+
+    export inout func pushChar(c: char) uses { Alloc.Heap } {
+        this.writeChar(c)
+    }
+
+    export inout func reserve(additional: usize) uses { Alloc.Heap } {
+        this.reserveExact(this.len.toUsize() + additional)
+    }
+
+    // Shrinks to a UTF-8 boundary: dynamic lengths are checked where the
+    // stored length is dropped.
+    export inout func truncate(newLen: usize) ! StrErr {
+        const s = this.asStr()
+        if newLen > s.len {
+            throw StrErr.OutOfBounds
+        }
+        if !isCharBoundary(s, newLen) {
+            throw StrErr.NotCharBoundary
+        }
+        this.len = newLen.toU32()
     }
 
     destroy {

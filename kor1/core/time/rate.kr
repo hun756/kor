@@ -1,0 +1,176 @@
+module core.time.rate
+
+import core.time { Duration, NS_PER_SEC }
+
+// Lane M4: exact rational tick rates and a fixed-step accumulator.
+//
+// `Tick<HzNum, HzDen>` counts ticks at HzNum/HzDen Hz. Both parameters are
+// meta (compile-time) values, so a tick rate is a pure type and the
+// arithmetic folds into the caller.
+//
+// Deviations from the target spec (docs/plans/target-time-api.kr):
+//   - `where HzNum >= 1 && HzDen >= 1` on the struct: kor1's parser rejects
+//     `where` on struct declarations, so a zero rate is guarded in each body.
+//   - No default meta arguments (`meta HzDen: u64 = 1`): kor1's KIR lowering
+//     ignores an explicit argument when a default exists (and rejects the
+//     omitted form with E0252), so every meta parameter is required.
+//   - `toU128` math: 128-bit scalars are layout-only in kor1 (a value use is
+//     E0201), so the rational arithmetic below is saturating 64-bit with the
+//     exactness limits documented per method.
+//   - `Finite<f32>` remainder: the refinement type does not exist in kor1;
+//     `fromDuration` truncates and `remainderNanos` exposes the rest.
+//   - `FixedStepLoop.update(stepFn)`: closures generic over the error set are
+//     possible in kor1, but `advance` returning a step count keeps this module
+//     free of callback monomorphisation and lets the caller drive its own body.
+
+// NOTE: no `@layout(.transparent)` here - kor1 computes wrong field offsets
+// for a transparent struct that also carries meta generic parameters.
+export struct Tick<meta HzNum: u64, meta HzDen: u64> {
+    private count: u64
+
+    // Target spec: `meta const ZERO` (aggregate meta constants do not fold).
+    @inline(.always) export pure static func zero(): Tick<HzNum, HzDen> => Tick<HzNum, HzDen> { count: 0 }
+
+    @inline(.always) export pure static func of(n: u64): Tick<HzNum, HzDen> => Tick<HzNum, HzDen> { count: n }
+
+    @inline(.always) export pure in func value(): u64 => this.count
+
+    @inline(.always) export pure in func next(): Tick<HzNum, HzDen> => Tick<HzNum, HzDen> { count: this.count + 1 }
+
+    @inline(.always) export pure in func add(n: u64): Tick<HzNum, HzDen> => Tick<HzNum, HzDen> { count: this.count + n }
+
+    // floor(count * HzDen * NS_PER_SEC / HzNum) ns, computed as whole
+    // seconds plus the residual seconds so intermediates stay far below
+    // u64::MAX (saturating only past ~584 years of ticks or a huge HzNum).
+    @inline(.always) export pure in func toDuration(): Duration {
+        if HzNum == 0 || HzDen == 0 {
+            return Duration.max()
+        }
+        const scaled = this.count *| HzDen
+        const wholeSecs = scaled / HzNum
+        const rem = scaled % HzNum
+        const wholeNs = wholeSecs *| NS_PER_SEC
+        const remNs = (rem *| NS_PER_SEC) / HzNum
+        return Duration.fromNanos(wholeNs +| remNs)
+    }
+
+    // Truncating inverse of `toDuration`; the dropped fraction is available
+    // through `remainderNanos` because kor1 has no `Finite<f32>`.
+    @inline(.always) export pure static func fromDuration(d: Duration): Tick<HzNum, HzDen> {
+        if HzNum == 0 || HzDen == 0 {
+            return Tick<HzNum, HzDen> { count: 0 }
+        }
+        const ns = d.asNanos()
+        const secs = ns / NS_PER_SEC
+        const rem = ns % NS_PER_SEC
+        const whole = (secs *| HzNum) / HzDen
+        const frac = ((rem *| HzNum) / HzDen) / NS_PER_SEC
+        return Tick<HzNum, HzDen> { count: whole +| frac }
+    }
+
+    @inline(.always) export pure static func remainderNanos(d: Duration): u64 {
+        const whole = Tick<HzNum, HzDen>.fromDuration(d)
+        const wholeDur = whole.toDuration()
+        return d.asNanos() -| wholeDur.asNanos()
+    }
+
+    @inline(.always) export pure in func toNanosAt(dstNum: u64, dstDen: u64): u64 {
+        if HzNum == 0 || dstDen == 0 {
+            return 0
+        }
+        return ((this.count *| HzDen) *| dstNum) / (HzNum *| dstDen)
+    }
+}
+
+// Converts `t` to the DstNum/DstDen rate. This is a free function rather
+// than a method: a method-level meta parameter reads garbage in kor1 today
+// (the same lowering defect that makes `Self` lose meta arguments).
+export pure func convertTick<meta N1: u64, meta D1: u64, meta N2: u64, meta D2: u64>(
+    t: Tick<N1, D1>
+): Tick<N2, D2> {
+    if N1 == 0 || D1 == 0 || N2 == 0 || D2 == 0 {
+        const guarded = Tick<N2, D2>.zero()
+        return guarded
+    }
+    const num = (t.value() *| D1) *| N2
+    const den = N1 *| D2
+    return Tick<N2, D2> { count: num / den }
+}
+
+// Convenience aliases. NOTE: kor1 currently loses meta arguments through a
+// type alias, so `Audio48kTick.of(..)` does not see 48_000/1 - spell
+// `Tick<48_000, 1>` when the rate must fold.
+export type Audio48kTick = Tick<48_000, 1>
+export type Audio44k1Tick = Tick<44_100, 1>
+export type MpegPtsTick = Tick<90_000, 1>
+export type Ntsc60Frame = Tick<60_000, 1_001>
+export type Sim128Tick = Tick<128, 1>
+
+// Fixed-timestep accumulator: feed it real frame deltas, run the returned
+// number of fixed steps, then interpolate with `alpha`.
+//
+// The target spec constrains the rate with
+// `where HzNum <= HzDen * NS_PER_SEC` so a step is never shorter than 1 ns
+// (`alpha` would divide by zero). kor1 cannot attach `where` to a struct, so
+// `advance` guards `stepNs == 0` instead.
+export struct FixedStepLoop<meta HzNum: u64, meta HzDen: u64> {
+    private tick: Tick<HzNum, HzDen>
+    private accNs: u64
+    private maxFrameNs: u64
+    private maxStepsPerFrame: u32
+    private lastAlpha: f64
+
+    export pure static func new(maxFrameDelta: Duration, maxStepsPerFrame: u32): FixedStepLoop<HzNum, HzDen> =>
+    FixedStepLoop<HzNum, HzDen> {
+        tick: Tick<HzNum, HzDen>.zero(),
+        accNs: 0,
+        maxFrameNs: maxFrameDelta.asNanos(),
+        maxStepsPerFrame: maxStepsPerFrame,
+        lastAlpha: 0.0
+    }
+
+    @inline(.always) export pure in func currentTick(): Tick<HzNum, HzDen> => this.tick
+
+    // Fraction [0, 1] of the way into the next fixed step.
+    @inline(.always) export pure in func alpha(): f64 => this.lastAlpha
+
+    // Accumulates one frame delta (clamped) and returns how many fixed
+    // steps the caller should run.
+    export inout func advance(frameDelta: Duration): u32 {
+        const deltaNs = frameDelta.asNanos()
+        const clamped = if deltaNs > this.maxFrameNs { this.maxFrameNs } else { deltaNs }
+        this.accNs = this.accNs +| clamped
+        let steps: u32 = 0
+        while steps < this.maxStepsPerFrame {
+            const curDur = this.tick.toDuration()
+            const nextTick = this.tick.next()
+            const nextDur = nextTick.toDuration()
+            const stepNs = nextDur.asNanos() -| curDur.asNanos()
+            if stepNs == 0 || this.accNs < stepNs {
+                break
+            }
+            this.accNs -= stepNs
+            this.tick = nextTick
+            steps += 1
+        }
+        const curDur2 = this.tick.toDuration()
+        const nextTick2 = this.tick.next()
+        const nextDur2 = nextTick2.toDuration()
+        const stepNs2 = nextDur2.asNanos() -| curDur2.asNanos()
+        this.lastAlpha = if stepNs2 == 0 {
+            0.0
+        } else {
+            clamp01(this.accNs.toF64() / stepNs2.toF64())
+        }
+        return steps
+    }
+}
+
+private pure func clamp01(v: f64): f64 =>
+if v < 0.0 {
+    0.0
+} else if v > 1.0 {
+    1.0
+} else {
+    v
+}

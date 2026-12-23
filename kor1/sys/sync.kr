@@ -1,6 +1,6 @@
 module sys.sync
 
-import core.atomic { Atomic, Ordering }
+import core.atomic { Atomic, LoadOrd, Ordering, StoreOrd }
 import core.intrinsics { trap }
 import sys.pal {
     alloc,
@@ -37,7 +37,7 @@ meta const USIZE_MAX: usize = 0xFFFFFFFFFFFFFFFF
 // Error algebra
 // ------------------------------------------------------------------
 
-export enum CancelErr {
+export enum CancelErr: u8 {
     Cancelled
 }
 
@@ -49,26 +49,40 @@ export enum SyncErr: u8 {
     OutOfMemory
 }
 
-// Generic enums and generic error channels are not lowered yet, so the
-// checked send outcome is a generic struct returned as an optional:
-// `null` means the item was accepted, non-null carries the rejected item.
-export enum SendErrKind: u8 {
-    Full,
-    Closed,
-    Cancelled
+// Target v0.2.4 shape: the rejected item rides the variant payload, so an
+// outcome cannot be observed without the item it carries. The `extend`
+// helpers keep the pre-migration call surface (isFull/isClosed/isCancelled/
+// intoItem) alive for existing callers.
+export enum SendErr<T> {
+    Full { export item: T },
+    Closed { export item: T },
+    Cancelled { export item: T }
 }
 
-export struct SendErr<T> {
-    export kind: SendErrKind
-    export item: T
+extend SendErr<T> {
+    export pure func isFull(): bool => switch this {
+        .Full { item } => true
+        .Closed { item } => false
+        .Cancelled { item } => false
+    }
 
-    export pure func isFull(): bool => this.kind == SendErrKind.Full
+    export pure func isClosed(): bool => switch this {
+        .Full { item } => false
+        .Closed { item } => true
+        .Cancelled { item } => false
+    }
 
-    export pure func isClosed(): bool => this.kind == SendErrKind.Closed
+    export pure func isCancelled(): bool => switch this {
+        .Full { item } => false
+        .Closed { item } => false
+        .Cancelled { item } => true
+    }
 
-    export pure func isCancelled(): bool => this.kind == SendErrKind.Cancelled
-
-    export pure move func intoItem(): T => move this.item
+    export pure move func intoItem(): T => switch this {
+        .Full { item } => move item
+        .Closed { item } => move item
+        .Cancelled { item } => move item
+    }
 }
 
 export enum RecvErr: u8 {
@@ -87,7 +101,13 @@ private func trapSyncErr(e: SyncErr): never {
 // Mutex / OsMutex
 // ------------------------------------------------------------------
 
-export class Mutex<T> {
+// `@interior_mut` + `: Share`: the PAL mutex serialises access, so a
+// `Mutex<T>` is shareable across threads whenever `T` is Send. The `handle`
+// and `value` field names and the static `withLock` shape are load-bearing:
+// kir lowering (ctrl_13.kr) intercepts them by owner/name and projects both
+// fields directly, so they cannot be renamed or turned into an instance form.
+@interior_mut
+export class Mutex<T>: Share {
     private handle: u64
     private value: T
 
@@ -131,7 +151,7 @@ export class Mutex<T> {
     // `unlock` releases it. Callers must not suspend, block, call foreign
     // code or take another lock between lock and unlock, and must unlock on
     // every path (there is no guard object in KOR-1).
-    export inout func lock() uses { Suspend, Lock } {
+    export in func lock() uses { Suspend, Lock } {
         mutexLock(PalHandle { rawId: this.handle })
     }
 
@@ -143,6 +163,22 @@ export class Mutex<T> {
         yield inout this.value
     }
 
+    @inline(.always)
+    export pure inout func getMut(): yield inout T {
+        yield inout this.value
+    }
+
+    // Moves the protected value out and releases the PAL mutex exactly once:
+    // `consume(move this)` suppresses the implicit `destroy` that would
+    // otherwise call `mutexDestroy` a second time on the same handle.
+    @inline(.always)
+    export move func intoInner(): T {
+        const val = move this.value
+        mutexDestroy(PalHandle { rawId: this.handle })
+        consume(move this)
+        return move val
+    }
+
     destroy {
         mutexDestroy(PalHandle { rawId: this.handle })
     }
@@ -152,7 +188,8 @@ export class Mutex<T> {
 // contract forbids Suspend/Blocking/Foreign/Lock body effects; the call
 // itself is `Blocking + Lock` rather than fiber `Suspend + Lock`, and it
 // is not cancellable (no CancelErr in the return error set).
-export class OsMutex<T> {
+@interior_mut
+export class OsMutex<T>: Share {
     private handle: u64
     private value: T
 
@@ -176,6 +213,11 @@ export class OsMutex<T> {
         // OS wait is treated as Blocking at source level. Unreachable
         // when intercepted.
         trap()
+    }
+
+    @inline(.always)
+    export pure inout func getMut(): yield inout T {
+        yield inout this.value
     }
 
     destroy {
@@ -222,43 +264,49 @@ export class Thread {
 // cannot import std.list (List<u64>) without crossing the layer DAG.
 // ------------------------------------------------------------------
 
-// The cancellation cell is a heap-allocated u64 (8 bytes). Every access
-// goes through `core.atomic` as `Atomic<u64>` so the parent's cancel()
-// and workers' isCancelled()/check() are data-race-free: cancel stores
-// Release, readers load Acquire. The raw cell pointer keeps
-// CancelToken.new(cell: u64*) source-compatible.
-private func loadCancelCell(cell: u64*): u64 {
-    const atom: Atomic<u64>* = raw {
-        ptrCast<Atomic<u64>> (cell)
+// The cancellation cell is a heap-allocated Atomic<u8>. Every access goes
+// through `core.atomic` so the parent's cancel() and workers'
+// isCancelled()/check() are data-race-free: cancel stores Release, readers
+// load Acquire. The raw cell pointer keeps CancelToken.new(cell: u64*)
+// source-compatible with pre-migration callers (the cell is only ever 0/1,
+// so reading its low byte as Atomic<u8> is exact on every supported target).
+private func loadCancelCell(cell: Atomic<u8>*): u8 {
+    return raw {
+        cell.*.loadOrd(LoadOrd.Acquire)
     }
-    return atom.*.load(Ordering.Acquire)
 }
 
-private func storeCancelCell(cell: u64*, v: u64) {
-    const atom: Atomic<u64>* = raw {
-        ptrCast<Atomic<u64>> (cell)
+private func storeCancelCell(cell: Atomic<u8>*, v: u8) {
+    raw {
+        cell.*.storeOrd(v, StoreOrd.Release)
     }
-    atom.*.store(v, Ordering.Release)
 }
 
 // The token shares the scope's cancellation cell by pointer value: copying
 // the cell pointer is what makes the flag shared. A null cell (the default
-// placeholder token used in fixtures) reads as never cancelled.
-export class CancelToken {
-    private cell: u64*
+// placeholder token used in fixtures) reads as never cancelled. The raw
+// pointer field is also what keeps the token in the callback region (rho_cb)
+// so it cannot silently escape the scope that owns the cell; a full
+// `CancelToken<'scope>` borrow is not expressible in KOR-1 yet.
+export struct CancelToken: Send + Share {
+    private flag: Atomic<u8>*
 
     export static func new(cell: u64*): CancelToken {
-        return CancelToken { cell }
+        return CancelToken { flag: raw {
+                ptrCast<Atomic<u8>> (cell)
+            } }
     }
 
-    export func isCancelled(): bool {
-        if this.cell == raw { ptrNull<u64>() } {
+    @inline(.always)
+    export pure in func isCancelled(): bool {
+        if this.flag == raw { ptrNull<Atomic<u8>> () } {
             return false
         }
-        return loadCancelCell(this.cell) != 0
+        return loadCancelCell(this.flag) != 0
     }
 
-    export func check() ! CancelErr {
+    @inline(.always)
+    export in func check(): void ! CancelErr {
         if this.isCancelled() {
             throw CancelErr.Cancelled
         }
@@ -273,7 +321,7 @@ export class TaskScope {
     private handles: u64*
     private handleCount: usize
     private handleCap: usize
-    private cancelledCell: u64*
+    private cancelledCell: Atomic<u8>*
 
     export init() {
         this.handles = raw {
@@ -288,11 +336,9 @@ export class TaskScope {
             trap()
         }
         this.cancelledCell = raw {
-            ptrCast<u64>(cellRaw)
+            ptrCast<Atomic<u8>> (cellRaw)
         }
-        raw {
-            ptrWrite(this.cancelledCell, 0)
-        }
+        storeCancelCell(this.cancelledCell, 0)
     }
 
     export func spawn<F, T>(entry: F, arg: T*) uses { Spawn, Alloc.Heap } {
@@ -337,17 +383,17 @@ export class TaskScope {
         this.handleCount += 1
     }
 
-    export func token(): CancelToken => CancelToken { cell: this.cancelledCell }
+    export func token(): CancelToken => CancelToken { flag: this.cancelledCell }
 
     export inout func cancel() {
-        if this.cancelledCell == raw { ptrNull<u64>() } {
+        if this.cancelledCell == raw { ptrNull<Atomic<u8>> () } {
             return
         }
         storeCancelCell(this.cancelledCell, 1)
     }
 
     export func isCancelled(): bool {
-        if this.cancelledCell == raw { ptrNull<u64>() } {
+        if this.cancelledCell == raw { ptrNull<Atomic<u8>> () } {
             return false
         }
         return loadCancelCell(this.cancelledCell) != 0
@@ -382,7 +428,7 @@ export class TaskScope {
                 alignOf<u64>()
             )
         }
-        if this.cancelledCell != raw { ptrNull<u64>() } {
+        if this.cancelledCell != raw { ptrNull<Atomic<u8>> () } {
             dealloc(
                 raw { ptrCast<u8>(this.cancelledCell) },
                 CELL_BYTES,
@@ -559,11 +605,11 @@ export class Channel<T> {
             this.acquire()
             if this.closedAtom.load(Ordering.Relaxed) != 0 {
                 this.release()
-                return SendErr<T> { kind: SendErrKind.Closed, item: move item }
+                return SendErr<T>.Closed { item: move item }
             }
             if this.senderPresent || !this.receiverPresent {
                 this.release()
-                return SendErr<T> { kind: SendErrKind.Full, item: move item }
+                return SendErr<T>.Full { item: move item }
             }
             raw {
                 ptrWrite(this.slot, move item)
@@ -577,11 +623,11 @@ export class Channel<T> {
         const count = this.countAtom.load(Ordering.Relaxed)
         if this.closedAtom.load(Ordering.Relaxed) != 0 {
             this.release()
-            return SendErr<T> { kind: SendErrKind.Closed, item: move item }
+            return SendErr<T>.Closed { item: move item }
         }
         if count >= this.cap {
             this.release()
-            return SendErr<T> { kind: SendErrKind.Full, item: move item }
+            return SendErr<T>.Full { item: move item }
         }
         const distToEnd = this.cap - this.head
         const tail = if count < distToEnd {

@@ -1,0 +1,185 @@
+// #expect_result(42)
+module conformance.m3_core_text_ok
+
+// Lane M3: exercises the migrated core.text surface end to end together
+// with the backward-compatible std.text FixedString and std.string String.
+//   - AsciiByte range refinement and AsciiStr zero-copy view
+//   - Utf8Err validation results and StrErr checked slicing
+//   - IStrPattern through the AsciiBytePattern and CharPattern wrappers
+//   - IStringSink through FixedString and String
+//   - String SSO -> heap -> SSO roundtrip over the union representation
+
+import core.text {
+    AsciiByte,
+    IStringSink,
+    Step,
+    StrErr,
+    asAsciiStr,
+    bytePattern,
+    charPattern,
+    checkedSlice,
+    isAsciiStr,
+    isCharBoundary,
+    validateUtf8
+}
+import std.string { String }
+import std.text { FixedString }
+
+func stepCode(s: Step): i32 => switch s {
+    case.Next => 1
+    case.Stop => 0
+}
+
+// One generic sink fill proves both implementors satisfy the contract.
+func fillSink<S: IStringSink>(inout sink: S) {
+    sink.writeStr("ab")
+    sink.writeChar(b'c' as char)
+}
+
+export func main(): i32 {
+    // --- AsciiByte: range refinement is a 1-byte value type ---
+    const a: AsciiByte = 65
+    if a != 65 {
+        return 1
+    }
+    if sizeOf<AsciiByte>() != 1 {
+        return 2
+    }
+
+    // --- AsciiStr: only constructed from proved-ASCII text ---
+    guard const view = asAsciiStr("hello") else {
+        return 3
+    }
+    if view.len() != 5 {
+        return 4
+    }
+    if view.at(0) != b'h' {
+        return 5
+    }
+    if view.asStr() != "hello" {
+        return 6
+    }
+    let notAscii: u8[2] = [0x41, 0x80]
+    if asAsciiStr(notAscii[0..2]) != null {
+        return 7
+    }
+    if !isAsciiStr("plain") {
+        return 8
+    }
+
+    // --- Utf8Err: valid input is null, invalid reports the offset ---
+    if validateUtf8("hello".bytes) != null {
+        return 9
+    }
+    guard const bad = validateUtf8([0x41, 0x80]) else {
+        return 10
+    }
+    if bad.validUpTo != 1 {
+        return 11
+    }
+    if const el = bad.errorLen {
+        if el != 1 {
+            return 12
+        }
+    } else {
+        return 13
+    }
+
+    // --- StrErr: checked slicing succeeds or throws the enum ---
+    const okSlice = checkedSlice("hello", 0, 2) catch (e) => "?"
+    if okSlice != "he" {
+        return 14
+    }
+    let caught = false
+    const badSlice = checkedSlice("hello", 0, 9) catch (e) => {
+        caught = e == StrErr.OutOfBounds
+        "x"
+    }
+    if !caught {
+        return 15
+    }
+    if badSlice != "x" {
+        return 16
+    }
+    if !isCharBoundary("hello", 2) {
+        return 17
+    }
+
+    // --- Step enum ---
+    if stepCode(Step.Next) != 1 || stepCode(Step.Stop) != 0 {
+        return 18
+    }
+
+    // --- IStrPattern through the value wrappers ---
+    guard const m = bytePattern(b':').findIn("ab:cd") else {
+        return 19
+    }
+    if m.start != 2 || m.end != 3 {
+        return 20
+    }
+    guard const cm = charPattern(b'l' as char).findIn("hello") else {
+        return 21
+    }
+    if cm.start != 2 || cm.end != 3 {
+        return 22
+    }
+    if charPattern(b'z' as char).matchPrefix("hello") != null {
+        return 23
+    }
+
+    // --- IStringSink through FixedString (bounded, no heap) ---
+    let fs = FixedString<8>.new()
+    fillSink(inout fs)
+    if fs.length() != 3 {
+        return 24
+    }
+    if fs.asStr() != "abc" {
+        return 25
+    }
+
+    // --- String: SSO -> heap -> SSO roundtrip ---
+    let s = String.new()
+    s.appendBytes("0123456789abcdef")
+    if s.isHeap() {
+        return 26
+    }
+    s.appendByte(b'X')
+    if !s.isHeap() {
+        return 27
+    }
+    if s.asStr() != "0123456789abcdefX" {
+        return 28
+    }
+    s.shrinkToFit()
+    if !s.isHeap() {
+        return 29
+    }
+    if s.asStr() != "0123456789abcdefX" {
+        return 30
+    }
+    // Heap -> SSO shrink once the content fits the inline buffer again.
+    s.clear()
+    s.appendBytes("tiny")
+    s.shrinkToFit()
+    if s.isHeap() {
+        return 31
+    }
+    if s.asStr() != "tiny" {
+        return 32
+    }
+    fillSink(inout s)
+    if s.asStr() != "tinyabc" {
+        return 33
+    }
+    let truncated = false
+    s.truncate(3) catch (e) => {
+        truncated = true
+    }
+    if truncated {
+        return 34
+    }
+    if s.asStr() != "tin" {
+        return 35
+    }
+    return 42
+}

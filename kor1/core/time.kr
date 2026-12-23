@@ -1,0 +1,322 @@
+module core.time
+
+// Lane M4: portable time vocabulary for kor1.
+//
+// Zero OS imports, zero heap, zero sys.pal: this module owns only clock
+// domain tags, unit constants and value types. OS clocks live in sys.pal
+// and are wired up by std.time. Target spec: docs/plans/target-time-api.kr.
+//
+// Items from the target spec that kor1 cannot express today (each has an
+// honest equivalent below, or is left to std.time):
+//   - `meta const` aggregate members (Duration.ZERO/MAX, UtcTime.UNIX_EPOCH):
+//     kor1 folds scalar meta expressions only, so these are static funcs.
+//   - `meta func dur(str[])` tagged templates: meta functions are not
+//     implemented; std.time.parseDuration is the runtime equivalent.
+//   - `formatHuman<S: IStringSink>`: core.text does not exist in the kor1
+//     tree (the sink lives in std.text/std.io, which core may not import).
+//     `human()` exposes the unit-selection logic and std.time formats it.
+//   - `Deadline.after/remaining/isExpired` over `C: IClock<Domain = D>`:
+//     associated-type equality arguments are not supported, so Deadline
+//     takes an explicit `now` instant; std.time adds clock-based helpers.
+
+// ------------------------------------------------------------------
+// Clock domains
+// ------------------------------------------------------------------
+
+// Phantom tags for `Instant<D>`: a domain carries no payload and no runtime
+// size, it only separates incompatible timelines at compile time. Sealed so
+// the set of domains stays closed; each tag states whether its timeline
+// includes suspend time and whether it is deterministic (replayable).
+export sealed interface IClockDomain {
+    meta const INCLUDES_SUSPEND: bool
+    meta const IS_DETERMINISTIC: bool
+}
+
+export struct Monotonic: IClockDomain {
+    export meta const INCLUDES_SUSPEND = false
+    export meta const IS_DETERMINISTIC = false
+}
+
+export struct Boottime: IClockDomain {
+    export meta const INCLUDES_SUSPEND = true
+    export meta const IS_DETERMINISTIC = false
+}
+
+export struct ProcessCpu: IClockDomain {
+    export meta const INCLUDES_SUSPEND = false
+    export meta const IS_DETERMINISTIC = false
+}
+
+export struct SimVirtual: IClockDomain {
+    export meta const INCLUDES_SUSPEND = true
+    export meta const IS_DETERMINISTIC = true
+}
+
+// ------------------------------------------------------------------
+// Unit constants
+// ------------------------------------------------------------------
+
+export meta const NS_PER_US: u64 = 1_000
+export meta const NS_PER_MS: u64 = 1_000_000
+export meta const NS_PER_SEC: u64 = 1_000_000_000
+export meta const NS_PER_MIN: u64 = 60 * NS_PER_SEC
+export meta const NS_PER_HOUR: u64 = 60 * NS_PER_MIN
+export meta const NS_PER_DAY: u64 = 24 * NS_PER_HOUR
+
+// Sub-second nanoseconds: `0..1_000_000_000`. NOTE: kor1 stores `..` and
+// `..=` bounds but does not yet distinguish them when validating, so the
+// exclusive upper bound is metadata only (as all refinements are).
+export type SubsecNanos = u32 in 0..1_000_000_000
+
+export enum TimeErr: u8 {
+    Overflow,
+    Underflow,
+    ClockMovedBackward,
+    InvalidLiteral,
+    InvalidDate,
+    InvalidTime
+}
+
+// Magnitude class chosen by `Duration.human()`.
+export enum HumanUnit: u8 {
+    Nanos,
+    Micros,
+    Millis,
+    Secs
+}
+
+// Whole units plus two fractional digits, e.g. { value: 1, frac2: 50,
+// unitKind: Millis } prints as "1.50ms". Rendering lives in std.time because
+// only the std layer has the text sinks.
+@layout(.c)
+export struct HumanDuration {
+    export value: u64
+    export frac2: u64
+    export unitKind: HumanUnit
+}
+
+// ------------------------------------------------------------------
+// Duration
+// ------------------------------------------------------------------
+
+// Non-negative span in nanoseconds. Saturating (`addSat`) and checked
+// (`checkedAdd`) arithmetic coexist so callers choose the failure mode.
+@layout(.transparent)
+export struct Duration {
+    private ns: u64
+
+    // Target spec: `meta const ZERO` / `MAX`. Aggregate meta constants do
+    // not fold in kor1, so they are ordinary static funcs.
+    @inline(.always) export pure static func zero(): Duration => Duration { ns: 0 }
+
+    @inline(.always) export pure static func max(): Duration => Duration { ns: 0xFFFF_FFFF_FFFF_FFFF }
+
+    @inline(.always) export pure static func fromNanos(n: u64): Duration => Duration { ns: n }
+
+    // Unchecked scaling conversions: the target spec trusts the caller's
+    // range here; use `tryFromSecs` for overflow-checked seconds.
+    @inline(.always) export pure static func fromMicros(us: u64): Duration => Duration { ns: us * NS_PER_US }
+
+    @inline(.always) export pure static func fromMillis(ms: u64): Duration => Duration { ns: ms * NS_PER_MS }
+
+    @inline(.always) export pure static func fromSecs(s: u64): Duration => Duration { ns: s * NS_PER_SEC }
+
+    @inline(.always) export pure static func tryFromSecs(s: u64): Duration? {
+        if const t = s *? NS_PER_SEC {
+            return Duration { ns: t }
+        }
+        return null
+    }
+
+    @inline(.always) export pure in func isZero(): bool => this.ns == 0
+
+    @inline(.always) export pure in func asNanos(): u64 => this.ns
+
+    @inline(.always) export pure in func asMicros(): u64 => this.ns / NS_PER_US
+
+    @inline(.always) export pure in func asMillis(): u64 => this.ns / NS_PER_MS
+
+    @inline(.always) export pure in func asSecs(): u64 => this.ns / NS_PER_SEC
+
+    @inline(.always) export pure in func subsecNanos(): SubsecNanos => (this.ns % NS_PER_SEC) as SubsecNanos
+
+    @inline(.always) export pure in func asSecsF64(): f64 => this.ns.toF64() / 1_000_000_000.0
+
+    // Rounds up so a non-zero sub-millisecond span still reports 1 ms.
+    @inline(.always) export pure in func asMillisCeil(): u64 =>
+    if this.ns == 0 { 0 } else { ((this.ns - 1) / NS_PER_MS) + 1 }
+
+    @inline(.always) export pure in func addSat(o: Duration): Duration => Duration { ns: this.ns +| o.ns }
+
+    @inline(.always) export pure in func subSat(o: Duration): Duration => Duration { ns: this.ns -| o.ns }
+
+    @inline(.always) export pure in func mulSat(k: u64): Duration => Duration { ns: this.ns *| k }
+
+    @inline(.always) export pure in func checkedAdd(o: Duration): Duration? {
+        if const v = this.ns +? o.ns {
+            return Duration { ns: v }
+        }
+        return null
+    }
+
+    @inline(.always) export pure in func checkedSub(o: Duration): Duration? {
+        if const v = this.ns -? o.ns {
+            return Duration { ns: v }
+        }
+        return null
+    }
+
+    @inline(.always) export pure in func checkedDiv(d: u64): Duration? {
+        if d == 0 {
+            return null
+        }
+        return Duration { ns: this.ns / d }
+    }
+
+    // Picks the largest unit that keeps the whole part >= 1, then splits it
+    // into whole units and two fractional digits (truncated).
+    @inline(.always) export pure in func human(): HumanDuration {
+        if this.ns < NS_PER_US {
+            return HumanDuration { value: this.ns, frac2: 0, unitKind: HumanUnit.Nanos }
+        }
+        if this.ns < NS_PER_MS {
+            return humanFixed(this.ns, NS_PER_US, HumanUnit.Micros)
+        }
+        if this.ns < NS_PER_SEC {
+            return humanFixed(this.ns, NS_PER_MS, HumanUnit.Millis)
+        }
+        return humanFixed(this.ns, NS_PER_SEC, HumanUnit.Secs)
+    }
+}
+
+private pure func humanFixed(ns: u64, unitDiv: u64, u: HumanUnit): HumanDuration =>
+HumanDuration { value: ns / unitDiv, frac2: ((ns % unitDiv) * 100) / unitDiv, unitKind: u }
+
+// ------------------------------------------------------------------
+// Instant / Deadline
+// ------------------------------------------------------------------
+
+// A point on clock domain D's timeline, stored as nanoseconds (8 B). D is
+// phantom: `Instant<Monotonic>` and `Instant<Boottime>` are distinct types
+// with identical layout, so mixing domains is a type error while values
+// stay cheap.
+@layout(.transparent)
+export struct Instant<D: IClockDomain = Monotonic> {
+    private ticksNs: u64
+
+    // Raw constructor for clock drivers (`sys.pal` wrappers in std.time).
+    @inline(.always) export raw pure static func fromTicks(ticksNs: u64): Instant<D> =>
+    Instant<D> { ticksNs }
+
+    @inline(.always) export pure in func ticks(): u64 => this.ticksNs
+
+    @inline(.always) export pure in func addSat(d: Duration): Instant<D> =>
+    Instant<D> { ticksNs: this.ticksNs +| d.asNanos() }
+
+    @inline(.always) export pure in func checkedAdd(d: Duration): Instant<D>? {
+        if const t = this.ticksNs +? d.asNanos() {
+            return Instant<D> { ticksNs: t }
+        }
+        return null
+    }
+
+    @inline(.always) export pure in func checkedSub(d: Duration): Instant<D>? {
+        if const t = this.ticksNs -? d.asNanos() {
+            return Instant<D> { ticksNs: t }
+        }
+        return null
+    }
+
+    // NOTE: kor1's call-site generic inference is loose (it accepts
+    // `Box<i32>.same(Box<i64>)`), so a mismatched domain passed to a
+    // *generic* parameter is not always rejected; concrete parameter types
+    // (`needsMonotonic(Instant<Monotonic>)`) do reject it.
+    @inline(.always) export pure in func checkedSince(earlier: Instant<D>): Duration? {
+        if const diff = this.ticksNs -? earlier.ticksNs {
+            return Duration.fromNanos(diff)
+        }
+        return null
+    }
+
+    @inline(.always) export pure in func saturatingSince(earlier: Instant<D>): Duration =>
+    Duration.fromNanos(this.ticksNs -| earlier.ticksNs)
+}
+
+// A target instant plus the queries a wait loop needs. The target spec's
+// clock-typed helpers (`after`, `remaining`, `isExpired` over
+// `C: IClock<Domain = D>`) need associated-type equality arguments, which
+// kor1 does not support; pass `now` explicitly instead.
+@layout(.transparent)
+export struct Deadline<D: IClockDomain = Monotonic> {
+    private target: Instant<D>
+
+    @inline(.always) export pure static func at(t: Instant<D>): Deadline<D> => Deadline<D> { target: t }
+
+    @inline(.always) export pure in func instant(): Instant<D> => this.target
+
+    @inline(.always) export pure in func remainingFrom(now: Instant<D>): Duration =>
+    this.target.saturatingSince(now)
+
+    @inline(.always) export pure in func isExpiredAt(now: Instant<D>): bool =>
+    now.ticks() >= this.target.ticks()
+}
+
+// ------------------------------------------------------------------
+// Wall-clock civil timestamps
+// ------------------------------------------------------------------
+
+// UTC civil timestamp: seconds since the Unix epoch plus sub-second nanos.
+@layout(.c)
+export struct UtcTime {
+    private unixSecs: i64
+    private nanos: SubsecNanos
+
+    // Target spec: `meta const UNIX_EPOCH` (aggregate meta constants do not fold).
+    @inline(.always) export pure static func unixEpoch(): UtcTime => UtcTime { unixSecs: 0, nanos: 0 }
+
+    @inline(.always) export pure static func fromUnix(secs: i64, nanos: SubsecNanos = 0): UtcTime =>
+    UtcTime { unixSecs: secs, nanos }
+
+    @inline(.always) export pure in func unixSeconds(): i64 => this.unixSecs
+
+    @inline(.always) export pure in func subsecNanos(): SubsecNanos => this.nanos
+
+    @inline(.always) export pure in func unixMillis(): i64 =>
+    (this.unixSecs * 1_000) + (this.nanos / 1_000_000).toI64()
+}
+
+// TAI timestamp: SI seconds on the continuous atomic scale. Converting to
+// UTC needs the caller-supplied TAI-UTC offset (leap seconds are policy,
+// not arithmetic).
+@layout(.c)
+export struct TaiTime {
+    private taiSecs: i64
+    private nanos: SubsecNanos
+
+    @inline(.always) export pure static func fromTai(secs: i64, nanos: SubsecNanos = 0): TaiTime =>
+    TaiTime { taiSecs: secs, nanos }
+
+    @inline(.always) export pure in func taiSeconds(): i64 => this.taiSecs
+
+    @inline(.always) export pure in func subsecNanos(): SubsecNanos => this.nanos
+
+    @inline(.always) export pure in func toUtc(taiMinusUtcSecs: i32): UtcTime =>
+    UtcTime.fromUnix(this.taiSecs - taiMinusUtcSecs.toI64(), this.nanos)
+}
+
+// ------------------------------------------------------------------
+// Clock interfaces
+// ------------------------------------------------------------------
+
+export interface IClock {
+    type Domain: IClockDomain
+    type Effects: effects = { Clock }
+    type Forbids: forbids = {}
+    in func now(): Instant<Domain> uses Effects forbids Forbids
+}
+
+export interface IWallClock {
+    type Effects: effects = { Clock }
+    type Forbids: forbids = {}
+    in func wallNow(): UtcTime uses Effects forbids Forbids
+}

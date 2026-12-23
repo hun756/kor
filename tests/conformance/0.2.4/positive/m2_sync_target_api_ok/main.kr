@@ -1,0 +1,100 @@
+// #expect_result(42)
+module conformance.m2_sync_target_api_ok
+
+import sys.sync {
+    CancelErr,
+    CancelToken,
+    Channel,
+    Mutex,
+    OsMutex,
+    RecvErr,
+    SendErr,
+    TaskScope
+}
+
+// Lane M2: runtime pin of the target sys.sync surface.
+//   - SendErr<T> is a generic enum whose variants carry the rejected item;
+//     the extend helpers keep isFull/isClosed/isCancelled/intoItem working.
+//   - CancelToken is a Send + Share struct with `in` accessors.
+//   - Mutex/OsMutex/Channel/TaskScope keep their checked and blocking paths.
+func main(): i32 uses { Alloc.Heap, Spawn, Suspend, Lock, Blocking } {
+    // --- SendErr<T> enum payloads -------------------------------------
+    let se = SendErr<i64>.Full { item: 5 }
+    if !se.isFull() || se.isClosed() || se.isCancelled() {
+        return -1
+    }
+    if (move se).intoItem() != 5 {
+        return -2
+    }
+
+    let ch = Channel<i64>.bounded(1)
+    if const accepted = ch.trySendChecked(7) {
+        const _ = accepted
+        return -3
+    }
+    if const full = ch.trySendChecked(8) {
+        if !full.isFull() || (move full).intoItem() != 8 {
+            return -4
+        }
+    } else {
+        return -5
+    }
+    ch.close()
+    if const closed = ch.trySendChecked(9) {
+        if !closed.isClosed() || (move closed).intoItem() != 9 {
+            return -6
+        }
+    } else {
+        return -7
+    }
+    if const buffered = ch.tryRecvChecked() {
+        if buffered != 7 {
+            return -8
+        }
+    } else {
+        return -9
+    }
+    const afterClose = ch.tryRecvChecked() catch (e) => switch e {
+        RecvErr.Empty => 0
+        RecvErr.Closed => 1
+        RecvErr.Cancelled => 2
+    }
+    if afterClose != 1 {
+        return -10
+    }
+
+    // --- Mutex / OsMutex ----------------------------------------------
+    let m = Mutex<i64>.new(41)
+    let acc: i64 = 0
+    lock (v = m) {
+        v += 1
+        acc = v
+    }
+    let om = OsMutex<i64>.new(0)
+    OsMutex.withLock(inout om, fn(inout v: i64) {
+        v += 1
+    })
+    if acc != 42 {
+        return -11
+    }
+
+    // --- CancelToken + TaskScope -------------------------------------
+    if CancelToken.new(raw { ptrNull<u64>() }).isCancelled() {
+        return -12
+    }
+    let scopeCode: i32 = 0
+    scope (s) {
+        s.cancel()
+        const tok = s.token()
+        if !tok.isCancelled() {
+            scopeCode = -1
+        }
+        tok.check() catch (e) => switch e {
+            CancelErr.Cancelled => scopeCode = 1
+        }
+    }
+    if scopeCode != 1 {
+        return -13
+    }
+    return acc as i32
+}
