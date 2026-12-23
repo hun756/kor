@@ -1,5 +1,10 @@
 module syntax.parser_core
 
+// Token-level cursor primitives shared by every parser module: trivia
+// skipping (lossless - trivia stays in the token stream), token spelling
+// checks, Pratt precedence, and balanced-delimiter skips. Nothing here
+// consumes a token without the caller asking for it.
+
 import std.str { Str, strEq }
 import std.list { List }
 import syntax.kind {
@@ -21,13 +26,8 @@ export func isTrivia(k: TokKind): bool => switch k {
 }
 
 export func skipTrivia(toks: Token[], inout pos: usize) {
-    while pos < toks.len {
-        const k = toks[pos].kind
-        if k == .Whitespace || k == .Newline || k == .LineComment || k == .DocComment || k == .BlockComment {
-            pos += 1
-        } else {
-            break
-        }
+    while pos < toks.len && isTrivia(toks[pos].kind) {
+        pos += 1
     }
 }
 
@@ -58,8 +58,7 @@ export func prevSig(toks: Token[], from: usize): usize {
     let i = from
     while i > 0 {
         i -= 1
-        const k = toks[i].kind
-        if k != .Whitespace && k != .Newline && k != .LineComment && k != .DocComment && k != .BlockComment {
+        if !isTrivia(toks[i].kind) {
             return i
         }
     }
@@ -89,6 +88,40 @@ export func tokIs(src: Str, toks: Token[], i: usize, lit: Str): bool {
         k += 1
     }
     return true
+}
+
+// Skip a dotted path (`a.b.c`) starting at pos. Each segment after the dot
+// must be an Ident, or also a Keyword when allowKeyword. pos ends just past
+// the last consumed segment; a trailing dot is left in place.
+export func skipDottedPath(src: Str, toks: Token[], inout pos: usize, allowKeyword: bool) {
+    loop {
+        let dot = pos
+        skipTrivia(toks, inout dot)
+        if dot < toks.len && tokIs(src, toks, dot, ".") {
+            let seg = dot + 1
+            skipTrivia(toks, inout seg)
+            const ok = if allowKeyword {
+                seg < toks.len && (toks[seg].kind == .Ident || toks[seg].kind == .Keyword)
+            } else {
+                seg < toks.len && toks[seg].kind == .Ident
+            }
+            if ok {
+                pos = seg + 1
+                continue
+            }
+        }
+        break
+    }
+}
+
+// True when toks[i] is a keyword that starts a new statement, so an
+// expression on its left cannot continue across it.
+export func isStmtKeyword(src: Str, toks: Token[], i: usize): bool {
+    if i >= toks.len || toks[i].kind != .Keyword {
+        return false
+    }
+    const kw = tokText(src, toks[i])
+    return strEq(kw, "return") || strEq(kw, "let") || strEq(kw, "const") || strEq(kw, "guard") || strEq(kw, "defer") || strEq(kw, "errdefer") || strEq(kw, "break") || strEq(kw, "continue")
 }
 
 // Pre-order span node for expression-level constructs: flat siblings that
@@ -369,33 +402,47 @@ export func tryGenericArgs(src: Str, toks: Token[], inout pos: usize): bool {
     return false
 }
 
-export func skipAngleTokens(src: Str, toks: Token[], inout pos: usize) {
-    if pos >= toks.len || !tokIs(src, toks, pos, "<") {
+// Consume a balanced `open ... close` run starting at pos, leaving pos just
+// past the matching close (or at end of input when unterminated). The
+// delimiters themselves stay in the token stream.
+func skipBalanced(src: Str, toks: Token[], inout pos: usize, open: Str, close: Str) {
+    if pos >= toks.len || !tokIs(src, toks, pos, open) {
         return
     }
     let depth: i32 = 1
     pos += 1
     while pos < toks.len && depth > 0 {
-        if tokIs(src, toks, pos, "<") {
+        if tokIs(src, toks, pos, open) {
             depth += 1
-        } else if tokIs(src, toks, pos, ">") {
+        } else if tokIs(src, toks, pos, close) {
             depth -= 1
         }
         pos += 1
     }
 }
 
+export func skipAngleTokens(src: Str, toks: Token[], inout pos: usize) {
+    skipBalanced(src, toks, inout pos, "<", ">")
+}
+
 export func skipParenTokens(src: Str, toks: Token[], inout pos: usize) {
-    if pos >= toks.len || !tokIs(src, toks, pos, "(") {
-        return
-    }
-    let depth: i32 = 1
-    pos += 1
-    while pos < toks.len && depth > 0 {
-        if tokIs(src, toks, pos, "(") {
-            depth += 1
-        } else if tokIs(src, toks, pos, ")") {
-            depth -= 1
+    skipBalanced(src, toks, inout pos, "(", ")")
+}
+
+export func skipBraceTokens(src: Str, toks: Token[], inout pos: usize) {
+    skipBalanced(src, toks, inout pos, "{", "}")
+}
+
+// Advance to the end of the logical line, skipping balanced `{ ... }`
+// groups whole so a multi-line body does not terminate the scan early.
+export func parseToLineEnd(src: Str, toks: Token[], inout pos: usize) {
+    while pos < toks.len {
+        if toks[pos].kind == .Newline {
+            break
+        }
+        if tokIs(src, toks, pos, "{") {
+            skipBraceTokens(src, toks, inout pos)
+            continue
         }
         pos += 1
     }
