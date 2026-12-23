@@ -1,3 +1,6 @@
+// Core lowering dispatch: block/statement/expression walkers and the node-kind
+// router that hands each construct to a focused `ctrl_*` module. Also owns the
+// shared function-body, return and early-return drivers.
 module kir.ctrl
 
 import kir.ctx {
@@ -14,7 +17,6 @@ import kir.ctx {
 import kir.ctx_meta { withBitfield, withMember }
 import kir.ctx_eval {
     SK_AGGREGATE,
-    arrayLenOf,
     badE,
     bindAliasSlot,
     bindFind,
@@ -74,7 +76,6 @@ import kir.ctx_lookup {
     placeEId,
     ptrIsMut,
     resultOkTy,
-    sliceElemOf,
     tokByte,
     tokMagnitude,
     u8Of,
@@ -109,8 +110,6 @@ import kir.emit_inst {
     gammaVoid,
     optionNone,
     setResults2,
-    sliceLen,
-    slicePtr,
     zeroOf
 }
 import kir.emit_mem {
@@ -217,7 +216,6 @@ import kir.ctrl_atomic {
     lowerArrayLitNode,
     lowerBecomeNode,
     lowerCalleeNode,
-    storeOptionSretImpl,
     lowerReturnNodeImpl
 }
 import kir.ctrl_closure { lowerCatchNode, lowerClosureExprNode, lowerCoalesceNode }
@@ -253,6 +251,7 @@ import kir.ctrl_stmt {
 }
 import kir.ctrl_with {
     selectEarlyReturnImpl,
+    seqPseudoMemberE,
     tryPropAssign,
     propYieldPlaceE,
     peekOwnerItemOf,
@@ -634,6 +633,200 @@ func lowerStmtNodeImpl(
 // here via exprNodeAt; unconverted kinds fall back to the token walker
 // confined to the node's span.
 
+// Field/member expression: tuple and struct fields, enum variants and common
+// payload fields, bitfields, property getters, yield places, array/slice
+// pseudo-members and qualified `meta const` reads.
+func lowerFieldExprNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32,
+    want: u32,
+    exprPos: bool, mv: ModView,
+    inout hook: poly<LowerHook>): EVal uses { Alloc.Heap, Env } {
+    const baseId = firstChildOf(mv.nodes, nodeId)
+    if baseId == NO_NODE {
+        return badE()
+    }
+    let cur = lowerExprNodeImpl(
+        inout m,
+        inout c,
+        inout interner,
+        baseId,
+        want,
+        exprPos, mv, hook)
+    const mTok = fieldMemberTok(mv, nodeId, baseId)
+    const mIsInt = mTok != NO_VAL && mTok.toUsize() < mv.toks.len && mv.toks[mTok.toUsize()].kind == TokKind.IntLit
+    if mIsInt {
+        let aggTyT = cur.ty
+        if aggTyT != NO_TY && typeTagOf(m, aggTyT) == KTY_PTR {
+            aggTyT = pointeeOf(m, aggTyT)
+        }
+        if aggTyT != NO_TY && typeTagOf(m, aggTyT) == KTY_STRUCT {
+            const idxT = tokMagnitude(c, mTok.toUsize(), mv).toU32()
+            if idxT < fieldCountOf(m, aggTyT) {
+                const basePtrT = if cur.ptr != NO_VAL {
+                    cur.ptr
+                } else {
+                    cur.v
+                }
+                if basePtrT != NO_VAL {
+                    const fTyT = fieldTypeAt(m, aggTyT, idxT)
+                    let fsemaT: TyId = TY_NONE
+                    if cur.placeId != TY_NONE && cur.placeId.toUsize() < c.types.pool.nodes.len() {
+                        const subT = applySubst(inout c, cur.placeId)
+                        if isTupleTy(c, subT) {
+                            fsemaT = tupleElemAt(c, subT, idxT.toUsize())
+                        }
+                    }
+                    const fpT = fieldPtr(inout m, inout c, basePtrT, idxT, cur.placeMut)
+                    if fpT != NO_VAL && fTyT != NO_TY {
+                        if isAggregateKir(m, fTyT) || typeTagOf(m, fTyT) == KTY_ARRAY {
+                            return placeEId(fTyT, fpT, fpT, fTyT, cur.placeMut, fsemaT)
+                        }
+                        const loadedT = memLoad(inout m, inout c, fpT, fTyT)
+                        return placeEId(fTyT, loadedT, fpT, fTyT, cur.placeMut, fsemaT)
+                    }
+                }
+            }
+        }
+        return badE()
+    }
+    const mSym = fieldNameSym(mv, nodeId, baseId)
+    if mSym != 0 && cur.v == NO_VAL && cur.sym != 0 {
+        const ti = findTypeItem(c, cur.sym)
+        // Qualified meta const (`SpinBackoff.MAX_STEP`): the base lowered
+        // to a bare type name, so the member is a compile-time constant.
+        if ti != NO_ITEM {
+            let metaField = badE()
+            if metaConstE(inout m, inout c, mSym, inout metaField) {
+                return metaField
+            }
+        }
+        if itemKindOf(c, ti) == 2 {
+            const tag = enumVariantTag(c, ti, mSym)
+            if tag != 0xFFFFFFFF {
+                if enumIsTagged(c, ti) {
+                    return variantTagOnly(inout m, inout c, ti, mSym)
+                }
+                return valE(
+                    u8Of(c),
+                    constInt(inout m, inout c, u8Of(c), tag, 0)
+                )
+            }
+        }
+    }
+    const seqE = seqPseudoMemberE(inout m, inout c, cur, mSym, inout interner)
+    if seqE.v != NO_VAL {
+        return seqE
+    }
+    let aggTyM: u32 = cur.ty
+    if aggTyM != NO_TY && typeTagOf(m, aggTyM) == KTY_PTR {
+        aggTyM = pointeeOf(m, aggTyM)
+    }
+    if mSym != 0 && aggTyM != NO_TY && isAggregateKir(m, aggTyM) {
+        let pOwner0 = ownerItemOfStructTy(inout m, inout c, aggTyM, inout interner)
+        if pOwner0 != NO_ITEM {
+            let gItem0 = methodItemOf(c, pOwner0, mSym)
+            if gItem0 != NO_ITEM && gItem0.toUsize() < c.module.items.len && (c.module.items[gItem0.toUsize()].fnFlags & FN_PROP_GET) != 0 {
+                let calleeG = withMember(cur, mSym)
+                return finishItemCallNode(
+                    inout m,
+                    inout c,
+                    inout interner,
+                    gItem0,
+                    NONE_MONO,
+                    calleeG,
+                    NO_NODE,
+                    want, mv, false, hook)
+            }
+            let yItem1 = findPropYieldItemKir(inout c, pOwner0, mSym)
+            if yItem1 != NO_ITEM {
+                let recvPtr0 = if cur.ptr != NO_VAL {
+                    cur.ptr
+                } else {
+                    cur.v
+                }
+                let thisSym0 = interner.intern("this")
+                let structTy0 = structTyOf(inout m, inout c, pOwner0)
+                let ptrTy0 = internPtr(inout m, structTy0, true)
+                let scope0 = bindScope(c)
+                let slot0 = bindAliasSlot(inout c, thisSym0, structTy0, ptrTy0, recvPtr0, TY_NONE, SK_AGGREGATE)
+                bindPush(inout c, thisSym0, slot0)
+                let pe0 = propYieldPlaceE(inout m, inout c, inout interner, yItem1, mv, hook)
+                bindRestore(inout c, scope0)
+                return pe0
+            }
+        }
+        const basePtr = if cur.ptr != NO_VAL {
+            cur.ptr
+        } else {
+            cur.v
+        }
+        if pOwner0 != NO_ITEM && itemKindOf(c, pOwner0) == 2 {
+            const cIdx = enumCommonFieldIndex(c, pOwner0, mSym)
+            if cIdx != 0xFFFFFFFF && basePtr != NO_VAL {
+                const fTyC = fieldTypeAt(m, aggTyM, cIdx)
+                if fTyC != NO_TY {
+                    const fsemaRaw = enumCommonTyIdAt(c, pOwner0, cIdx)
+                    const fsemaC = if fsemaRaw != TY_NONE {
+                        applySubst(inout c, fsemaRaw)
+                    } else {
+                        TY_NONE
+                    }
+                    const fpC = fieldPtr(inout m, inout c, basePtr, cIdx, cur.placeMut)
+                    if isAggregateKir(m, fTyC) || typeTagOf(m, fTyC) == KTY_ARRAY {
+                        return placeEId(fTyC, fpC, fpC, fTyC, cur.placeMut, fsemaC)
+                    }
+                    const loadedC = memLoad(inout m, inout c, fpC, fTyC)
+                    return placeEId(fTyC, loadedC, fpC, fTyC, cur.placeMut, fsemaC)
+                }
+            }
+            return withMember(cur, mSym)
+        }
+        const fIdx = fieldIndexOfStructTy(inout m, inout c, aggTyM, mSym, inout interner)
+        if fIdx != 0xFFFFFFFF && basePtr != NO_VAL {
+            let bfOwner = ownerItemOfStructTy(inout m, inout c, aggTyM, inout interner)
+            if bfOwner != NO_ITEM && bfOwner.toUsize() < c.module.items.len && c.module.items[bfOwner.toUsize()].layoutKind == LAYOUT_BITFIELD {
+                let bfSema = semaFieldTyOf(m, inout c, aggTyM, fIdx)
+                let accessTy = fieldTyKir(inout m, inout c, bfSema, 0)
+                let backingTy = fieldTypeAt(m, aggTyM, 0)
+                let bp = fieldPtr(inout m, inout c, basePtr, 0, cur.placeMut)
+                let tmp = withBitfield(placeEId(accessTy, NO_VAL, bp, backingTy, cur.placeMut, bfSema), bfOwner, fIdx)
+                let loaded = loadBitfieldValue(inout m, inout c, tmp)
+                return withBitfield(placeEId(accessTy, loaded, bp, backingTy, cur.placeMut, bfSema), bfOwner, fIdx)
+            }
+            const fTy = semaFieldTypeAt(m, c, aggTyM, fIdx)
+            const fsema = semaFieldTyOf(m, inout c, aggTyM, fIdx)
+            const fp = fieldPtr(
+                inout m,
+                inout c,
+                basePtr,
+                fIdx,
+                cur.placeMut
+            )
+            if isAggregateKir(m, fTy) || typeTagOf(m, fTy) == KTY_ARRAY {
+                return placeEId(fTy, fp, fp, fTy, cur.placeMut, fsema)
+            }
+            let packedLoad = bfOwner != NO_ITEM && bfOwner.toUsize() < c.module.items.len && c.module.items[bfOwner.toUsize()].layoutKind == LAYOUT_PACKED
+            let loadedVal = if packedLoad {
+                memLoadUnaligned(inout m, inout c, fp, fTy)
+            } else {
+                memLoad(inout m, inout c, fp, fTy)
+            }
+            return placeEId(
+                fTy,
+                loadedVal,
+                fp,
+                fTy,
+                cur.placeMut,
+                fsema
+            )
+        }
+    }
+    return withMember(cur, mSym)
+}
+
 export func lowerExprNodeImpl(
     inout m: KirModule,
     inout c: LCtx,
@@ -729,206 +922,7 @@ export func lowerExprNodeImpl(
         return namedE(sym)
     }
     if kind == NodeKind.FieldExpr {
-        const baseId = firstChildOf(mv.nodes, nodeId)
-        if baseId == NO_NODE {
-            return badE()
-        }
-        let cur = lowerExprNodeImpl(
-            inout m,
-            inout c,
-            inout interner,
-            baseId,
-            want,
-            exprPos, mv, hook)
-        const mTok = fieldMemberTok(mv, nodeId, baseId)
-        const mIsInt = mTok != NO_VAL && mTok.toUsize() < mv.toks.len && mv.toks[mTok.toUsize()].kind == TokKind.IntLit
-        if mIsInt {
-            let aggTyT = cur.ty
-            if aggTyT != NO_TY && typeTagOf(m, aggTyT) == KTY_PTR {
-                aggTyT = pointeeOf(m, aggTyT)
-            }
-            if aggTyT != NO_TY && typeTagOf(m, aggTyT) == KTY_STRUCT {
-                const idxT = tokMagnitude(c, mTok.toUsize(), mv).toU32()
-                if idxT < fieldCountOf(m, aggTyT) {
-                    const basePtrT = if cur.ptr != NO_VAL {
-                        cur.ptr
-                    } else {
-                        cur.v
-                    }
-                    if basePtrT != NO_VAL {
-                        const fTyT = fieldTypeAt(m, aggTyT, idxT)
-                        let fsemaT: TyId = TY_NONE
-                        if cur.placeId != TY_NONE && cur.placeId.toUsize() < c.types.pool.nodes.len() {
-                            const subT = applySubst(inout c, cur.placeId)
-                            if isTupleTy(c, subT) {
-                                fsemaT = tupleElemAt(c, subT, idxT.toUsize())
-                            }
-                        }
-                        const fpT = fieldPtr(inout m, inout c, basePtrT, idxT, cur.placeMut)
-                        if fpT != NO_VAL && fTyT != NO_TY {
-                            if isAggregateKir(m, fTyT) || typeTagOf(m, fTyT) == KTY_ARRAY {
-                                return placeEId(fTyT, fpT, fpT, fTyT, cur.placeMut, fsemaT)
-                            }
-                            const loadedT = memLoad(inout m, inout c, fpT, fTyT)
-                            return placeEId(fTyT, loadedT, fpT, fTyT, cur.placeMut, fsemaT)
-                        }
-                    }
-                }
-            }
-            return badE()
-        }
-        const mSym = fieldNameSym(mv, nodeId, baseId)
-        if mSym != 0 && cur.v == NO_VAL && cur.sym != 0 {
-            const ti = findTypeItem(c, cur.sym)
-            if itemKindOf(c, ti) == 2 {
-                const tag = enumVariantTag(c, ti, mSym)
-                if tag != 0xFFFFFFFF {
-                    if enumIsTagged(c, ti) {
-                        return variantTagOnly(inout m, inout c, ti, mSym)
-                    }
-                    return valE(
-                        u8Of(c),
-                        constInt(inout m, inout c, u8Of(c), tag, 0)
-                    )
-                }
-            }
-        }
-        let mname: Str = ""
-        if mSym != 0 {
-            mname = interner.resolve(mSym)
-        }
-        if mSym != 0 && cur.ty != NO_TY && typeTagOf(m, cur.ty) == KTY_ARRAY {
-            if strEq(mname, "len") {
-                return valE(
-                    usizeOf(c),
-                    constInt(
-                    inout m,
-                    inout c,
-                    usizeOf(c),
-                    arrayLenOf(m, cur.ty),
-                    0
-                    )
-                )
-            }
-        }
-        if mSym != 0 && cur.ty != NO_TY && typeTagOf(m, cur.ty) == KTY_SLICE {
-            if strEq(mname, "len") {
-                return valE(usizeOf(c), sliceLen(inout m, inout c, cur.v))
-            }
-            if strEq(mname, "ptr") {
-                const pty = internPtr(
-                    inout m,
-                    sliceElemOf(m, cur.ty),
-                    false
-                )
-                return valE(pty, slicePtr(inout m, inout c, cur.v))
-            }
-        }
-        let aggTyM: u32 = cur.ty
-        if aggTyM != NO_TY && typeTagOf(m, aggTyM) == KTY_PTR {
-            aggTyM = pointeeOf(m, aggTyM)
-        }
-        if mSym != 0 && aggTyM != NO_TY && isAggregateKir(m, aggTyM) {
-            let pOwner0 = ownerItemOfStructTy(inout m, inout c, aggTyM, inout interner)
-            if pOwner0 != NO_ITEM {
-                let gItem0 = methodItemOf(c, pOwner0, mSym)
-                if gItem0 != NO_ITEM && gItem0.toUsize() < c.module.items.len && (c.module.items[gItem0.toUsize()].fnFlags & FN_PROP_GET) != 0 {
-                    let calleeG = withMember(cur, mSym)
-                    return finishItemCallNode(
-                        inout m,
-                        inout c,
-                        inout interner,
-                        gItem0,
-                        NONE_MONO,
-                        calleeG,
-                        NO_NODE,
-                        want, mv, false, hook)
-                }
-                let yItem1 = findPropYieldItemKir(inout c, pOwner0, mSym)
-                if yItem1 != NO_ITEM {
-                    let recvPtr0 = if cur.ptr != NO_VAL {
-                        cur.ptr
-                    } else {
-                        cur.v
-                    }
-                    let thisSym0 = interner.intern("this")
-                    let structTy0 = structTyOf(inout m, inout c, pOwner0)
-                    let ptrTy0 = internPtr(inout m, structTy0, true)
-                    let scope0 = bindScope(c)
-                    let slot0 = bindAliasSlot(inout c, thisSym0, structTy0, ptrTy0, recvPtr0, TY_NONE, SK_AGGREGATE)
-                    bindPush(inout c, thisSym0, slot0)
-                    let pe0 = propYieldPlaceE(inout m, inout c, inout interner, yItem1, mv, hook)
-                    bindRestore(inout c, scope0)
-                    return pe0
-                }
-            }
-            const basePtr = if cur.ptr != NO_VAL {
-                cur.ptr
-            } else {
-                cur.v
-            }
-            if pOwner0 != NO_ITEM && itemKindOf(c, pOwner0) == 2 {
-                const cIdx = enumCommonFieldIndex(c, pOwner0, mSym)
-                if cIdx != 0xFFFFFFFF && basePtr != NO_VAL {
-                    const fTyC = fieldTypeAt(m, aggTyM, cIdx)
-                    if fTyC != NO_TY {
-                        const fsemaRaw = enumCommonTyIdAt(c, pOwner0, cIdx)
-                        const fsemaC = if fsemaRaw != TY_NONE {
-                            applySubst(inout c, fsemaRaw)
-                        } else {
-                            TY_NONE
-                        }
-                        const fpC = fieldPtr(inout m, inout c, basePtr, cIdx, cur.placeMut)
-                        if isAggregateKir(m, fTyC) || typeTagOf(m, fTyC) == KTY_ARRAY {
-                            return placeEId(fTyC, fpC, fpC, fTyC, cur.placeMut, fsemaC)
-                        }
-                        const loadedC = memLoad(inout m, inout c, fpC, fTyC)
-                        return placeEId(fTyC, loadedC, fpC, fTyC, cur.placeMut, fsemaC)
-                    }
-                }
-                return withMember(cur, mSym)
-            }
-            const fIdx = fieldIndexOfStructTy(inout m, inout c, aggTyM, mSym, inout interner)
-            if fIdx != 0xFFFFFFFF && basePtr != NO_VAL {
-                let bfOwner = ownerItemOfStructTy(inout m, inout c, aggTyM, inout interner)
-                if bfOwner != NO_ITEM && bfOwner.toUsize() < c.module.items.len && c.module.items[bfOwner.toUsize()].layoutKind == LAYOUT_BITFIELD {
-                    let bfSema = semaFieldTyOf(m, inout c, aggTyM, fIdx)
-                    let accessTy = fieldTyKir(inout m, inout c, bfSema, 0)
-                    let backingTy = fieldTypeAt(m, aggTyM, 0)
-                    let bp = fieldPtr(inout m, inout c, basePtr, 0, cur.placeMut)
-                    let tmp = withBitfield(placeEId(accessTy, NO_VAL, bp, backingTy, cur.placeMut, bfSema), bfOwner, fIdx)
-                    let loaded = loadBitfieldValue(inout m, inout c, tmp)
-                    return withBitfield(placeEId(accessTy, loaded, bp, backingTy, cur.placeMut, bfSema), bfOwner, fIdx)
-                }
-                const fTy = semaFieldTypeAt(m, c, aggTyM, fIdx)
-                const fsema = semaFieldTyOf(m, inout c, aggTyM, fIdx)
-                const fp = fieldPtr(
-                    inout m,
-                    inout c,
-                    basePtr,
-                    fIdx,
-                    cur.placeMut
-                )
-                if isAggregateKir(m, fTy) || typeTagOf(m, fTy) == KTY_ARRAY {
-                    return placeEId(fTy, fp, fp, fTy, cur.placeMut, fsema)
-                }
-                let packedLoad = bfOwner != NO_ITEM && bfOwner.toUsize() < c.module.items.len && c.module.items[bfOwner.toUsize()].layoutKind == LAYOUT_PACKED
-                let loadedVal = if packedLoad {
-                    memLoadUnaligned(inout m, inout c, fp, fTy)
-                } else {
-                    memLoad(inout m, inout c, fp, fTy)
-                }
-                return placeEId(
-                    fTy,
-                    loadedVal,
-                    fp,
-                    fTy,
-                    cur.placeMut,
-                    fsema
-                )
-            }
-        }
-        return withMember(cur, mSym)
+        return lowerFieldExprNode(inout m, inout c, inout interner, nodeId, want, exprPos, mv, inout hook)
     }
     if kind == NodeKind.CallExpr {
         const calleeId = firstChildOf(mv.nodes, nodeId)
@@ -1670,6 +1664,20 @@ export func lowerExprNodeImpl(
     return badE()
 }
 
+// Fold a tracked `meta const` into an integer literal EVal. Returns false
+// when the symbol is not in the meta table; `out` is left untouched then.
+func metaConstE(inout m: KirModule, inout c: LCtx, sym: u32, inout out: EVal): bool {
+    const mi = metaFind(c, sym)
+    if mi == NO_SLOT {
+        return false
+    }
+    const mt = metaTyOf(c, mi)
+    const lo = metaLoAt(c, mi)
+    const hi = metaHiAt(c, mi)
+    out = intLitE(mt, constInt(inout m, inout c, mt, lo, hi), lo, hi)
+    return true
+}
+
 export func callFieldDefaultGetter(
     inout m: KirModule,
     inout c: LCtx,
@@ -1878,14 +1886,6 @@ export func storeBitfieldValue(
     storeBitfieldValueImpl(inout m, inout c, dst, src)
 }
 
-// ------------------------------------------------------------------ statements
-
-// Splits an Option<T> into the sret payload + presence flag ABI used by
-// RS_OPTION_SRET functions (lower/signature.rs). Shared by `return expr` and
-// expression-bodied functions so both write the payload exactly once.
-export func storeOptionSret(inout m: KirModule, inout c: LCtx, v: EVal) uses { Alloc.Heap } {
-    storeOptionSretImpl(inout m, inout c, v)
-}
 class LowerHookImpl: LowerHook {
     export func expr(inout m: KirModule, inout c: LCtx, inout interner: Interner, nodeId: u32, want: u32, exprPos: bool, mv: ModView, inout hookSelf: poly<LowerHook>): EVal uses { Alloc.Heap, Env } => lowerExprNodeImpl(inout m, inout c, inout interner, nodeId, want, exprPos, mv, hookSelf)
     export func stmt(inout m: KirModule, inout c: LCtx, inout interner: Interner, stmtId: u32, want: u32, exprPos: bool, mv: ModView, inout hookSelf: poly<LowerHook>): EVal uses { Alloc.Heap, Env } => lowerStmtNodeImpl(inout m, inout c, inout interner, stmtId, want, exprPos, mv, hookSelf)
