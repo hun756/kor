@@ -199,7 +199,7 @@ fn hygiene_counts_five_pal_files() {
     );
     assert!(hygiene.status.success(), "check_hygiene.py failed: {text}");
     assert!(
-        text.contains("KOR1_SOURCE_HYGIENE_OK files=202 rt_externs=0"),
+        text.contains("KOR1_SOURCE_HYGIENE_OK files=207 rt_externs=0"),
         "unexpected hygiene output: {text}"
     );
     assert!(text.contains("pal_exports=46"), "{text}");
