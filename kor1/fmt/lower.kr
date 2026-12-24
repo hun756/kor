@@ -1,0 +1,878 @@
+module fmt.lower
+
+import std.list { List }
+import std.str { Str, strEq }
+import syntax.kind { NO_NODE, NodeKind, SyntaxNode, TokKind, Token }
+import syntax.tree { SyntaxTree, nodeEnd }
+import syntax.parser_core { prevLooksLikeType }
+import fmt.config { FmtConfig, trailingCommaMode }
+import fmt.comments {
+    SLOT_DANGLING,
+    SLOT_LEADING,
+    SLOT_NONE,
+    SLOT_TRAILING,
+    CommentMap,
+    blankBefore,
+    collectComments,
+    emitTrailing,
+    isFmtOff,
+    lineEnd,
+    lineStart,
+    offEndFor,
+    slotOf,
+    tokText
+}
+import fmt.ir {
+    GROUP_ALWAYS_BREAK,
+    PRESERVE_BUDGET,
+    TC_ALWAYS,
+    TC_NEVER,
+    DocBuilder,
+    DocOp
+}
+
+meta const NO_PREV: usize = 0xFFFFFFFFFFFFFFFF
+meta const DELIM_PAREN: u8 = 0
+meta const DELIM_BRACKET: u8 = 1
+meta const DELIM_BRACE: u8 = 2
+
+func isTrivia(k: TokKind): bool => switch k {
+    .Whitespace,
+    .Newline,
+    .LineComment,
+    .DocComment,
+    .BlockComment => true
+    _ => false
+}
+
+func prevNonTrivia(toks: Token[], from: usize): usize {
+    let i = from
+    while i > 0 {
+        i -= 1
+        if !isTrivia(toks[i].kind) {
+            return i
+        }
+    }
+    return NO_PREV
+}
+
+func nextNonTrivia(toks: Token[], from: usize): usize {
+    let i = from + 1
+    while i < toks.len {
+        if !isTrivia(toks[i].kind) {
+            return i
+        }
+        i += 1
+    }
+    return NO_PREV
+}
+
+func countBreaks(s: Str): u32 {
+    let n: u32 = 0
+    let i: usize = 0
+    while i < s.len {
+        if s[i] == b'\n' {
+            n += 1
+        } else if s[i] == b'\r' && (i + 1 >= s.len || s[i + 1] != b'\n') {
+            n += 1
+        }
+        i += 1
+    }
+    return n
+}
+
+func endsValue(text: Str): bool {
+    if text.len == 0 {
+        return false
+    }
+    const b = text[text.len - 1]
+    return (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_' || b == b')' || b == b']' || b == b'}' || b == b'"' || b == b'?'
+}
+
+func isBinaryOpText(text: Str): bool => switch text {
+    "+",
+    "-",
+    "*",
+    "/",
+    "%",
+    "==",
+    "!=",
+    "<=",
+    ">=",
+    "&&",
+    "||",
+    "&",
+    "|",
+    "^",
+    "<<",
+    ">>",
+    "+%",
+    "-%",
+    "*%",
+    "+|",
+    "-|",
+    "*|",
+    "+?",
+    "-?",
+    "*?",
+    "/?",
+    "=",
+    "+=",
+    "-=",
+    "*=",
+    "/=",
+    "%=",
+    "&=",
+    "|=",
+    "^=",
+    "<<=",
+    ">>=",
+    "=>" => true
+    _ => false
+}
+
+func matchAngle(src: Str, toks: Token[], open: usize): usize {
+    let depth: i32 = 1
+    let i = open + 1
+    while i < toks.len && depth > 0 {
+        const t = tokText(src, toks[i])
+        if strEq(t, "<") {
+            depth += 1
+        } else if strEq(t, ">") {
+            depth -= 1
+        } else if strEq(t, ">>") {
+            depth -= 2
+        } else if strEq(t, ">=") {
+            depth -= 1
+        }
+        if depth <= 0 {
+            return i
+        }
+        i += 1
+    }
+    return NO_PREV
+}
+
+func followsGenericUse(src: Str, toks: Token[], close: usize): bool {
+    const nx = nextNonTrivia(toks, close)
+    if nx == NO_PREV {
+        return false
+    }
+    const t = tokText(src, toks[nx])
+    return switch t {
+        "(",
+        ".",
+        ",",
+        ")",
+        ">",
+        ">>",
+        "[",
+        "?",
+        "{",
+        "]",
+        ":" => true
+        _ => false
+    }
+}
+
+func isPrimitiveTypeName(text: Str): bool => switch text {
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "i128",
+    "isize",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "u128",
+    "usize",
+    "f32",
+    "f64",
+    "bool",
+    "Str",
+    "void" => true
+    _ => false
+}
+
+func isTypeStartTok(src: Str, toks: Token[], idx: usize): bool {
+    if idx >= toks.len {
+        return false
+    }
+    const t = toks[idx]
+    if t.kind == .Keyword {
+        return isPrimitiveTypeName(tokText(src, t))
+    }
+    if t.kind != .Ident || t.len == 0 {
+        return false
+    }
+    const text = tokText(src, t)
+    if isPrimitiveTypeName(text) {
+        return true
+    }
+    const c = src[t.start]
+    return c >= b'A' && c <= b'Z'
+}
+
+func isGenericOpen(src: Str, toks: Token[], prevIdx: usize, curIdx: usize): bool {
+    if prevIdx == NO_PREV {
+        return false
+    }
+    if prevLooksLikeType(src, toks, prevIdx) {
+        return true
+    }
+    const first = nextNonTrivia(toks, curIdx)
+    if first == NO_PREV || !isTypeStartTok(src, toks, first) {
+        return false
+    }
+    const close = matchAngle(src, toks, curIdx)
+    if close == NO_PREV {
+        return false
+    }
+    return followsGenericUse(src, toks, close)
+}
+
+func newlineBetween(toks: Token[], from: usize, to: usize): bool {
+    let i = from + 1
+    while i < to && i < toks.len {
+        if toks[i].kind == .Newline {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// Preorder stack walk mapping every token to its innermost CST node so spacing
+// decisions read syntactic facts (binary vs unary, generic vs comparison).
+func innermostByTok(nodes: SyntaxNode[], tokLen: usize): List<u32> uses { Alloc.Heap } {
+    let inner = List<u32>.withCapacity(tokLen)
+    for i in 0..tokLen {
+        inner.push(NO_NODE)
+    }
+    let stack = List<u32>.new()
+    let depth: usize = 0
+    let ni: usize = 0
+    for tok in 0..tokLen {
+        while depth > 0 && nodeEnd(nodes[stack.asSlice()[depth - 1].toUsize()]) <= tok {
+            depth -= 1
+        }
+        while ni < nodes.len && nodes[ni].firstTok <= tok {
+            if nodes[ni].tokCount > 0 {
+                if depth < stack.len() {
+                    const _ = stack.set(depth, ni.toU32())
+                } else {
+                    stack.push(ni.toU32())
+                }
+                depth += 1
+            }
+            ni += 1
+        }
+        if depth > 0 {
+            const _ = inner.set(tok, stack.asSlice()[depth - 1])
+        }
+    }
+    (move stack).free()
+    return move inner
+}
+
+func innerKind(nodes: SyntaxNode[], inner: List<u32>, tokIdx: usize): NodeKind {
+    if tokIdx < inner.len() {
+        const id = inner.asSlice()[tokIdx]
+        if id != NO_NODE && id.toUsize() < nodes.len {
+            return nodes[id.toUsize()].kind
+        }
+    }
+    return NodeKind.SourceFile
+}
+
+// CST-informed horizontal spacing predicate. Returns true when a Space DocOp
+// is required between the two neighbouring non-trivia tokens.
+func needsSpace(
+    src: Str,
+    toks: Token[],
+    nodes: SyntaxNode[],
+    inner: List<u32>,
+    prevIdx: usize,
+    curIdx: usize,
+    angle: u32
+): bool {
+    const innerSlice = inner.asSlice()
+    const curInner: NodeKind = if curIdx < innerSlice.len && innerSlice[curIdx] != NO_NODE {
+        nodes[innerSlice[curIdx].toUsize()].kind
+    } else {
+        NodeKind.SourceFile
+    }
+    const prevInner: NodeKind = if prevIdx < innerSlice.len && innerSlice[prevIdx] != NO_NODE {
+        nodes[innerSlice[prevIdx].toUsize()].kind
+    } else {
+        NodeKind.SourceFile
+    }
+    const pt = toks[prevIdx]
+    const ct = toks[curIdx]
+    const p = tokText(src, pt)
+    const q = tokText(src, ct)
+    const pk = pt.kind
+    const qk = ct.kind
+    if pk == .FmtStrStart || pk == .FmtStrMid || pk == .FmtSpecTok {
+        return false
+    }
+    if qk == .FmtStrMid || qk == .FmtStrEnd || qk == .FmtSpecTok {
+        return false
+    }
+    if pk == .Ident && (qk == .StringLit || qk == .FmtStrStart) && pt.start + pt.len == ct.start {
+        return false
+    }
+    if strEq(p, "@") {
+        return prevInner == NodeKind.BindingPattern
+    }
+    if strEq(p, "(") || strEq(p, "[") || strEq(p, ".") || strEq(p, ".*") || strEq(p, "::") {
+        return false
+    }
+    if strEq(p, "..") || strEq(p, "..=") {
+        return false
+    }
+    if strEq(q, ".") {
+        if curInner == NodeKind.DotVariantExpr {
+            return !(strEq(p, "(") || strEq(p, "[") || strEq(p, "{") || strEq(p, ".") || strEq(p, "@"))
+        }
+        if curInner == NodeKind.FieldExpr || curInner == NodeKind.PostfixDerefExpr {
+            return false
+        }
+        return isBinaryOpText(p)
+    }
+    if strEq(q, ",") || strEq(q, ";") || strEq(q, ")") || strEq(q, "]") || strEq(
+        q,
+        ".*"
+    ) || strEq(q, "?") || strEq(q, ":") || strEq(q, "::") || strEq(q, "..") || strEq(q, "..=") {
+        return false
+    }
+    if strEq(q, "}") {
+        return !strEq(p, "{")
+    }
+    if strEq(q, "{") {
+        return !(strEq(p, "(") || strEq(p, "[") || strEq(p, "{"))
+    }
+    if strEq(q, "<") {
+        if curInner == NodeKind.TypeArgList || curInner == NodeKind.GenericParamList {
+            return false
+        }
+        return !isGenericOpen(src, toks, prevIdx, curIdx)
+    }
+    if strEq(q, ">") {
+        if curInner == NodeKind.TypeArgList || curInner == NodeKind.GenericParamList {
+            return false
+        }
+        return angle == 0
+    }
+    if strEq(q, ">>") {
+        if curInner == NodeKind.TypeArgList || curInner == NodeKind.GenericParamList {
+            return false
+        }
+        return angle < 2
+    }
+    if strEq(q, "(") {
+        if pk == .Ident || strEq(p, ")") || strEq(p, "]") || strEq(p, ">") || strEq(
+            p,
+            "?"
+        ) || strEq(p, ".*") || strEq(p, "!") {
+            return false
+        }
+        return true
+    }
+    if strEq(q, "[") {
+        if pk == .Ident || strEq(p, ")") || strEq(p, "]") || strEq(p, ">") || strEq(
+            p,
+            "?"
+        ) {
+            return false
+        }
+        return true
+    }
+    if strEq(q, "*?") {
+        if curInner == NodeKind.TypeRef || prevInner == NodeKind.TypeRef {
+            return false
+        }
+        return true
+    }
+    if strEq(q, "*") {
+        if curInner == NodeKind.TypeRef {
+            return false
+        }
+        const nx = nextNonTrivia(toks, curIdx)
+        if nx == NO_PREV {
+            return false
+        }
+        const nt = tokText(src, toks[nx])
+        if newlineBetween(toks, curIdx, nx) || strEq(nt, ")") || strEq(nt, ",") || strEq(
+            nt,
+            "]"
+        ) || strEq(nt, ";") || strEq(nt, "=") || strEq(nt, "=>") || strEq(nt, "!") || strEq(nt, ">") || strEq(
+            nt,
+            ">>"
+        ) || strEq(nt, "{") || strEq(nt, "?") || strEq(nt, "}") {
+            return false
+        }
+        return true
+    }
+    if strEq(q, "!") {
+        if strEq(p, "(") || strEq(p, "[") || strEq(p, "{") || strEq(p, ",") || strEq(
+            p,
+            "."
+        ) || strEq(p, "@") {
+            return false
+        }
+        return true
+    }
+    if strEq(p, "<") {
+        if prevInner == NodeKind.TypeArgList || prevInner == NodeKind.GenericParamList {
+            return false
+        }
+        return angle == 0
+    }
+    if strEq(p, ":") {
+        return true
+    }
+    if strEq(p, "!") {
+        if q.len > 0 && src[ct.start] >= b'A' && src[ct.start] <= b'Z' {
+            return true
+        }
+        return false
+    }
+    if strEq(p, "-") || strEq(p, "~") {
+        if prevInner == NodeKind.UnaryExpr {
+            return false
+        }
+        const pp = prevNonTrivia(toks, prevIdx)
+        if pp == NO_PREV || !endsValue(tokText(src, toks[pp])) {
+            return false
+        }
+        return true
+    }
+    if strEq(p, "*") {
+        if strEq(q, ")") || strEq(q, "]") || strEq(q, ",") || strEq(q, ";") || strEq(
+            q,
+            "?"
+        ) || strEq(q, "{") || strEq(q, ">") || strEq(q, ">>") {
+            return false
+        }
+        return true
+    }
+    if strEq(p, "?") {
+        return false
+    }
+    if isBinaryOpText(q) {
+        return true
+    }
+    if isBinaryOpText(p) {
+        return true
+    }
+    if strEq(p, ",") || strEq(p, ";") {
+        return true
+    }
+    if strEq(p, "{") || strEq(p, "}") {
+        return true
+    }
+    return true
+}
+
+func isKorLayout(cfg: FmtConfig): bool => cfg.lineWidth == 100 && cfg.indentWidth == 4 && cfg.trailingCommas == .Multiline && cfg.singleLineBlocks == .Simple
+
+func rangeHasNewline(src: Str, start: usize, end: usize): bool {
+    if end > src.len || start > end {
+        return false
+    }
+    let i = start
+    while i < end {
+        if src[i] == b'\n' || src[i] == b'\r' {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func sourceLineWidth(src: Str, start: usize, end: usize): u32 {
+    if start > src.len {
+        return 0
+    }
+    let ls = start
+    while ls > 0 {
+        if src[ls - 1] == b'\n' {
+            break
+        }
+        ls -= 1
+    }
+    let le = if end > src.len {
+        src.len
+    } else {
+        end
+    }
+    while le < src.len && src[le] != b'\n' && src[le] != b'\r' {
+        le += 1
+    }
+    let cols: u32 = 0
+    let i = ls
+    while i < le {
+        if (src[i] & 0xC0) != 0x80 {
+            cols += 1
+        }
+        i += 1
+    }
+    return cols
+}
+
+func groupBudget(src: Str, cfg: FmtConfig, openStart: usize, closeEnd: usize): u32 {
+    if !isKorLayout(cfg) {
+        return 0
+    }
+    if rangeHasNewline(src, openStart, closeEnd) {
+        return PRESERVE_BUDGET
+    }
+    const lw = sourceLineWidth(src, openStart, closeEnd) + 1
+    return if lw > cfg.lineWidth {
+        lw
+    } else {
+        cfg.lineWidth
+    }
+}
+
+// Pure literal arrays of numbers/bytes/strings can be bin-packed with FillOp
+// separators when cfg.binPackArrays is enabled.
+func isPureLiteralArray(src: Str, toks: Token[], open: usize): bool {
+    let i = open + 1
+    while i < toks.len {
+        const k = toks[i].kind
+        if k == .Whitespace || k == .Newline {
+            i += 1
+            continue
+        }
+        const t = tokText(src, toks[i])
+        if strEq(t, "]") {
+            return true
+        }
+        if k == .IntLit || k == .FloatLit || k == .ByteLit || k == .StringLit || strEq(t, ",") || strEq(t, "-") {
+            i += 1
+            continue
+        }
+        return false
+    }
+    return false
+}
+
+func isClauseKeyword(text: Str): bool => strEq(text, "uses") || strEq(text, "forbids") || strEq(text, "realm") || strEq(text, "where") || strEq(text, "for")
+
+func delimiterKind(text: Str): u8 => if strEq(text, "(") {
+    DELIM_PAREN
+} else if strEq(text, "[") {
+    DELIM_BRACKET
+} else {
+    DELIM_BRACE
+}
+
+func isDelimiterOpener(text: Str): bool => strEq(text, "(") || strEq(text, "[") || strEq(text, "{")
+
+func isDelimiterCloser(text: Str): bool => strEq(text, ")") || strEq(text, "]") || strEq(text, "}")
+
+// Lowers the lossless CST into a Wadler-Lindig DocOp stream. Every token is
+// emitted through srcSpan (zero-copy); unexpected tokens fall through to the
+// same path so no token is ever dropped.
+export func lowerSourceFile(src: Str, tree: SyntaxTree, cfg: FmtConfig): DocBuilder uses { Alloc.Heap } {
+    const toks = tree.tokens.asSlice()
+    const nodes = tree.nodes.asSlice()
+    let inner = innermostByTok(nodes, toks.len)
+    let cmap = collectComments(src, toks)
+    defer {
+        (move inner).free()
+        (move cmap).free()
+    }
+    let doc = DocBuilder.withCapacity(toks.len * 2 + 32)
+    let delimStack = List<u8>.new()
+    let groupIdxStack = List<u32>.new()
+    let groupTokStack = List<u32>.new()
+    let groupIsFill = List<u8>.new()
+    let groupCommaCount = List<u32>.new()
+    let groupWasSignificant = List<u8>.new()
+    defer {
+        (move delimStack).free()
+        (move groupIdxStack).free()
+        (move groupTokStack).free()
+        (move groupIsFill).free()
+        (move groupCommaCount).free()
+        (move groupWasSignificant).free()
+    }
+    const tcMode = trailingCommaMode(cfg)
+    let nl: u32 = 0
+    let prev: usize = NO_PREV
+    let angle: u32 = 0
+    let forceBreak: bool = false
+    let trailingOnPrev: bool = false
+    let sigAlignOpen: bool = false
+    let sigSawFunc: bool = false
+    let i: usize = 0
+    while i < toks.len {
+        const t = toks[i]
+        const k = t.kind
+        if k == .Whitespace {
+            i += 1
+            continue
+        }
+        if k == .Newline {
+            nl += countBreaks(tokText(src, t))
+            i += 1
+            continue
+        }
+        if k == .LineComment || k == .DocComment || k == .BlockComment {
+            const ctext = tokText(src, t)
+            // `// korfmt: off` ... `// korfmt: on`: emit the exact source range
+            // verbatim without reformatting any token inside it.
+            if isFmtOff(ctext) {
+                const onIdx = offEndFor(cmap, i.toU32(), toks.len)
+                let endPos: usize = src.len
+                if onIdx.toUsize() < toks.len {
+                    const onTok = toks[onIdx.toUsize()]
+                    endPos = lineEnd(src, onTok.start + onTok.len)
+                }
+                const startPos = lineStart(src, t.start)
+                if !doc.ops.isEmpty() {
+                    if nl >= 2 && cfg.maxBlankLines > 0 {
+                        doc.emptyLine()
+                    } else {
+                        doc.hardLine()
+                    }
+                }
+                if endPos > startPos {
+                    doc.srcSpan(startPos, endPos - startPos)
+                }
+                prev = if onIdx.toUsize() > 0 && onIdx.toUsize() <= toks.len {
+                    onIdx.toUsize() - 1
+                } else {
+                    i
+                }
+                nl = 0
+                forceBreak = true
+                trailingOnPrev = false
+                i = if onIdx.toUsize() < toks.len {
+                    onIdx.toUsize() + 1
+                } else {
+                    toks.len
+                }
+                continue
+            }
+            const slot = slotOf(cmap, i)
+            if slot == SLOT_TRAILING {
+                emitTrailing(inout doc, src, toks, i)
+                trailingOnPrev = true
+            } else if slot != SLOT_NONE {
+                const prevText: Str = if prev != NO_PREV {
+                    tokText(src, toks[prev])
+                } else {
+                    ""
+                }
+                const allowBlank = prevText != "{" && !(slot == SLOT_DANGLING && cfg.maxBlankLines == 0)
+                if !doc.ops.isEmpty() {
+                    if allowBlank && blankBefore(cmap, i) > 0 {
+                        doc.emptyLine()
+                    } else {
+                        doc.hardLine()
+                    }
+                }
+                doc.srcSpan(t.start, t.len)
+                forceBreak = true
+            }
+            prev = i
+            nl = 0
+            i += 1
+            continue
+        }
+        const text = tokText(src, t)
+
+        const isCloser = isDelimiterCloser(text)
+        const isOpener = isDelimiterOpener(text)
+        const prevText: Str = if prev != NO_PREV {
+            tokText(src, toks[prev])
+        } else {
+            ""
+        }
+
+        if isCloser && !delimStack.isEmpty() {
+            const kind = delimStack.asSlice()[delimStack.len() - 1]
+            const matches = (kind == DELIM_PAREN && strEq(text, ")")) || (kind == DELIM_BRACKET && strEq(text, "]")) || (kind == DELIM_BRACE && strEq(text, "}"))
+            if matches {
+                const gi = popU32(inout groupIdxStack)
+                const ot = popU32(inout groupTokStack)
+                const isFill = popU8(inout groupIsFill)
+                const commas = popU32(inout groupCommaCount)
+                const significant = popU8(inout groupWasSignificant)
+                const _ = delimStack.pop()
+                const op = doc.ops.asSlice()[gi.toUsize()]
+                doc.patchOp(gi.toUsize(), DocOp {
+                        kind: .GroupBegin,
+                        flags: op.flags,
+                        a: groupBudget(src, cfg, toks[ot.toUsize()].start, t.start + t.len),
+                        b: 0
+                    })
+                if tcMode == TC_ALWAYS && significant != 0 && commas > 0 && prevText != "," && (strEq(text, ")") || strEq(text, "]")) {
+                    doc.trailingComma(TC_ALWAYS)
+                }
+                if isFill != 0 {
+                    doc.fillEnd()
+                }
+                doc.indentEnd()
+                doc.groupEnd()
+            }
+        }
+
+        // Separator DocOp before this token.
+        if prev != NO_PREV {
+            const isElseCatch = strEq(text, "else") || strEq(text, "catch")
+            const topIsFill = !groupIsFill.isEmpty() && groupIsFill.asSlice()[groupIsFill.len() - 1] != 0
+            const topIsBreakable = !groupCommaCount.isEmpty()
+            let sep: u8 = 0 // 0 none, 1 space, 2 hardLine, 3 emptyLine, 4 softSpace
+            if forceBreak {
+                if nl >= 2 && prevText != "{" && text != "}" && cfg.maxBlankLines > 0 {
+                    sep = 3
+                } else {
+                    sep = 2
+                }
+            } else if nl > 0 {
+                if strEq(prevText, ",") && topIsFill && !isCloser {
+                    sep = 5 // reflow pure literal arrays idempotently with printFill
+                } else if isElseCatch && !trailingOnPrev {
+                    sep = 1
+                } else if nl >= 2 && prevText != "{" && text != "}" && cfg.maxBlankLines > 0 {
+                    sep = 3
+                } else {
+                    sep = 2
+                }
+            } else {
+                if strEq(prevText, ",") && topIsFill && !isCloser {
+                    sep = 5 // handled by printFill
+                } else if strEq(prevText, ",") && topIsBreakable && !isCloser {
+                    sep = 4
+                } else if isBinaryOpText(prevText) && prevText != "=>" && !delimStack.isEmpty() && innerKind(nodes, inner, prev) == NodeKind.BinaryExpr {
+                    sep = 4
+                } else if strEq(prevText, "{") && text != "}" && !delimStack.isEmpty() && needsSpace(src, toks, nodes, inner, prev, i, angle) {
+                    sep = 4
+                } else if isCloser && text == "}" && prevText != "{" && !delimStack.isEmpty() && needsSpace(src, toks, nodes, inner, prev, i, angle) {
+                    sep = 4
+                } else if isClauseKeyword(text) && sigSawFunc && !delimStack.isEmpty() {
+                    sep = 4
+                } else if needsSpace(src, toks, nodes, inner, prev, i, angle) {
+                    sep = 1
+                }
+            }
+            if sep == 1 {
+                doc.space()
+            } else if sep == 2 {
+                doc.hardLine()
+            } else if sep == 3 {
+                doc.emptyLine()
+            } else if sep == 4 {
+                doc.softSpace()
+            } else if sep == 5 {
+                doc.fillSep()
+            }
+        }
+
+        // Contract clause alignment for long function signatures.
+        if sigSawFunc && delimStack.isEmpty() && (isClauseKeyword(text) || strEq(text, "!")) && !sigAlignOpen {
+            doc.alignBegin(cfg.indentWidth)
+            sigAlignOpen = true
+        }
+
+        // Close signature clause alignment when entering the body or ending decl.
+        if (strEq(text, "{") || strEq(text, "=>") || strEq(text, ";")) && sigSawFunc {
+            if sigAlignOpen {
+                doc.alignEnd()
+                sigAlignOpen = false
+            }
+            sigSawFunc = false
+        }
+
+        // Open delimiter groups, fills and indentation.
+        if isOpener {
+            const dk = delimiterKind(text)
+            const isFill = dk == DELIM_BRACKET && cfg.binPackArrays && isPureLiteralArray(src, toks, i)
+            let flags: u8 = 0
+            if cfg.singleLineBlocks == .Never && dk == DELIM_BRACE {
+                flags = GROUP_ALWAYS_BREAK
+            }
+            if cfg.signatureClauses == .AlwaysMultiline && dk == DELIM_PAREN {
+                flags = GROUP_ALWAYS_BREAK
+            }
+            if tcMode == TC_ALWAYS && dk != DELIM_BRACE {
+                flags = GROUP_ALWAYS_BREAK
+            }
+            const gi = doc.ops.len().toU32()
+            doc.groupBeginOpts(flags, if isFill && isKorLayout(cfg) {
+                    PRESERVE_BUDGET
+                } else {
+                    0
+                })
+            doc.indentBegin()
+            if isFill {
+                doc.fillBegin()
+            }
+            const _ = delimStack.push(dk)
+            const _ = groupIdxStack.push(gi)
+            const _ = groupTokStack.push(i.toU32())
+            const _ = groupIsFill.push(if isFill {
+                    1
+                } else {
+                    0
+                })
+            const _ = groupCommaCount.push(0)
+            const _ = groupWasSignificant.push(if isFill {
+                    0
+                } else {
+                    1
+                })
+        } else if strEq(text, ",") && !groupCommaCount.isEmpty() && !isFillStackTop(groupIsFill) {
+            const top = groupCommaCount.len() - 1
+            const cur = groupCommaCount.asSlice()[top] + 1
+            const _ = groupCommaCount.set(top, cur)
+        } else if strEq(text, "func") {
+            sigSawFunc = true
+        }
+
+        doc.srcSpan(t.start, t.len)
+        if strEq(text, "<") && prev != NO_PREV && isGenericOpen(src, toks, prev, i) {
+            angle += 1
+        }
+        if strEq(text, ">") && angle > 0 {
+            angle -= 1
+        }
+        if strEq(text, ">>") && angle >= 2 {
+            angle -= 2
+        }
+        prev = i
+        nl = 0
+        forceBreak = false
+        trailingOnPrev = false
+        i += 1
+    }
+    return move doc
+}
+
+func popU32(inout xs: List<u32>): u32 {
+    const n = xs.len() - 1
+    const v = xs.asSlice()[n]
+    xs.truncate(n)
+    return v
+}
+
+func popU8(inout xs: List<u8>): u8 {
+    const n = xs.len() - 1
+    const v = xs.asSlice()[n]
+    xs.truncate(n)
+    return v
+}
+
+func isFillStackTop(fills: List<u8>): bool {
+    if fills.isEmpty() {
+        return false
+    }
+    return fills.asSlice()[fills.len() - 1] != 0
+}
