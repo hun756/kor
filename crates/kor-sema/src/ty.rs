@@ -478,6 +478,10 @@ pub struct ImportedFunction {
 pub struct TypedFunction {
     pub func: HirFuncId,
     pub name: SymId,
+    pub is_operator: bool,
+    pub operator: Option<kor_hir::BinaryOp>,
+    pub is_symmetric: bool,
+    pub reject_reason: Option<String>,
     pub visibility: Visibility,
     pub owner_type: Option<SymId>,
     pub generic_params: Vec<GenericParamInfo>,
@@ -548,6 +552,8 @@ pub struct TypedModule {
     pub type_aliases: Vec<TypedTypeAlias>,
     pub module_type_aliases: BTreeMap<(SymId, SymId), Ty>,
     pub forward_methods: BTreeMap<(SymId, SymId), ForwardMethodInfo>,
+    pub operator_functions: BTreeMap<String, SymId>,
+    pub symmetric_operators: BTreeSet<String>,
 }
 
 impl Default for TypedModule {
@@ -576,6 +582,8 @@ impl Default for TypedModule {
             type_aliases: Vec::new(),
             module_type_aliases: BTreeMap::new(),
             forward_methods: BTreeMap::new(),
+            operator_functions: BTreeMap::new(),
+            symmetric_operators: BTreeSet::new(),
         }
     }
 }

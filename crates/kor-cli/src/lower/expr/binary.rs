@@ -274,6 +274,39 @@ pub(super) fn lower_binary(
     rhs: HirExprId,
     expr: HirExprId,
 ) -> Result<KirValId, LowerError> {
+    let lhs_mono = lowerer.expr_ty(lhs);
+    let rhs_mono = lowerer.expr_ty(rhs);
+    let op_key = format!(
+        "{}|{:?}|{}",
+        mono_type_key(lowerer, &lhs_mono),
+        op,
+        mono_type_key(lowerer, &rhs_mono)
+    );
+    if let Some(func_name) = lowerer.typed.operator_functions.get(&op_key).cloned() {
+        let symmetric = lowerer.typed.symmetric_operators.contains(&op_key);
+        let lhs_value = lower_expr(lowerer, lhs)?;
+        let rhs_value = lower_expr(lowerer, rhs)?;
+        let plan = lowerer
+            .plans
+            .get(&(None, func_name))
+            .cloned()
+            .ok_or_else(|| LowerError::new("operator target has no KIR lambda"))?;
+        let sret_slot = super::calls::reserve_sret(lowerer, &plan)?;
+        let mut values = Vec::new();
+        if let Some(slot) = sret_slot {
+            values.push(slot);
+        }
+        if symmetric {
+            values.push(rhs_value);
+            values.push(lhs_value);
+        } else {
+            values.push(lhs_value);
+            values.push(rhs_value);
+        }
+        values.push(state_value(lowerer)?);
+        let results = super::calls::emit_call(lowerer, &plan, values)?;
+        return super::calls::call_result(&plan, sret_slot, &results);
+    }
     if matches!(op, BinaryOp::And | BinaryOp::Or) {
         return lower_logical(lowerer, op, lhs, rhs);
     }
@@ -351,6 +384,22 @@ fn lower_pointer_arith(
             vec![dst_ty],
         )
         .map_err(build_error)?[0])
+}
+
+fn mono_type_key(lowerer: &Lowerer<'_>, ty: &MonoTy) -> String {
+    match ty {
+        MonoTy::Aggregate(gid) | MonoTy::GenericApp { base: gid, .. } => lowerer
+            .arena
+            .type_info(*gid)
+            .map(|info| info.name_text.clone())
+            .unwrap_or_else(|| format!("{:?}", ty)),
+        MonoTy::Enum(gid) => lowerer
+            .arena
+            .enum_info(*gid)
+            .map(|info| info.name_text.clone())
+            .unwrap_or_else(|| format!("{:?}", ty)),
+        other => format!("{:?}", other),
+    }
 }
 
 fn is_assign_op(op: BinaryOp) -> bool {

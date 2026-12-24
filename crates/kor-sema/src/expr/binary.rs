@@ -80,6 +80,22 @@ impl Checker<'_> {
             return self.check_pointer_arith(lhs_ty, rhs, span, locals);
         }
         let rhs_ty = self.check_expr(rhs, Some(lhs_ty.clone()), locals);
+        let op_key = format!(
+            "{}|{:?}|{}",
+            self.operator_type_key(&lhs_ty),
+            op,
+            self.operator_type_key(&rhs_ty)
+        );
+
+        if let Some(reason) = self.reject_operators.get(&op_key).cloned() {
+            self.error(DiagCode::TypeMismatch, span, reason);
+            return Ty::Error;
+        }
+        if let Some(func_name) = self.operator_functions.get(&op_key).cloned()
+            && let Some(info) = self.functions.get(&func_name).cloned()
+        {
+            return info.ret;
+        }
         self.check_mixed_operands(op, lhs_ty, rhs_ty, rhs, span)
     }
 

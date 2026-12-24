@@ -795,7 +795,7 @@ fn emit_plan_call(
     call_result(plan, sret_slot, &results)
 }
 
-fn reserve_sret(
+pub(super) fn reserve_sret(
     lowerer: &mut Lowerer<'_>,
     plan: &FuncPlan,
 ) -> Result<Option<KirValId>, LowerError> {
@@ -917,7 +917,7 @@ pub(super) fn emit_call(
     Ok(results)
 }
 
-fn call_result(
+pub(super) fn call_result(
     plan: &FuncPlan,
     sret_slot: Option<KirValId>,
     results: &[KirValId],
