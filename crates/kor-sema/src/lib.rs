@@ -394,6 +394,9 @@ pub fn check_module_with_imports(
     }
 
     for (func_id, function) in function_snapshot {
+        if function.reject_reason.is_some() {
+            continue;
+        }
         checker.check_function(func_id, &function);
     }
 
