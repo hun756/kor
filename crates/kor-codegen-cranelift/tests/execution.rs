@@ -2712,6 +2712,96 @@ fn split_wide(value: i128) -> (i64, i64) {
     (value as u64 as i64, (value >> 64) as u64 as i64)
 }
 
+fn checked_mul_module(signed: bool) -> Omega {
+    let mut builder = KirBuilder::new("checked_mul");
+    let i128_ty = builder.ty(KirType::I128);
+    let u128_ty = builder.ty(KirType::U128);
+    let val_ty = if signed { i128_ty } else { u128_ty };
+    let i64_ty = builder.ty(KirType::I64);
+    let bool_ty = builder.ty(KirType::Bool);
+    let option_ty = builder.ty(KirType::Option(val_ty));
+    let lhs = builder.alloc_value(val_ty);
+    let rhs = builder.alloc_value(val_ty);
+    let root = builder.begin_region(vec![lhs, rhs]).unwrap();
+    let op = KirOp::MulChecked(lhs, rhs);
+    let checked = builder.emit_op(op, vec![option_ty]).unwrap()[0];
+    let cond = builder
+        .emit_op(KirOp::OptionIsSome(checked), vec![bool_ty])
+        .unwrap()[0];
+    let then_region = builder.begin_region(vec![]).unwrap();
+    let one = builder.emit_const_int(i64_ty, 1).unwrap();
+    builder.finish_region(then_region, vec![one]).unwrap();
+    let else_region = builder.begin_region(vec![]).unwrap();
+    let zero = builder.emit_const_int(i64_ty, 0).unwrap();
+    builder.finish_region(else_region, vec![zero]).unwrap();
+    let gamma = builder
+        .emit_gamma(cond, vec![], vec![then_region, else_region], vec![i64_ty])
+        .unwrap();
+    builder.finish_region(root, vec![gamma[0]]).unwrap();
+    let sig = builder.ty_fn_sig(vec![val_ty, val_ty], vec![i64_ty]);
+    let draft = builder.begin_lambda("checked_mul", sig, CallingConv::Kor);
+    builder.finish_lambda(draft, root);
+    builder.finish()
+}
+
+#[test]
+fn jit_checked_mul_i128_edge_cases() {
+    // signed
+    let omega = checked_mul_module(true);
+    assert!(kor_kir::verify_module(&omega, u64::MAX).is_ok());
+    let module = compile_jit(&omega).unwrap();
+    let cases: &[(i128, i128)] = &[
+        (0, 5),
+        (1, 7),
+        (2, 3),
+        (i128::MAX, 1),
+        (i128::MIN, 1),
+        (i128::MAX, 2),
+        (i128::MIN, -1),
+        (i128::MIN, 2),
+        (1i128 << 100, 2),
+        (1i128 << 100, 1i128 << 30),
+        (-(1i128 << 100), 3),
+        (1i128 << 62, 1i128 << 62),
+        (i128::MAX, i128::MAX),
+        (i128::MIN, i128::MIN),
+        (-5, -7),
+    ];
+    for (a, b) in cases {
+        let expected_overflow = a.checked_mul(*b).is_none();
+        let got = call_wide_pair(&module, "checked_mul", *a, *b);
+        assert_eq!(
+            got == 1,
+            !expected_overflow,
+            "signed {a} * {b}: expected_overflow={expected_overflow}"
+        );
+    }
+
+    // unsigned
+    let omega = checked_mul_module(false);
+    assert!(kor_kir::verify_module(&omega, u64::MAX).is_ok());
+    let module = compile_jit(&omega).unwrap();
+    let ucases: &[(u128, u128)] = &[
+        (0, 5),
+        (1, 7),
+        (u64::MAX as u128, u64::MAX as u128),
+        (1u128 << 100, 2),
+        (1u128 << 100, 1u128 << 30),
+        (u128::MAX, 1),
+        (u128::MAX, 2),
+        (u128::MAX, u128::MAX),
+    ];
+    for (a, b) in ucases {
+        let expected_overflow = a.checked_mul(*b).is_none();
+        let got = call_wide_pair(&module, "checked_mul", *a as i128, *b as i128);
+        assert_eq!(
+            got == 1,
+            !expected_overflow,
+            "unsigned {a} * {b}: expected_overflow={expected_overflow}"
+        );
+    }
+}
+
 fn call_wide_pair(
     module: &kor_codegen_cranelift::JitCompiledModule,
     name: &str,
