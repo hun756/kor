@@ -585,40 +585,46 @@ impl FunctionLowerer<'_, '_, '_> {
         clif: Type,
         operation: SaturatingOp,
     ) -> Result<Value, CodegenError> {
-        if matches!(ty, KirType::I128 | KirType::U128) {
-            return Err(CodegenError::UnsupportedOp(format!(
-                "saturating arithmetic is not implemented for {ty:?}"
-            )));
-        }
         let bits = self.bits_for_type(ty);
         if bits == 0 {
             return Err(CodegenError::UnsupportedOp(format!(
                 "saturating arithmetic does not support {ty:?}"
             )));
         }
+        let wide = matches!(ty, KirType::I128 | KirType::U128);
         if is_signed(ty) {
             let (value, overflow) = match operation {
                 SaturatingOp::Add => self.builder.ins().sadd_overflow(lhs, rhs),
                 SaturatingOp::Sub => self.builder.ins().ssub_overflow(lhs, rhs),
             };
-            let max = self.builder.ins().iconst(clif, signed_max(bits));
-            let min = self.builder.ins().iconst(clif, signed_min(bits));
-            let zero = self.builder.ins().iconst(clif, 0);
+            let (max, min) = if wide {
+                (self.const_i128(i128::MAX), self.const_i128(i128::MIN))
+            } else {
+                (
+                    self.builder.ins().iconst(clif, signed_max(bits)),
+                    self.builder.ins().iconst(clif, signed_min(bits)),
+                )
+            };
+            let zero = self.zero_value(ty, clif)?;
             let negative = self.builder.ins().icmp(IntCC::SignedLessThan, lhs, zero);
             let saturated = self.builder.ins().select(negative, min, max);
             Ok(self.builder.ins().select(overflow, saturated, value))
         } else if is_unsigned(ty) {
-            let (value, overflow, bound) = match operation {
+            let (value, overflow, saturated) = match operation {
                 SaturatingOp::Add => {
                     let (value, overflow) = self.builder.ins().uadd_overflow(lhs, rhs);
-                    (value, overflow, unsigned_max(bits))
+                    let bound = if wide {
+                        self.const_i128(-1)
+                    } else {
+                        self.builder.ins().iconst(clif, unsigned_max(bits))
+                    };
+                    (value, overflow, bound)
                 }
                 SaturatingOp::Sub => {
                     let (value, overflow) = self.builder.ins().usub_overflow(lhs, rhs);
-                    (value, overflow, 0)
+                    (value, overflow, self.zero_value(ty, clif)?)
                 }
             };
-            let saturated = self.builder.ins().iconst(clif, bound);
             Ok(self.builder.ins().select(overflow, saturated, value))
         } else {
             Err(CodegenError::UnsupportedOp(format!(
@@ -634,20 +640,26 @@ impl FunctionLowerer<'_, '_, '_> {
         ty: &KirType,
         clif: Type,
     ) -> Result<Value, CodegenError> {
-        if matches!(ty, KirType::I128 | KirType::U128) {
-            return Err(CodegenError::UnsupportedOp(format!(
-                "saturating multiplication is not implemented for {ty:?}"
-            )));
-        }
         let bits = self.bits_for_type(ty);
         if bits == 0 {
             return Err(unsupported_integer_op("MulSat", ty));
         }
+        let wide = matches!(ty, KirType::I128 | KirType::U128);
         if is_signed(ty) {
-            let (value, overflow) = self.builder.ins().smul_overflow(lhs, rhs);
-            let max = self.builder.ins().iconst(clif, signed_max(bits));
-            let min = self.builder.ins().iconst(clif, signed_min(bits));
-            let zero = self.builder.ins().iconst(clif, 0);
+            let (value, overflow) = if wide {
+                self.mul_overflow_i128(lhs, rhs, true)?
+            } else {
+                self.builder.ins().smul_overflow(lhs, rhs)
+            };
+            let (max, min) = if wide {
+                (self.const_i128(i128::MAX), self.const_i128(i128::MIN))
+            } else {
+                (
+                    self.builder.ins().iconst(clif, signed_max(bits)),
+                    self.builder.ins().iconst(clif, signed_min(bits)),
+                )
+            };
+            let zero = self.zero_value(ty, clif)?;
             let lhs_negative = self.builder.ins().icmp(IntCC::SignedLessThan, lhs, zero);
             let rhs_negative = self.builder.ins().icmp(IntCC::SignedLessThan, rhs, zero);
             let negative = self
@@ -657,8 +669,16 @@ impl FunctionLowerer<'_, '_, '_> {
             let saturated = self.builder.ins().select(negative, min, max);
             Ok(self.builder.ins().select(overflow, saturated, value))
         } else if is_unsigned(ty) {
-            let (value, overflow) = self.builder.ins().umul_overflow(lhs, rhs);
-            let max = self.builder.ins().iconst(clif, unsigned_max(bits));
+            let (value, overflow) = if wide {
+                self.mul_overflow_i128(lhs, rhs, false)?
+            } else {
+                self.builder.ins().umul_overflow(lhs, rhs)
+            };
+            let max = if wide {
+                self.const_i128(-1)
+            } else {
+                self.builder.ins().iconst(clif, unsigned_max(bits))
+            };
             Ok(self.builder.ins().select(overflow, max, value))
         } else {
             Err(unsupported_integer_op("MulSat", ty))

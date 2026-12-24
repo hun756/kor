@@ -2818,6 +2818,145 @@ fn call_wide_pair(
     function(a_lo, a_hi, b_lo, b_hi)
 }
 
+#[derive(Copy, Clone, Debug)]
+enum SatKind {
+    Add,
+    Sub,
+    Mul,
+}
+
+fn sat_const_module(kind: SatKind, signed: bool, a: i128, b: i128, expected: i128) -> Omega {
+    let mut builder = KirBuilder::new("sat");
+    let i128_ty = builder.ty(KirType::I128);
+    let u128_ty = builder.ty(KirType::U128);
+    let val_ty = if signed { i128_ty } else { u128_ty };
+    let i32_ty = builder.ty_i32();
+    let bool_ty = builder.ty_bool();
+    let root = builder.begin_region(vec![]).unwrap();
+    let lhs = builder.emit_const_int(val_ty, a).unwrap();
+    let rhs = builder.emit_const_int(val_ty, b).unwrap();
+    let result = match kind {
+        SatKind::Add => builder.emit_add_sat(val_ty, lhs, rhs).unwrap(),
+        SatKind::Sub => builder
+            .emit_op(KirOp::SubSat(lhs, rhs), vec![val_ty])
+            .unwrap()[0],
+        SatKind::Mul => builder
+            .emit_op(KirOp::MulSat(lhs, rhs), vec![val_ty])
+            .unwrap()[0],
+    };
+    let expected_val = builder.emit_const_int(val_ty, expected).unwrap();
+    let cond = builder
+        .emit_op(KirOp::CmpEq(result, expected_val), vec![bool_ty])
+        .unwrap()[0];
+
+    let then_region = builder.begin_region(vec![]).unwrap();
+    let one = builder.emit_const_int(i32_ty, 1).unwrap();
+    builder.finish_region(then_region, vec![one]).unwrap();
+
+    let else_region = builder.begin_region(vec![]).unwrap();
+    let zero = builder.emit_const_int(i32_ty, 0).unwrap();
+    builder.finish_region(else_region, vec![zero]).unwrap();
+
+    let gamma = builder
+        .emit_gamma(cond, vec![], vec![then_region, else_region], vec![i32_ty])
+        .unwrap();
+    builder.finish_region(root, vec![gamma[0]]).unwrap();
+    let sig = builder.ty_fn_sig(vec![], vec![i32_ty]);
+    let draft = builder.begin_lambda("sat", sig, CallingConv::Kor);
+    builder.finish_lambda(draft, root);
+    builder.finish()
+}
+
+#[test]
+fn jit_saturating_i128_oracle() {
+    let cases: &[(i128, i128)] = &[
+        (0, 0),
+        (i128::MAX, 1),
+        (i128::MIN, -1),
+        (i128::MAX, i128::MAX),
+        (i128::MIN, i128::MIN),
+        (-5, 7),
+        (i128::MAX, -1),
+        (i128::MIN, 1),
+        (i128::MAX, 2),
+        (i128::MIN, 2),
+        (-1, i128::MIN),
+    ];
+    for signed in [true, false] {
+        for kind in [SatKind::Add, SatKind::Sub, SatKind::Mul] {
+            for (a, b) in cases {
+                let expected = if signed {
+                    match kind {
+                        SatKind::Add => a.saturating_add(*b),
+                        SatKind::Sub => a.saturating_sub(*b),
+                        SatKind::Mul => a.saturating_mul(*b),
+                    }
+                } else {
+                    let ua = *a as u128;
+                    let ub = *b as u128;
+                    let res = match kind {
+                        SatKind::Add => ua.saturating_add(ub),
+                        SatKind::Sub => ua.saturating_sub(ub),
+                        SatKind::Mul => ua.saturating_mul(ub),
+                    };
+                    res as i128
+                };
+                let omega = sat_const_module(kind, signed, *a, *b, expected);
+                assert!(kor_kir::verify_module(&omega, u64::MAX).is_ok());
+                let module = compile_jit(&omega).unwrap();
+                assert_eq!(
+                    module.call_i32_0("sat").unwrap(),
+                    1,
+                    "sat {:?} signed={} {} op {}",
+                    kind,
+                    signed,
+                    a,
+                    b
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn jit_saturating_i128_named_edges() {
+    let max = i128::MAX;
+    let min = i128::MIN;
+    let edges: &[(SatKind, i128, i128, i128)] = &[
+        (SatKind::Add, 0, 0, 0),
+        (SatKind::Add, max, 1, max),
+        (SatKind::Add, min, -1, min),
+        (SatKind::Sub, min, 1, min),
+        (SatKind::Sub, max, -1, max),
+        (SatKind::Mul, max, 2, max),
+        (SatKind::Mul, min, -1, max),
+        (SatKind::Mul, -5, 7, -35),
+        (SatKind::Mul, max, 0, 0),
+        (SatKind::Add, max, max, max),
+        (SatKind::Sub, min, max, min),
+    ];
+    for (kind, a, b, expected) in edges {
+        let omega = sat_const_module(*kind, true, *a, *b, *expected);
+        assert!(kor_kir::verify_module(&omega, u64::MAX).is_ok());
+        let module = compile_jit(&omega).unwrap();
+        assert_eq!(module.call_i32_0("sat").unwrap(), 1);
+    }
+    // Unsigned named edges.
+    let umax = u128::MAX as i128;
+    let uedges: &[(SatKind, i128, i128, i128)] = &[
+        (SatKind::Add, umax, 1, umax),
+        (SatKind::Sub, 0, 1, 0),
+        (SatKind::Mul, umax, 2, umax),
+        (SatKind::Mul, 5, 7, 35),
+    ];
+    for (kind, a, b, expected) in uedges {
+        let omega = sat_const_module(*kind, false, *a, *b, *expected);
+        assert!(kor_kir::verify_module(&omega, u64::MAX).is_ok());
+        let module = compile_jit(&omega).unwrap();
+        assert_eq!(module.call_i32_0("sat").unwrap(), 1);
+    }
+}
+
 #[test]
 fn jit_128_bit_arithmetic_division_and_calls() {
     let omega = wide_integer_module();

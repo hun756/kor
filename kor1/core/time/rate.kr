@@ -14,9 +14,9 @@ import core.time { Duration, NS_PER_SEC }
 //   - No default meta arguments (`meta HzDen: u64 = 1`): kor1's KIR lowering
 //     ignores an explicit argument when a default exists (and rejects the
 //     omitted form with E0252), so every meta parameter is required.
-//   - `toU128` math: 128-bit scalars are layout-only in kor1 (a value use is
-//     E0201), so the rational arithmetic below is saturating 64-bit with the
-//     exactness limits documented per method.
+//   - Tick math now carries its intermediates in u128, so a realistic tick
+//     count times a high rate no longer wraps at u64::MAX before division;
+//     only the final nanosecond span / tick count saturates at u64::MAX.
 //   - `Finite<f32>` remainder: the refinement type does not exist in kor1;
 //     `fromDuration` truncates and `remainderNanos` exposes the rest.
 //   - `FixedStepLoop.update(stepFn)`: closures generic over the error set are
@@ -25,6 +25,9 @@ import core.time { Duration, NS_PER_SEC }
 
 // NOTE: no `@layout(.transparent)` here - kor1 computes wrong field offsets
 // for a transparent struct that also carries meta generic parameters.
+private pure func clampU128ToU64(x: u128): u64 =>
+if x > 0xFFFF_FFFF_FFFF_FFFF { 0xFFFF_FFFF_FFFF_FFFF } else { x as u64 }
+
 export struct Tick<meta HzNum: u64, meta HzDen: u64> {
     private count: u64
 
@@ -39,19 +42,23 @@ export struct Tick<meta HzNum: u64, meta HzDen: u64> {
 
     @inline(.always) export pure in func add(n: u64): Tick<HzNum, HzDen> => Tick<HzNum, HzDen> { count: this.count + n }
 
-    // floor(count * HzDen * NS_PER_SEC / HzNum) ns, computed as whole
-    // seconds plus the residual seconds so intermediates stay far below
-    // u64::MAX (saturating only past ~584 years of ticks or a huge HzNum).
+    // floor(count * HzDen * NS_PER_SEC / HzNum) ns. The rational is carried
+    // in u128 so a realistic tick count times a high rate no longer wraps at
+    // u64::MAX before the division; the final nanosecond span still saturates
+    // at Duration.max() because Duration stores u64 nanoseconds.
     @inline(.always) export pure in func toDuration(): Duration {
         if HzNum == 0 || HzDen == 0 {
             return Duration.max()
         }
-        const scaled = this.count *| HzDen
-        const wholeSecs = scaled / HzNum
-        const rem = scaled % HzNum
-        const wholeNs = wholeSecs *| NS_PER_SEC
-        const remNs = (rem *| NS_PER_SEC) / HzNum
-        return Duration.fromNanos(wholeNs +| remNs)
+        const c = this.count
+        const scaled: u128 = (c as u128) * (HzDen as u128)
+        const wholeSecs = scaled / (HzNum as u128)
+        const rem = scaled % (HzNum as u128)
+        const wholeNs = wholeSecs * (NS_PER_SEC as u128)
+        const remNs = (rem * (NS_PER_SEC as u128)) / (HzNum as u128)
+        const total = wholeNs + remNs
+        const ns = clampU128ToU64(total)
+        return Duration.fromNanos(ns)
     }
 
     // Truncating inverse of `toDuration`; the dropped fraction is available
@@ -60,12 +67,15 @@ export struct Tick<meta HzNum: u64, meta HzDen: u64> {
         if HzNum == 0 || HzDen == 0 {
             return Tick<HzNum, HzDen> { count: 0 }
         }
-        const ns = d.asNanos()
-        const secs = ns / NS_PER_SEC
-        const rem = ns % NS_PER_SEC
-        const whole = (secs *| HzNum) / HzDen
-        const frac = ((rem *| HzNum) / HzDen) / NS_PER_SEC
-        return Tick<HzNum, HzDen> { count: whole +| frac }
+        const ns0 = d.asNanos()
+        const ns: u128 = ns0 as u128
+        const secs = ns / (NS_PER_SEC as u128)
+        const rem = ns % (NS_PER_SEC as u128)
+        const whole128 = (secs * (HzNum as u128)) / (HzDen as u128)
+        const frac128 = ((rem * (HzNum as u128)) / (HzDen as u128)) / (NS_PER_SEC as u128)
+        const total = whole128 + frac128
+        const count = clampU128ToU64(total)
+        return Tick<HzNum, HzDen> { count: count }
     }
 
     @inline(.always) export pure static func remainderNanos(d: Duration): u64 {
@@ -78,7 +88,11 @@ export struct Tick<meta HzNum: u64, meta HzDen: u64> {
         if HzNum == 0 || dstDen == 0 {
             return 0
         }
-        return ((this.count *| HzDen) *| dstNum) / (HzNum *| dstDen)
+        const c = this.count
+        const num: u128 = (c as u128) * (HzDen as u128) * (dstNum as u128)
+        const den: u128 = (HzNum as u128) * (dstDen as u128)
+        const res = num / den
+        return clampU128ToU64(res)
     }
 }
 
@@ -92,9 +106,12 @@ export pure func convertTick<meta N1: u64, meta D1: u64, meta N2: u64, meta D2: 
         const guarded = Tick<N2, D2>.zero()
         return guarded
     }
-    const num = (t.value() *| D1) *| N2
-    const den = N1 *| D2
-    return Tick<N2, D2> { count: num / den }
+    const tv = t.value()
+    const num: u128 = (tv as u128) * (D1 as u128) * (N2 as u128)
+    const den: u128 = (N1 as u128) * (D2 as u128)
+    const res = num / den
+    const count = clampU128ToU64(res)
+    return Tick<N2, D2> { count: count }
 }
 
 // Convenience aliases. NOTE: kor1 currently loses meta arguments through a
