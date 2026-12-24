@@ -9,7 +9,7 @@ use crate::Parser;
 impl Parser<'_> {
     pub(super) fn attributed_item(&mut self) {
         let checkpoint = self.builder.checkpoint();
-        let has_intrinsic = self.looks_like_intrinsic_attr();
+        let has_bodyless = self.looks_like_intrinsic_attr() || self.looks_like_reject_attr();
         self.parse_attributes();
         self.consume_trivia();
         match self.peek() {
@@ -201,13 +201,13 @@ impl Parser<'_> {
             | SyntaxKind::Move
             | SyntaxKind::Raw
             | SyntaxKind::Static => {
-                self.parse_function_contents(has_intrinsic);
+                self.parse_function_contents(has_bodyless);
                 self.builder
                     .start_node_at(checkpoint, SyntaxKind::FuncDecl.into());
                 self.builder.finish_node();
             }
             SyntaxKind::Ident if self.current().text == "pure" => {
-                self.parse_function_contents(has_intrinsic);
+                self.parse_function_contents(has_bodyless);
                 self.builder
                     .start_node_at(checkpoint, SyntaxKind::FuncDecl.into());
                 self.builder.finish_node();
@@ -1258,13 +1258,13 @@ impl Parser<'_> {
 
     pub(super) fn function_decl(&mut self) {
         self.builder.start_node(SyntaxKind::FuncDecl.into());
-        let has_intrinsic = self.looks_like_intrinsic_attr();
+        let has_bodyless = self.looks_like_intrinsic_attr() || self.looks_like_reject_attr();
         self.parse_attributes();
-        self.parse_function_contents(has_intrinsic);
+        self.parse_function_contents(has_bodyless);
         self.builder.finish_node();
     }
 
-    fn parse_function_contents(&mut self, has_intrinsic: bool) {
+    fn parse_function_contents(&mut self, has_bodyless: bool) {
         self.consume_trivia();
         if matches!(
             self.peek(),
@@ -1296,6 +1296,69 @@ impl Parser<'_> {
             self.consume_trivia();
         }
         self.expect(SyntaxKind::Func);
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::LParen {
+            // RFC-0016 operator declaration: `func (in a: L) op (in b: R): Out`.
+            self.parse_param_list();
+            self.consume_trivia();
+            if !matches!(
+                self.peek(),
+                SyntaxKind::Plus
+                    | SyntaxKind::Minus
+                    | SyntaxKind::Star
+                    | SyntaxKind::Slash
+                    | SyntaxKind::Percent
+                    | SyntaxKind::PlusPercent
+                    | SyntaxKind::MinusPercent
+                    | SyntaxKind::StarPercent
+                    | SyntaxKind::PlusPipe
+                    | SyntaxKind::MinusPipe
+                    | SyntaxKind::StarPipe
+                    | SyntaxKind::PlusQuestion
+                    | SyntaxKind::MinusQuestion
+                    | SyntaxKind::StarQuestion
+                    | SyntaxKind::SlashQuestion
+                    | SyntaxKind::Amp
+                    | SyntaxKind::Pipe
+                    | SyntaxKind::Caret
+                    | SyntaxKind::EqEq
+            ) {
+                self.error_here(DiagCode::MalformedAttribute, "expected an operator");
+            } else {
+                self.bump();
+            }
+            self.consume_trivia();
+            self.parse_param_list();
+            self.consume_trivia();
+            if self.peek() == SyntaxKind::Colon {
+                self.parse_return_type();
+            }
+            self.consume_trivia();
+            if self.looks_like_effect_clause() {
+                self.parse_effect_clause();
+            }
+            self.parse_where_clause_opt();
+            self.parse_contract_clauses();
+            self.consume_trivia();
+            if self.peek() == SyntaxKind::LBrace {
+                self.parse_block();
+            } else if self.peek() == SyntaxKind::FatArrow {
+                self.builder.start_node(SyntaxKind::ArrowBody.into());
+                self.expect(SyntaxKind::FatArrow);
+                self.expression(0, true);
+                self.finish_statement();
+                self.builder.finish_node();
+            } else if has_bodyless {
+                if self.peek() == SyntaxKind::Semicolon {
+                    self.bump();
+                } else {
+                    self.finish_statement();
+                }
+            } else {
+                self.expect(SyntaxKind::LBrace);
+            }
+            return;
+        }
         self.expect(SyntaxKind::Ident);
         self.parse_generic_param_list_opt();
         self.parse_param_list();
@@ -1318,7 +1381,7 @@ impl Parser<'_> {
             self.expression(0, true);
             self.finish_statement();
             self.builder.finish_node();
-        } else if has_intrinsic {
+        } else if has_bodyless {
             // A bodyless declaration is only legal behind `@intrinsic`; the
             // header still has to end at a semicolon or a line break.
             if self.peek() == SyntaxKind::Semicolon {
@@ -1346,6 +1409,42 @@ impl Parser<'_> {
                 .tokens
                 .get(position)
                 .is_some_and(|token| token.kind == SyntaxKind::Ident && token.text == "intrinsic")
+            {
+                return true;
+            }
+            position += 1;
+            position = self.skip_trivia_from(position);
+            if self.kind_at(position) != Some(SyntaxKind::LParen) {
+                continue;
+            }
+            let mut depth = 0usize;
+            while let Some(token) = self.tokens.get(position) {
+                match token.kind {
+                    SyntaxKind::LParen => depth += 1,
+                    SyntaxKind::RParen => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                position += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// True when the attribute run ahead of the cursor contains `@reject(...)`.
+    fn looks_like_reject_attr(&self) -> bool {
+        let mut position = self.position;
+        loop {
+            position = self.skip_trivia_from(position);
+            if self.kind_at(position) != Some(SyntaxKind::At) {
+                return false;
+            }
+            position = self.skip_trivia_from(position + 1);
+            if self
+                .tokens
+                .get(position)
+                .is_some_and(|token| token.kind == SyntaxKind::Ident && token.text == "reject")
             {
                 return true;
             }
@@ -1570,8 +1669,10 @@ impl Parser<'_> {
             self.bump();
             self.consume_trivia();
         }
-        self.expect_member_name("parameter");
-        self.expect(SyntaxKind::Colon);
+        if self.peek_significant(1) == Some(SyntaxKind::Colon) {
+            self.expect_member_name("parameter");
+            self.expect(SyntaxKind::Colon);
+        }
         self.parse_type_ref();
         self.builder.finish_node();
     }
