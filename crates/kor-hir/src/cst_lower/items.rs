@@ -2,7 +2,7 @@
 //! functions, externs, aliases, units and their signatures.
 
 use kor_base::{Interner, SymId};
-use kor_syntax::{AstNode, ast};
+use kor_syntax::{AstNode, SyntaxKind, ast};
 
 use crate::hir::{
     HirBlock, HirEnumDecl, HirEnumVariant, HirExprId, HirExternFuncDecl, HirFieldDecl, HirFunc,
@@ -191,6 +191,10 @@ impl HirLowerer<'_> {
         let name = self.interner.intern("destroy");
         Some(self.module.functions.alloc(HirFunc {
             name,
+            is_operator: false,
+            operator: None,
+            is_symmetric: false,
+            reject_reason: None,
             generic_params: Vec::new(),
             params: Vec::new(),
             ret_ty: None,
@@ -280,6 +284,10 @@ impl HirLowerer<'_> {
         };
         let summary = FuncSigItem {
             name,
+            is_operator: false,
+            operator: None,
+            is_symmetric: false,
+            reject_reason: None,
             visibility: Visibility::Internal,
             generic_params: Vec::new(),
             params: params.clone(),
@@ -307,10 +315,18 @@ impl HirLowerer<'_> {
 
     pub(super) fn params_of(&mut self, list: ast::ParamList) -> Vec<ParamSig> {
         list.params()
-            .map(|param| ParamSig {
-                name: self.name_of(param.name()),
-                mode: param_mode(&param),
-                ty: self.type_ref(param.ty().as_ref()),
+            .enumerate()
+            .map(|(index, param)| {
+                let name = if param.colon().is_some() {
+                    self.name_of(param.name())
+                } else {
+                    self.interner.intern(if index == 0 { "a" } else { "b" })
+                };
+                ParamSig {
+                    name,
+                    mode: param_mode(&param),
+                    ty: self.type_ref(param.ty().as_ref()),
+                }
             })
             .collect()
     }
@@ -609,15 +625,119 @@ impl HirLowerer<'_> {
         receiver_mode: Option<ReceiverMode>,
     ) -> (FuncSigItem, HirFunc) {
         let span = span_of(func.syntax());
-        let name = self.name_of(func.name());
+        let attrs = func.attrs().collect::<Vec<_>>();
+        let param_lists: Vec<_> = func
+            .syntax()
+            .children()
+            .filter_map(ast::ParamList::cast)
+            .collect();
+
+        let is_operator = param_lists.len() >= 2;
+
+        let operator_token = if is_operator {
+            // The token between the two parameter lists.
+            let mut found = None;
+            let mut seen_first = false;
+            for element in func.syntax().children_with_tokens() {
+                if let Some(node) = element.as_node()
+                    && ast::ParamList::can_cast(node.kind())
+                {
+                    if seen_first {
+                        break;
+                    }
+                    seen_first = true;
+                    continue;
+                }
+                if seen_first
+                    && let Some(token) = element.as_token()
+                    && matches!(
+                        token.kind(),
+                        SyntaxKind::Plus
+                            | SyntaxKind::Minus
+                            | SyntaxKind::Star
+                            | SyntaxKind::Slash
+                            | SyntaxKind::Percent
+                            | SyntaxKind::PlusPercent
+                            | SyntaxKind::MinusPercent
+                            | SyntaxKind::StarPercent
+                            | SyntaxKind::PlusPipe
+                            | SyntaxKind::MinusPipe
+                            | SyntaxKind::StarPipe
+                            | SyntaxKind::PlusQuestion
+                            | SyntaxKind::MinusQuestion
+                            | SyntaxKind::StarQuestion
+                            | SyntaxKind::SlashQuestion
+                            | SyntaxKind::Amp
+                            | SyntaxKind::Pipe
+                            | SyntaxKind::Caret
+                            | SyntaxKind::EqEq
+                    )
+                {
+                    found = Some(token.kind());
+                    break;
+                }
+            }
+            found
+        } else {
+            None
+        };
+        let operator = operator_token.map(|k| super::binary_op(Some(k)));
+        let is_symmetric = attrs.iter().any(|attr| {
+            attr.name()
+                .map(|n| n.text() == "symmetric")
+                .unwrap_or(false)
+        });
+        // For reject attrs, capture the first quoted string from the attribute text.
+        let reject_reason = attrs.iter().find_map(|attr| {
+            if attr.name()?.text() == "reject" {
+                let text = attr.syntax().text().to_string();
+                let start = text.find('"')?;
+                let rest = &text[start + 1..];
+                let end = rest.find('"')?;
+                Some(rest[..end].to_string())
+            } else {
+                None
+            }
+        });
+        let name = if is_operator {
+            // Synthetic unique name.
+            let lhs_ty = param_lists
+                .first()
+                .and_then(|pl| pl.params().next())
+                .and_then(|p| p.ty())
+                .map(|ty| ty.syntax().text().to_string().replace(' ', ""))
+                .unwrap_or_else(|| "L".to_string());
+            let rhs_ty = param_lists
+                .get(1)
+                .and_then(|pl| pl.params().next())
+                .and_then(|p| p.ty())
+                .map(|ty| ty.syntax().text().to_string().replace(' ', ""))
+                .unwrap_or_else(|| "R".to_string());
+            let op_text = operator_token
+                .map(|k| format!("{:?}", k))
+                .unwrap_or_else(|| "op".to_string());
+            self.interner
+                .intern(&format!("__op_{}_{}_{}", op_text, lhs_ty, rhs_ty))
+        } else {
+            self.name_of(func.name())
+        };
         let visibility = visibility_of(func.visibility());
         let (generic_params, hir_generic_params) = self.generic_params(func.generic_param_list());
         let is_raw = func.raws().next().is_some();
         let profiles = profile_of(func.attrs(), module_profiles);
-        let params = func
-            .param_list()
-            .map(|list| self.params_of(list))
-            .unwrap_or_default();
+        let params = if is_operator {
+            let mut all = Vec::new();
+            for pl in &param_lists {
+                let ps = self.params_of(pl.clone());
+                all.extend(ps);
+            }
+            all
+        } else {
+            func.param_list()
+                .map(|list| self.params_of(list))
+                .unwrap_or_default()
+        };
+
         let ret_ty = func
             .return_type()
             .and_then(|return_type| return_type.ty())
@@ -651,6 +771,10 @@ impl HirLowerer<'_> {
 
         let summary = FuncSigItem {
             name,
+            is_operator,
+            operator,
+            is_symmetric,
+            reject_reason: reject_reason.clone(),
             visibility,
             generic_params,
             params: params.clone(),
@@ -665,6 +789,10 @@ impl HirLowerer<'_> {
         };
         let hir = HirFunc {
             name,
+            is_operator,
+            operator,
+            is_symmetric,
+            reject_reason,
             generic_params: hir_generic_params,
             params,
             ret_ty,

@@ -279,6 +279,10 @@ pub struct TypeAliasItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FuncSigItem {
     pub name: SymId,
+    pub is_operator: bool,
+    pub operator: Option<crate::hir::BinaryOp>,
+    pub is_symmetric: bool,
+    pub reject_reason: Option<String>,
     pub visibility: Visibility,
     pub generic_params: Vec<GenericParamSummary>,
     pub params: Vec<ParamSig>,

@@ -314,6 +314,10 @@ pub struct HirTypeAliasDecl {
 #[derive(Debug, Clone, PartialEq)]
 pub struct HirFunc {
     pub name: SymId,
+    pub is_operator: bool,
+    pub operator: Option<BinaryOp>,
+    pub is_symmetric: bool,
+    pub reject_reason: Option<String>,
     pub generic_params: Vec<HirGenericParam>,
     pub params: Vec<ParamSig>,
     pub ret_ty: Option<TypeRefSummary>,
