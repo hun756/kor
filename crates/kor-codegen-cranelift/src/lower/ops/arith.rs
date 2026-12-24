@@ -160,19 +160,30 @@ impl FunctionLowerer<'_, '_, '_> {
                 value
             }
             KirOp::MulExact(..) => {
-                let (value, overflow) = if is_signed(&ty) {
-                    self.builder.ins().smul_overflow(lhs, rhs)
-                } else if is_unsigned(&ty) {
-                    self.builder.ins().umul_overflow(lhs, rhs)
+                if matches!(ty, KirType::I128 | KirType::U128) {
+                    let signed = is_signed(&ty);
+                    let (value, overflow) = self.mul_overflow_i128(lhs, rhs, signed)?;
+                    self.emit_cond_trap(
+                        overflow,
+                        crate::lower::TRAP_CODE_OVERFLOW,
+                        TrapCode::INTEGER_OVERFLOW,
+                    );
+                    value
                 } else {
-                    return Err(unsupported_integer_op("MulExact", &ty));
-                };
-                self.emit_cond_trap(
-                    overflow,
-                    crate::lower::TRAP_CODE_OVERFLOW,
-                    TrapCode::INTEGER_OVERFLOW,
-                );
-                value
+                    let (value, overflow) = if is_signed(&ty) {
+                        self.builder.ins().smul_overflow(lhs, rhs)
+                    } else if is_unsigned(&ty) {
+                        self.builder.ins().umul_overflow(lhs, rhs)
+                    } else {
+                        return Err(unsupported_integer_op("MulExact", &ty));
+                    };
+                    self.emit_cond_trap(
+                        overflow,
+                        crate::lower::TRAP_CODE_OVERFLOW,
+                        TrapCode::INTEGER_OVERFLOW,
+                    );
+                    value
+                }
             }
             KirOp::AddWrap(..) => self.builder.ins().iadd(lhs, rhs),
             KirOp::SubWrap(..) => self.builder.ins().isub(lhs, rhs),
@@ -221,7 +232,9 @@ impl FunctionLowerer<'_, '_, '_> {
                 }
             }
             KirOp::MulChecked(..) => {
-                if is_signed(&ty) {
+                if matches!(ty, KirType::I128 | KirType::U128) {
+                    self.mul_overflow_i128(lhs, rhs, matches!(ty, KirType::I128))?
+                } else if is_signed(&ty) {
                     self.builder.ins().smul_overflow(lhs, rhs)
                 } else if is_unsigned(&ty) {
                     self.builder.ins().umul_overflow(lhs, rhs)
@@ -241,6 +254,82 @@ impl FunctionLowerer<'_, '_, '_> {
         let val = self.builder.ins().select(overflow, zero, value);
         let _ = self.single_result(results)?;
         Ok(single_lowered(LoweredVal::Option { is_some, val }))
+    }
+
+    /// Checked/exact multiplication overflow detection for I128/U128. Cranelift
+    /// has no `smul_overflow`/`umul_overflow` for I128 on x64, so the
+    /// 256-bit product is reconstructed from 64-bit halves using `umulhi`.
+    /// Returns `(low 128 bits of the product, overflow flag)` where overflow
+    /// is an I8 (0 = no overflow).
+    fn mul_overflow_i128(
+        &mut self,
+        lhs: Value,
+        rhs: Value,
+        signed: bool,
+    ) -> Result<(Value, Value), CodegenError> {
+        let value = self.builder.ins().imul(lhs, rhs);
+
+        // Constants.
+        let c64 = self.const_i128(64);
+        let c127 = self.const_i128(127);
+        let c1 = self.const_i128(1);
+        let zero128 = self.const_i128(0);
+        let all_ones = self.const_i128(-1);
+
+        // Extract 64-bit halves.
+        let a_lo = self.builder.ins().ireduce(types::I64, lhs);
+        let a_hi_shifted = self.builder.ins().ushr(lhs, c64);
+        let a_hi = self.builder.ins().ireduce(types::I64, a_hi_shifted);
+        let b_lo = self.builder.ins().ireduce(types::I64, rhs);
+        let b_hi_shifted = self.builder.ins().ushr(rhs, c64);
+        let b_hi = self.builder.ins().ireduce(types::I64, b_hi_shifted);
+
+        // 64x64 -> 128 products.
+        let hi0 = self.builder.ins().umulhi(a_lo, b_lo);
+        let hi1 = self.builder.ins().umulhi(a_lo, b_hi);
+        let hi2 = self.builder.ins().umulhi(a_hi, b_lo);
+        let hi3 = self.builder.ins().umulhi(a_hi, b_hi);
+        let lo1 = self.builder.ins().imul(a_lo, b_hi);
+        let lo2 = self.builder.ins().imul(a_hi, b_lo);
+        let lo3 = self.builder.ins().imul(a_hi, b_hi);
+
+        // q = (lo2 + lo1 + hi0) >> 64  (carry into the high 128 bits).
+        let lo2_128 = self.builder.ins().uextend(types::I128, lo2);
+        let lo1_128 = self.builder.ins().uextend(types::I128, lo1);
+        let hi0_128 = self.builder.ins().uextend(types::I128, hi0);
+        let middle_sum = self.builder.ins().iadd(lo2_128, lo1_128);
+        let middle_sum = self.builder.ins().iadd(middle_sum, hi0_128);
+        let q = self.builder.ins().ushr(middle_sum, c64);
+
+        // high 128 bits of the full 256-bit product.
+        let hi3_128 = self.builder.ins().uextend(types::I128, hi3);
+        let hi3_shifted = self.builder.ins().ishl(hi3_128, c64);
+        let lo3_128 = self.builder.ins().uextend(types::I128, lo3);
+        let hi2_128 = self.builder.ins().uextend(types::I128, hi2);
+        let hi1_128 = self.builder.ins().uextend(types::I128, hi1);
+        let high = self.builder.ins().iadd(hi3_shifted, lo3_128);
+        let high = self.builder.ins().iadd(high, hi2_128);
+        let high = self.builder.ins().iadd(high, hi1_128);
+        let high = self.builder.ins().iadd(high, q);
+
+        let overflow = if signed {
+            // Adjust the unsigned high half for signed operands:
+            // P_signed = P_unsigned - (a<0 ? b : 0) - (b<0 ? a : 0) (mod 2^128).
+            let lhs_neg = self.builder.ins().icmp(IntCC::SignedLessThan, lhs, zero128);
+            let rhs_neg = self.builder.ins().icmp(IntCC::SignedLessThan, rhs, zero128);
+            let high_minus_rhs = self.builder.ins().isub(high, rhs);
+            let high = self.builder.ins().select(lhs_neg, high_minus_rhs, high);
+            let high_minus_lhs = self.builder.ins().isub(high, lhs);
+            let high = self.builder.ins().select(rhs_neg, high_minus_lhs, high);
+            let sign_bit = self.builder.ins().ushr(value, c127);
+            let is_neg = self.builder.ins().icmp(IntCC::Equal, sign_bit, c1);
+            let expected = self.builder.ins().select(is_neg, all_ones, zero128);
+            self.builder.ins().icmp(IntCC::NotEqual, high, expected)
+        } else {
+            self.builder.ins().icmp(IntCC::NotEqual, high, zero128)
+        };
+
+        Ok((value, overflow))
     }
 
     fn lower_div_checked(
