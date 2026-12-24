@@ -29,6 +29,8 @@ import sema.model {
     CallSite,
     ModMeta,
     FIELD_ROLE_NORMAL,
+    META_ITEM_FUNC,
+    MetaFuncInfo,
     NONE_ITEM,
     NO_SPEC,
     NO_VARIANT,
@@ -51,7 +53,18 @@ import syntax.kind {
 }
 import syntax.tree { findChildKind, firstChildOf, nextSiblingOf }
 import sema.scan_decl { evalMetaAt, evalMetaConst, containerKeyword }
-import sema.scan { MetaEval, appendExprText, intLitU32, matchDelim, nextSig, tokIs, tokText }
+import sema.scan {
+    MetaEval,
+    newMetaEval,
+    MetaCallHook,
+    META_DIAG_MSG_SENTINEL,
+    appendExprText,
+    intLitU32,
+    matchDelim,
+    nextSig,
+    tokIs,
+    tokText
+}
 import sema.scan_spec { pushTypeSpec }
 import sema.scan_meta {
     scanViewGroups,
@@ -62,7 +75,8 @@ import sema.scan_meta {
     scanLayoutAttrs,
     scanContainerMetaConsts,
     scanIntrinsicAttrs,
-    scanInteriorMutAttrs
+    scanInteriorMutAttrs,
+    MetaCallHookImpl
 }
 import sema.scan_types {
     scanInterfaceMethods,
@@ -170,8 +184,13 @@ func pushScanDeferredDiag(
             return
         }
     }
+    const msgSym = if kind == .MetaConstEvalError && prog.metaErrMsgLen > 0 {
+        META_DIAG_MSG_SENTINEL
+    } else {
+        0
+    }
     prog.deferred.push(SemaDiag {
-            msgSym: 0,
+            msgSym,
             kind: kind,
             modSym: modSym,
             subjectSym: subjectSym,
@@ -260,6 +279,11 @@ export func ingestModulePre(
     }
     for k in 0..hirItems.len {
         const it = hirItems[k]
+        // RFC-0008 Phase 1: `meta func` is compile-time only (q = 0). Its
+        // body is evaluated by sema.scan_meta and never lowered as runtime
+        // code; its CST node is detached so body checking and KIR emission
+        // skip it while syntax errors are still caught by the parser.
+        const isMetaFunc = it.kind == .Func && it.sigStartTok < toks.len && tokIs(src, toks, it.sigStartTok, "meta")
         const threadAttr = scanThreadLocalAttrs(src, toks, it.sigStartTok)
         const intrinsicAttr = scanIntrinsicAttrs(src, toks, it.sigStartTok)
         if intrinsicAttr.present {
@@ -366,7 +390,7 @@ export func ingestModulePre(
         if (fnHints & (FN_HINT_NEVER | FN_HINT_COLD)) != 0 {
             hintMods = hintMods | MOD_HINT_NOINLINE
         }
-        if it.kind == .Func && it.bodyStartTok < toks.len {
+        if it.kind == .Func && !isMetaFunc && it.bodyStartTok < toks.len {
             let bt = nextSig(toks, it.bodyStartTok)
             if bt < toks.len && tokIs(src, toks, bt, "{") {
                 hasBody = true
@@ -732,19 +756,19 @@ export func ingestModulePre(
                 tokStart,
                 recvMode,
                 isStatic,
-                retTy,
+                retTy: if isMetaFunc { TY_NONE } else { retTy },
                 paramStart: paramSpan.start,
                 paramCount: paramSpan.count,
                 fieldStart: fieldSpan.start,
                 fieldCount: fieldSpan.count,
                 aliasTy,
-                retSpecIdx,
+                retSpecIdx: if isMetaFunc { NO_SPEC } else { retSpecIdx },
                 aliasSpecIdx,
                 errTy,
                 errSpecIdx,
                 genericStart: genSpan.start,
                 genericCount: genSpan.count,
-                cstNodeId: it.cstNodeId,
+                cstNodeId: if isMetaFunc { NO_NODE } else { it.cstNodeId },
                 classMods: it.classMods | hintMods,
                 fnFlags: itemFnFlags,
                 layoutKind,
@@ -768,7 +792,7 @@ export func ingestModulePre(
                     0
                 },
                 intrinsicKind,
-                metaFlags: it.metaFlags,
+                metaFlags: it.metaFlags | (if isMetaFunc { META_ITEM_FUNC } else { 0 }),
                 attrFlags: if interiorMut {
                     ATTR_ITEM_INTERIOR_MUT
                 } else {
@@ -777,13 +801,21 @@ export func ingestModulePre(
                 alignExprStart,
                 alignExprEnd
             })
+        if isMetaFunc && it.bodyStartTok < it.bodyEndTok && it.bodyEndTok <= toks.len {
+            prog.metaFuncs.push(MetaFuncInfo {
+                    itemIdx: prog.items.len().toU32() - 1,
+                    nameSym: it.nameSym,
+                    bodyStart: it.bodyStartTok,
+                    bodyEnd: it.bodyEndTok
+                })
+        }
         if genSpan.count > 0 {
             validateGenericDefaultOrder(inout prog, genSpan, hir.moduleSym, it.nameSym, tokStart)
         }
         if isContainerKind(it.kind) {
             scanProps(src, toks, nodes, it.cstNodeId, prog.items.len().toU32() - 1, modIdx, inout prog)
         }
-        if it.kind == .Func || it.kind == .ExternFunc {
+        if (it.kind == .Func || it.kind == .ExternFunc) && !isMetaFunc {
             const callerIdx = prog.items.len().toU32() - 1
             if hasPre {
                 const fromRaw = if it.bodyStartTok > toks.len {
@@ -839,6 +871,13 @@ export func ingestModulePre(
                 )
             }
         }
+    }
+    // RFC-0008 Phase 1: fold `meta const` only after every `meta func` of the
+    // module is registered, so forward calls and recursion resolve cleanly.
+    let hookImpl = MetaCallHookImpl {}
+    let hook: poly < MetaCallHook > = move hookImpl
+    for k in 0..hirItems.len {
+        const it = hirItems[k]
         if it.kind == .MetaConst {
             evalMetaConst(
                 inout prog,
@@ -850,7 +889,8 @@ export func ingestModulePre(
                 hir.moduleSym,
                 metaSyms,
                 metaStarts,
-                metaEnds
+                metaEnds,
+                inout hook
             )
         }
     }
@@ -886,13 +926,9 @@ export func ingestModulePre(
         defer {
             (move visiting).free()
         }
-        let st = MetaEval {
-            ok: true,
-            divZero: false,
-            evalErr: false
-        }
+        let st = newMetaEval()
         const v = evalMetaAt(
-            prog,
+            inout prog,
             src,
             toks,
             open + 1,
@@ -901,10 +937,13 @@ export func ingestModulePre(
             metaStarts.asSlice(),
             metaEnds.asSlice(),
             inout visiting,
-            inout st
+            inout st,
+            inout hook
         )
-        if !st.ok || st.divZero || st.evalErr {
+        if !st.ok {
             pushScanDeferredDiag(inout prog, .NonConstantMetaExpr, hir.moduleSym, 0, atByte)
+        } else if st.divZero || st.evalErr {
+            pushScanDeferredDiag(inout prog, .MetaConstEvalError, hir.moduleSym, 0, atByte)
         } else if st.nonBool || !st.boolResult {
             pushScanDeferredDiag(inout prog, .CondNotBool, hir.moduleSym, 0, atByte)
         } else if v == 0 {

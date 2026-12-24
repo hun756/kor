@@ -16,7 +16,9 @@ import syntax.parser_core {
     skipTrivia,
     tokIs
 }
-import syntax.parser_expr { parseBlock, parseExprAt, parseTypeRef, parseVarStmt }
+import syntax.expr_control { parseBlockImpl }
+import syntax.parse_hook { ParseHook }
+import syntax.parser_expr { parseBlock, parseExprAt, parseExprAtImpl, parseTypeRef, parseVarStmt }
 import syntax.parser_types { parseEffectList, parseGenericParams }
 
 // One parameter: `meta`? mode? name `:` Type (`=` default)?
@@ -128,6 +130,15 @@ func parseFuncModifiers(
             skipTrivia(toks, inout pos)
             continue
         }
+        // RFC-0008 Phase 1: `meta func` prefix (compile-time only).
+        if tokIs(src, toks, pos, "meta") {
+            let afterMetaMod = pos + 1
+            skipTrivia(toks, inout afterMetaMod)
+            if afterMetaMod < toks.len && tokIs(src, toks, afterMetaMod, "func") {
+                pos = afterMetaMod
+                continue
+            }
+        }
         if tokIs(src, toks, pos, "in") {
             let afterInMod = pos + 1
             skipTrivia(toks, inout afterInMod)
@@ -177,7 +188,7 @@ func parseFuncModifiers(
 
 // `: Type` in a ReturnType node; `allowYield` accepts the `yield [inout|in]`
 // prefix that function returns use.
-func parseReturnType(
+export func parseReturnType(
     src: Str,
     toks: Token[],
     inout pos: usize,
@@ -269,13 +280,36 @@ func parseContractClauses(
     return saw
 }
 
+// RFC-0008 Phase 1: `meta error("...")` is a compile-time statement inside a
+// `meta func` body. Consuming `meta` here keeps the CST lossless and avoids
+// parser diagnostics while `error(...)` parses through the ordinary chain.
+class MetaFuncBodyHook: ParseHook {
+    export func expr(src: Str, toks: Token[], inout pos: usize, inout b: TreeBuilder, minPrec: i32, allowStructLit: bool, inout hookSelf: poly<ParseHook>) uses { Alloc.Heap } {
+        if tokIs(src, toks, pos, "meta") {
+            let ae = pos + 1
+            skipTrivia(toks, inout ae)
+            if ae < toks.len && tokIs(src, toks, ae, "error") {
+                let ap = ae + 1
+                skipTrivia(toks, inout ap)
+                if ap < toks.len && tokIs(src, toks, ap, "(") {
+                    pos = ae
+                    parseExprAtImpl(src, toks, inout pos, inout b, minPrec, allowStructLit, hookSelf)
+                    return
+                }
+            }
+        }
+        parseExprAtImpl(src, toks, inout pos, inout b, minPrec, allowStructLit, hookSelf)
+    }
+}
+
 // Body after a signature: `=> expr`, `{ block }` or a bodiless `;`.
 func parseFuncBody(
     src: Str,
     toks: Token[],
     inout pos: usize,
     inout b: TreeBuilder,
-    sawClause: bool
+    sawClause: bool,
+    isMetaFunc: bool
 ) uses { Alloc.Heap } {
     let body = pos
     if sawClause {
@@ -291,7 +325,13 @@ func parseFuncBody(
         b.finishNode(pos)
     } else if body < toks.len && tokIs(src, toks, body, "{") {
         pos = body
-        parseBlock(src, toks, inout pos, inout b, NodeKind.Block)
+        if isMetaFunc {
+            let hookImpl = MetaFuncBodyHook {}
+            let hook: poly < ParseHook > = move hookImpl
+            parseBlockImpl(src, toks, inout pos, inout b, NodeKind.Block, hook)
+        } else {
+            parseBlock(src, toks, inout pos, inout b, NodeKind.Block)
+        }
     } else if body < toks.len && tokIs(src, toks, body, ";") {
         // Bodyless `@intrinsic` signature with an explicit terminator; the
         // attribute/intrinsic rule itself is enforced by sema.
@@ -307,6 +347,7 @@ export func parseFuncDecl(
     declStart: usize
 ) uses { Alloc.Heap } {
     const _ = b.startNode(NodeKind.FuncDecl, declStart)
+    const isMetaFunc = tokIs(src, toks, pos, "meta")
     parseFuncModifiers(src, toks, inout pos, inout b)
     if pos < toks.len && tokIs(src, toks, pos, "func") {
         pos += 1
@@ -339,7 +380,7 @@ export func parseFuncDecl(
     // names (`where: u32`, `requires(x)`).
     let sawClause = parseWhereClause(src, toks, inout pos, inout b)
     sawClause = parseContractClauses(src, toks, inout pos, inout b, sawClause)
-    parseFuncBody(src, toks, inout pos, inout b, sawClause)
+    parseFuncBody(src, toks, inout pos, inout b, sawClause, isMetaFunc)
     b.finishNode(pos)
 }
 
@@ -450,7 +491,7 @@ export func parseFxClause(
 }
 
 // `uses` / `forbids` effect trailers, in that order, after `!` effects.
-func parseFxTrailers(
+export func parseFxTrailers(
     src: Str,
     toks: Token[],
     inout pos: usize,
@@ -458,72 +499,6 @@ func parseFxTrailers(
 ) uses { Alloc.Heap } {
     parseFxClause(src, toks, inout pos, inout b, "uses")
     parseFxClause(src, toks, inout pos, inout b, "forbids")
-}
-
-export func parseExternFuncDecl(
-    src: Str,
-    toks: Token[],
-    inout pos: usize,
-    inout b: TreeBuilder,
-    declStart: usize
-) uses { Alloc.Heap } {
-    const _ = b.startNode(NodeKind.ExternFuncDecl, declStart)
-    if tokIs(src, toks, pos, "export") || tokIs(src, toks, pos, "private") {
-        pos += 1
-        skipTrivia(toks, inout pos)
-    }
-    if pos < toks.len && tokIs(src, toks, pos, "raw") {
-        pos += 1
-    } else {
-        b.errorCount += 1
-    }
-    skipTrivia(toks, inout pos)
-    // Sprint 46: audited FFI `raw @trust_effects(...) extern "C"`.
-    if pos < toks.len && tokIs(src, toks, pos, "@") {
-        pos += 1
-        skipTrivia(toks, inout pos)
-        if pos < toks.len && toks[pos].kind == .Ident {
-            pos += 1
-        }
-        skipTrivia(toks, inout pos)
-        if pos < toks.len && tokIs(src, toks, pos, "(") {
-            skipParenTokens(src, toks, inout pos)
-            skipTrivia(toks, inout pos)
-        }
-    }
-    if pos < toks.len && tokIs(src, toks, pos, "extern") {
-        pos += 1
-    } else {
-        b.errorCount += 1
-    }
-    skipTrivia(toks, inout pos)
-    if pos < toks.len && toks[pos].kind == .StringLit {
-        pos += 1
-    }
-    skipTrivia(toks, inout pos)
-    if pos < toks.len && tokIs(src, toks, pos, "func") {
-        pos += 1
-    } else {
-        b.errorCount += 1
-    }
-    skipTrivia(toks, inout pos)
-    if pos < toks.len && toks[pos].kind == .Ident {
-        pos += 1
-    } else {
-        b.errorCount += 1
-    }
-    skipTrivia(toks, inout pos)
-    parseParamList(src, toks, inout pos, inout b)
-    let ret = pos
-    skipTrivia(toks, inout ret)
-    if ret < toks.len && tokIs(src, toks, ret, ":") {
-        parseReturnType(src, toks, inout pos, inout b, ret, false)
-    }
-    skipTrivia(toks, inout pos)
-    parseEffectList(src, toks, inout pos, inout b)
-    // Sprint 75: v2 uses/forbids trailers on extern declarations, mirroring funcs.
-    parseFxTrailers(src, toks, inout pos, inout b)
-    b.finishNode(pos)
 }
 
 export func parseBoundClause(

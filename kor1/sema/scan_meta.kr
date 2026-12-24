@@ -33,8 +33,12 @@ import syntax.kind {
     Token
 }
 import syntax.tree { findChildKind, firstChildOf, nextSiblingOf }
+import syntax.parser_core { skipTrivia }
 import sema.scan {
     MetaEval,
+    newMetaEval,
+    META_MAX_CALL_DEPTH,
+    MetaCallHook,
     appendExprText,
     isTypeTok,
     tokText,
@@ -669,13 +673,11 @@ export func scanLayoutAttrs(
                 defer {
                     (move visiting).free()
                 }
-                let st = MetaEval {
-                    ok: true,
-                    divZero: false,
-                    evalErr: false
-                }
+                let st = newMetaEval()
+                let hookImpl = MetaCallHookImpl {}
+                let hook: poly < MetaCallHook > = move hookImpl
                 const mv = evalMetaAt(
-                    prog,
+                    inout prog,
                     src,
                     toks,
                     argFrom,
@@ -684,7 +686,8 @@ export func scanLayoutAttrs(
                     modStarts,
                     modEnds,
                     inout visiting,
-                    inout st
+                    inout st,
+                    inout hook
                 )
                 if !st.ok {
                     // Not constant yet (for example alignOf<Named> before
@@ -893,13 +896,11 @@ export func scanContainerMetaConsts(
                         (move visiting).free()
                     }
                     visiting.push(toks[nameTok].sym)
-                    let st = MetaEval {
-                        ok: true,
-                        divZero: false,
-                        evalErr: false
-                    }
+                    let st = newMetaEval()
+                    let hookImpl = MetaCallHookImpl {}
+                    let hook: poly < MetaCallHook > = move hookImpl
                     const v = evalMetaExprSpan(
-                        prog,
+                        inout prog,
                         src,
                         toks,
                         i,
@@ -908,7 +909,8 @@ export func scanContainerMetaConsts(
                         modStarts,
                         modEnds,
                         inout visiting,
-                        inout st
+                        inout st,
+                        inout hook
                     )
                     if !st.ok {
                         prog.deferred.push(SemaDiag { msgSym: 0,
@@ -1110,4 +1112,757 @@ export func scanInteriorMutAttrs(src: Str, toks: Token[], declStart: usize): Int
         end = atIdx
     }
     return out
+}
+
+// --- RFC-0008 Phase 1: deterministic compile-time meta func evaluator ------
+// Every helper is small and works on token spans; state lives in MetaEval
+// (fuel, return propagation, scope base) plus the program's scope stacks.
+
+// Polymorphic dispatch target passed into sema.scan_decl's expression
+// evaluator, keeping the sema module import graph acyclic.
+export class MetaCallHookImpl: MetaCallHook {
+    export func call(
+        inout prog: SemaProgram,
+        src: Str,
+        toks: Token[],
+        funcIdx: u32,
+        argFrom: usize,
+        argTo: usize,
+        modSyms: u32[],
+        modStarts: usize[],
+        modEnds: usize[],
+        inout visiting: List<u32>,
+        inout st: MetaEval
+    ): i64 uses { Alloc.Heap } => evalMetaFunc(
+        inout prog,
+        src,
+        toks,
+        funcIdx,
+        argFrom,
+        argTo,
+        modSyms,
+        modStarts,
+        modEnds,
+        inout visiting,
+        inout st
+    )
+}
+
+func metaSetErr(inout prog: SemaProgram, inout st: MetaEval, msg: Str) {
+    if !st.evalErr {
+        prog.metaErrMsgStart = prog.exprText.len()
+        for i in 0..msg.len {
+            prog.exprText.push(msg[i])
+        }
+        prog.metaErrMsgLen = msg.len
+    }
+    st.evalErr = true
+}
+
+func metaTick(inout prog: SemaProgram, inout st: MetaEval): bool {
+    if st.fuel == 0 {
+        metaSetErr(inout prog, inout st, "meta evaluation fuel exhausted")
+        return false
+    }
+    st.fuel -= 1
+    return true
+}
+
+func metaHealthy(st: MetaEval): bool => st.ok && !st.evalErr && !st.divZero && !st.hasReturn && !st.breakLoop && !st.continueLoop
+
+func metaStmtEnd(src: Str, toks: Token[], from: usize, stop: usize): usize {
+    let depth: i32 = 0
+    let i = from
+    while i < stop {
+        if tokIs(src, toks, i, "(") || tokIs(src, toks, i, "[") || tokIs(src, toks, i, "{") {
+            depth += 1
+        } else if tokIs(src, toks, i, ")") || tokIs(src, toks, i, "]") || tokIs(src, toks, i, "}") {
+            if depth == 0 {
+                return i
+            }
+            depth -= 1
+        } else if depth == 0 {
+            if tokIs(src, toks, i, ";") || toks[i].kind == .Newline {
+                return i
+            }
+        }
+        i += 1
+    }
+    return stop
+}
+
+func metaAdvancePastStmt(src: Str, toks: Token[], stmtStop: usize, stop: usize): usize {
+    let p = stmtStop
+    skipTrivia(toks, inout p)
+    if p < stop && tokIs(src, toks, p, ";") {
+        p += 1
+    }
+    return p
+}
+
+func metaFindTopTok(src: Str, toks: Token[], from: usize, stop: usize, lit: Str): usize {
+    let depth: i32 = 0
+    let i = from
+    while i < stop {
+        const d = delimDelta(src, toks, i)
+        if d != 0 {
+            depth += d
+            if depth < 0 {
+                depth = 0
+            }
+            i += 1
+            continue
+        }
+        if tokIs(src, toks, i, "{") || tokIs(src, toks, i, "}") {
+            if depth == 0 {
+                return i
+            }
+        } else if depth == 0 && tokIs(src, toks, i, lit) {
+            return i
+        }
+        i += 1
+    }
+    return stop
+}
+
+func metaFindBrace(src: Str, toks: Token[], from: usize, stop: usize): usize {
+    let depth: i32 = 0
+    let i = from
+    while i < stop {
+        if tokIs(src, toks, i, "(") || tokIs(src, toks, i, "[") {
+            depth += 1
+        } else if tokIs(src, toks, i, ")") || tokIs(src, toks, i, "]") {
+            depth -= 1
+        } else if depth == 0 && tokIs(src, toks, i, "{") {
+            return i
+        }
+        i += 1
+    }
+    return stop
+}
+
+func metaGetLocal(prog: SemaProgram, sym: u32): i64 {
+    const syms = prog.evalScopeSyms.asSlice()
+    const vals = prog.evalScopeVals.asSlice()
+    let i = prog.evalScopeSyms.len()
+    while i > 0 {
+        i -= 1
+        if syms[i] == sym && i < vals.len {
+            return vals[i]
+        }
+    }
+    return 0
+}
+
+func metaSetLocal(inout prog: SemaProgram, sym: u32, val: i64): bool {
+    const syms = prog.evalScopeSyms.asSlice()
+    let i = prog.evalScopeSyms.len()
+    while i > 0 {
+        i -= 1
+        if syms[i] == sym {
+            const _ = prog.evalScopeVals.set(i, val)
+            return true
+        }
+    }
+    return false
+}
+
+func metaAssignOp(src: Str, toks: Token[], at: usize): u8 {
+    if tokIs(src, toks, at, "=") { return 1 }
+    if tokIs(src, toks, at, "+=") { return 2 }
+    if tokIs(src, toks, at, "-=") { return 3 }
+    if tokIs(src, toks, at, "*=") { return 4 }
+    if tokIs(src, toks, at, "/=") { return 5 }
+    if tokIs(src, toks, at, "%=") { return 6 }
+    if tokIs(src, toks, at, "&=") { return 7 }
+    if tokIs(src, toks, at, "|=") { return 8 }
+    if tokIs(src, toks, at, "^=") { return 9 }
+    if tokIs(src, toks, at, "<<=") { return 10 }
+    if tokIs(src, toks, at, ">>=") { return 11 }
+    return 0
+}
+
+func metaApplyAssign(op: u8, lhs: i64, rhs: i64): i64 {
+    if op == 1 { return rhs }
+    if op == 2 { return lhs +% rhs }
+    if op == 3 { return lhs -% rhs }
+    if op == 4 { return lhs *% rhs }
+    if op == 5 { return if rhs == 0 { lhs } else { lhs / rhs } }
+    if op == 6 { return if rhs == 0 { lhs } else { lhs % rhs } }
+    if op == 7 { return lhs & rhs }
+    if op == 8 { return lhs | rhs }
+    if op == 9 { return lhs ^ rhs }
+    if op == 10 { return lhs << rhs }
+    return lhs >> rhs
+}
+
+func metaEvalExpr(
+    inout prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    from: usize,
+    to: usize,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout visiting: List<u32>,
+    inout st: MetaEval
+): i64 uses { Alloc.Heap } {
+    let p = from
+    let hookImpl = MetaCallHookImpl {}
+    let hook: poly < MetaCallHook > = move hookImpl
+    return evalMetaAt(inout prog, src, toks, p, to, modSyms, modStarts, modEnds, inout visiting, inout st, inout hook)
+}
+
+func evalMetaBlock(
+    inout prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    open: usize,
+    close: usize,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout visiting: List<u32>,
+    inout st: MetaEval
+): i64 uses { Alloc.Heap } {
+    if open >= close || !tokIs(src, toks, open, "{") || !tokIs(src, toks, close, "}") {
+        st.ok = false
+        return 0
+    }
+    const savedScope = prog.evalScopeSyms.len()
+    let result: i64 = 0
+    let p = open + 1
+    while p < close && metaHealthy(st) {
+        skipTrivia(toks, inout p)
+        if p >= close || tokIs(src, toks, p, "}") {
+            break
+        }
+        const before = p
+        result = evalMetaStmt(inout prog, src, toks, inout p, close, modSyms, modStarts, modEnds, inout visiting, inout st)
+        if p == before {
+            p += 1
+        }
+    }
+    prog.evalScopeSyms.truncate(savedScope)
+    prog.evalScopeVals.truncate(savedScope)
+    return result
+}
+
+// Token index just past an `if` statement whose then-block ends at `close`,
+// skipping any `else { ... }` / `else if ...` tail.
+func metaSkipIfTail(src: Str, toks: Token[], close: usize, stop: usize): usize {
+    let next = close + 1
+    skipTrivia(toks, inout next)
+    if next >= stop || !tokIs(src, toks, next, "else") {
+        return close + 1
+    }
+    let eo = next + 1
+    skipTrivia(toks, inout eo)
+    if eo >= stop {
+        return close + 1
+    }
+    if tokIs(src, toks, eo, "if") {
+        const b = metaFindBrace(src, toks, eo + 1, stop)
+        if b >= stop { return close + 1 }
+        const c = matchDelim(src, toks, b, stop, "{", "}")
+        if c >= stop { return close + 1 }
+        return metaSkipIfTail(src, toks, c, stop)
+    }
+    if tokIs(src, toks, eo, "{") {
+        const c = matchDelim(src, toks, eo, stop, "{", "}")
+        if c < stop { return c + 1 }
+    }
+    return close + 1
+}
+
+func evalMetaIfStmt(
+    inout prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    stop: usize,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout visiting: List<u32>,
+    inout st: MetaEval
+): i64 uses { Alloc.Heap } {
+    let p = pos + 1
+    const brace = metaFindBrace(src, toks, p, stop)
+    if brace >= stop {
+        st.ok = false
+        pos = stop
+        return 0
+    }
+    st.boolResult = false
+    const cond = metaEvalExpr(inout prog, src, toks, p, brace, modSyms, modStarts, modEnds, inout visiting, inout st)
+    if !st.ok || st.evalErr || st.divZero {
+        pos = stop
+        return 0
+    }
+    if !st.boolResult {
+        st.nonBool = true
+        st.ok = false
+        pos = stop
+        return 0
+    }
+    const close = matchDelim(src, toks, brace, stop, "{", "}")
+    if close >= stop {
+        st.ok = false
+        pos = stop
+        return 0
+    }
+    let next = close + 1
+    skipTrivia(toks, inout next)
+    let elseOpen = stop
+    let elseIf = stop
+    if next < stop && tokIs(src, toks, next, "else") {
+        let eo = next + 1
+        skipTrivia(toks, inout eo)
+        if eo < stop && tokIs(src, toks, eo, "{") {
+            elseOpen = eo
+        } else if eo < stop && tokIs(src, toks, eo, "if") {
+            elseIf = eo
+        }
+    }
+    const after = metaSkipIfTail(src, toks, close, stop)
+    if cond != 0 {
+        pos = after
+        return evalMetaBlock(inout prog, src, toks, brace, close, modSyms, modStarts, modEnds, inout visiting, inout st)
+    }
+    if elseIf < stop {
+        pos = elseIf
+        return evalMetaStmt(inout prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+    }
+    if elseOpen < stop {
+        const ec = matchDelim(src, toks, elseOpen, stop, "{", "}")
+        if ec >= stop {
+            st.ok = false
+            pos = stop
+            return 0
+        }
+        pos = after
+        return evalMetaBlock(inout prog, src, toks, elseOpen, ec, modSyms, modStarts, modEnds, inout visiting, inout st)
+    }
+    pos = after
+    return 0
+}
+
+func evalMetaWhileStmt(
+    inout prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    stop: usize,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout visiting: List<u32>,
+    inout st: MetaEval
+): i64 uses { Alloc.Heap } {
+    let p = pos + 1
+    const brace = metaFindBrace(src, toks, p, stop)
+    if brace >= stop {
+        st.ok = false
+        pos = stop
+        return 0
+    }
+    const close = matchDelim(src, toks, brace, stop, "{", "}")
+    if close >= stop {
+        st.ok = false
+        pos = stop
+        return 0
+    }
+    let last: i64 = 0
+    loop {
+        st.boolResult = false
+        let c = p
+        const cond = metaEvalExpr(inout prog, src, toks, c, brace, modSyms, modStarts, modEnds, inout visiting, inout st)
+        if !st.ok || st.evalErr || st.divZero {
+            break
+        }
+        if !st.boolResult {
+            st.nonBool = true
+            st.ok = false
+            break
+        }
+        if cond == 0 {
+            break
+        }
+        // Loop back-edge is one of exactly two fuel-decrementing events.
+        if !metaTick(inout prog, inout st) {
+            break
+        }
+        st.breakLoop = false
+        st.continueLoop = false
+        last = evalMetaBlock(inout prog, src, toks, brace, close, modSyms, modStarts, modEnds, inout visiting, inout st)
+        if st.breakLoop {
+            st.breakLoop = false
+            break
+        }
+        st.continueLoop = false
+        if !metaHealthy(st) {
+            break
+        }
+    }
+    pos = close + 1
+    return last
+}
+
+func evalMetaForStmt(
+    inout prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    stop: usize,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout visiting: List<u32>,
+    inout st: MetaEval
+): i64 uses { Alloc.Heap } {
+    let p = pos + 1
+    skipTrivia(toks, inout p)
+    if p >= stop || toks[p].kind != .Ident {
+        st.ok = false
+        pos = stop
+        return 0
+    }
+    const loopSym = toks[p].sym
+    p += 1
+    skipTrivia(toks, inout p)
+    if p >= stop || !tokIs(src, toks, p, "in") {
+        st.ok = false
+        pos = stop
+        return 0
+    }
+    p += 1
+    const brace = metaFindBrace(src, toks, p, stop)
+    if brace >= stop {
+        st.ok = false
+        pos = stop
+        return 0
+    }
+    const dots = metaFindTopTok(src, toks, p, brace, "..=")
+    const inclusive = dots < brace
+    const split = if inclusive {
+        dots
+    } else {
+        metaFindTopTok(src, toks, p, brace, "..")
+    }
+    if split >= brace {
+        st.ok = false
+        pos = stop
+        return 0
+    }
+    let lp = p
+    const lo = metaEvalExpr(inout prog, src, toks, lp, split, modSyms, modStarts, modEnds, inout visiting, inout st)
+    let rp = split + 1
+    const hi = metaEvalExpr(inout prog, src, toks, rp, brace, modSyms, modStarts, modEnds, inout visiting, inout st)
+    if !st.ok || st.evalErr || st.divZero {
+        pos = stop
+        return 0
+    }
+    const close = matchDelim(src, toks, brace, stop, "{", "}")
+    if close >= stop {
+        st.ok = false
+        pos = stop
+        return 0
+    }
+    prog.evalScopeSyms.push(loopSym)
+    prog.evalScopeVals.push(lo)
+    let cur = lo
+    let last: i64 = 0
+    loop {
+        if (inclusive && cur > hi) || (!inclusive && cur >= hi) {
+            break
+        }
+        if !metaTick(inout prog, inout st) {
+            break
+        }
+        const _ = metaSetLocal(inout prog, loopSym, cur)
+        st.breakLoop = false
+        st.continueLoop = false
+        last = evalMetaBlock(inout prog, src, toks, brace, close, modSyms, modStarts, modEnds, inout visiting, inout st)
+        if st.breakLoop {
+            st.breakLoop = false
+            break
+        }
+        st.continueLoop = false
+        if !metaHealthy(st) {
+            break
+        }
+        cur = cur +% 1
+    }
+    prog.evalScopeSyms.truncate(prog.evalScopeSyms.len() - 1)
+    prog.evalScopeVals.truncate(prog.evalScopeVals.len() - 1)
+    pos = close + 1
+    return last
+}
+
+func evalMetaErrorStmt(
+    inout prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    stop: usize,
+    inout st: MetaEval
+) {
+    let ae = pos + 1
+    skipTrivia(toks, inout ae)
+    let ap = ae + 1
+    skipTrivia(toks, inout ap)
+    if ap >= stop || !tokIs(src, toks, ap, "(") {
+        st.ok = false
+        pos = stop
+        return
+    }
+    const close = matchDelim(src, toks, ap, stop, "(", ")")
+    if close >= stop {
+        st.ok = false
+        pos = stop
+        return
+    }
+    let msg: Str = ""
+    let m = ap + 1
+    skipTrivia(toks, inout m)
+    if m < close && toks[m].kind == .StringLit {
+        const rawTxt = tokText(src, toks[m])
+        if rawTxt.len >= 2 {
+            msg = rawTxt[1..rawTxt.len - 1]
+        }
+    }
+    metaSetErr(inout prog, inout st, msg)
+    pos = close + 1
+}
+
+func evalMetaStmt(
+    inout prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    stop: usize,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout visiting: List<u32>,
+    inout st: MetaEval
+): i64 uses { Alloc.Heap } {
+    skipTrivia(toks, inout pos)
+    if pos >= stop {
+        return 0
+    }
+    if tokIs(src, toks, pos, "meta") {
+        let ae = pos + 1
+        skipTrivia(toks, inout ae)
+        if ae < stop && tokIs(src, toks, ae, "error") {
+            evalMetaErrorStmt(inout prog, src, toks, inout pos, stop, inout st)
+            return 0
+        }
+    }
+    if tokIs(src, toks, pos, "let") || tokIs(src, toks, pos, "const") {
+        let p = pos + 1
+        skipTrivia(toks, inout p)
+        if p < stop && tokIs(src, toks, p, "mut") {
+            p += 1
+            skipTrivia(toks, inout p)
+        }
+        if p >= stop || toks[p].kind != .Ident {
+            st.ok = false
+            pos = stop
+            return 0
+        }
+        const sym = toks[p].sym
+        p += 1
+        skipTrivia(toks, inout p)
+        if p < stop && tokIs(src, toks, p, ":") {
+            p += 1
+            const eq = metaFindTopTok(src, toks, p, stop, "=")
+            if eq >= stop {
+                st.ok = false
+                pos = stop
+                return 0
+            }
+            p = eq
+        }
+        if p >= stop || !tokIs(src, toks, p, "=") {
+            st.ok = false
+            pos = stop
+            return 0
+        }
+        const stmtStop = metaStmtEnd(src, toks, p + 1, stop)
+        const v = metaEvalExpr(inout prog, src, toks, p + 1, stmtStop, modSyms, modStarts, modEnds, inout visiting, inout st)
+        prog.evalScopeSyms.push(sym)
+        prog.evalScopeVals.push(v)
+        pos = metaAdvancePastStmt(src, toks, stmtStop, stop)
+        return v
+    }
+    if tokIs(src, toks, pos, "return") {
+        const stmtStop = metaStmtEnd(src, toks, pos + 1, stop)
+        const v = metaEvalExpr(inout prog, src, toks, pos + 1, stmtStop, modSyms, modStarts, modEnds, inout visiting, inout st)
+        st.hasReturn = true
+        st.retVal = v
+        pos = metaAdvancePastStmt(src, toks, stmtStop, stop)
+        return v
+    }
+    if tokIs(src, toks, pos, "if") {
+        return evalMetaIfStmt(inout prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+    }
+    if tokIs(src, toks, pos, "while") {
+        return evalMetaWhileStmt(inout prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+    }
+    if tokIs(src, toks, pos, "for") {
+        return evalMetaForStmt(inout prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+    }
+    if tokIs(src, toks, pos, "break") {
+        st.breakLoop = true
+        pos = metaAdvancePastStmt(src, toks, metaStmtEnd(src, toks, pos + 1, stop), stop)
+        return 0
+    }
+    if tokIs(src, toks, pos, "continue") {
+        st.continueLoop = true
+        pos = metaAdvancePastStmt(src, toks, metaStmtEnd(src, toks, pos + 1, stop), stop)
+        return 0
+    }
+    const stmtStop = metaStmtEnd(src, toks, pos, stop)
+    let op: u8 = 0
+    let opTok = stop
+    if toks[pos].kind == .Ident {
+        let q = pos + 1
+        skipTrivia(toks, inout q)
+        if q < stmtStop {
+            op = metaAssignOp(src, toks, q)
+            opTok = q
+        }
+    }
+    if op != 0 {
+        const lhs = metaGetLocal(prog, toks[pos].sym)
+        const rhs = metaEvalExpr(inout prog, src, toks, opTok + 1, stmtStop, modSyms, modStarts, modEnds, inout visiting, inout st)
+        if op == 5 || op == 6 {
+            if rhs == 0 {
+                st.divZero = true
+            }
+        }
+        const v = metaApplyAssign(op, lhs, rhs)
+        if !metaSetLocal(inout prog, toks[pos].sym, v) {
+            st.ok = false
+        }
+        pos = metaAdvancePastStmt(src, toks, stmtStop, stop)
+        return v
+    }
+    const v = metaEvalExpr(inout prog, src, toks, pos, stmtStop, modSyms, modStarts, modEnds, inout visiting, inout st)
+    pos = metaAdvancePastStmt(src, toks, stmtStop, stop)
+    return v
+}
+
+func evalMetaFuncBody(
+    inout prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    bodyStart: usize,
+    bodyEnd: usize,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout visiting: List<u32>,
+    inout st: MetaEval
+): i64 uses { Alloc.Heap } {
+    if bodyStart >= bodyEnd || bodyEnd > toks.len {
+        st.ok = false
+        return 0
+    }
+    if tokIs(src, toks, bodyStart, "{") {
+        const close = matchDelim(src, toks, bodyStart, bodyEnd, "{", "}")
+        if close >= bodyEnd {
+            st.ok = false
+            return 0
+        }
+        return evalMetaBlock(inout prog, src, toks, bodyStart, close, modSyms, modStarts, modEnds, inout visiting, inout st)
+    }
+    return metaEvalExpr(inout prog, src, toks, bodyStart, bodyEnd, modSyms, modStarts, modEnds, inout visiting, inout st)
+}
+
+export func evalMetaFunc(
+    inout prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    funcIdx: u32,
+    argFrom: usize,
+    argTo: usize,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout visiting: List<u32>,
+    inout st: MetaEval
+): i64 uses { Alloc.Heap } {
+    // Call entry is one of exactly two fuel-decrementing events.
+    if !metaTick(inout prog, inout st) {
+        return 0
+    }
+    if st.callDepth >= META_MAX_CALL_DEPTH {
+        metaSetErr(inout prog, inout st, "meta evaluation fuel exhausted")
+        return 0
+    }
+    if funcIdx.toUsize() >= prog.metaFuncs.len() {
+        st.ok = false
+        return 0
+    }
+    const info = prog.metaFuncs.asSlice()[funcIdx.toUsize()]
+    if info.itemIdx.toUsize() >= prog.items.len() {
+        st.ok = false
+        return 0
+    }
+    const it = prog.items.asSlice()[info.itemIdx.toUsize()]
+    st.callDepth += 1
+    const savedScope = prog.evalScopeSyms.len()
+    const savedHasReturn = st.hasReturn
+    const savedRetVal = st.retVal
+    let argPos = argFrom
+    let pi = it.paramStart
+    const pend = it.paramStart + it.paramCount
+    while pi < pend && argPos < argTo && metaHealthy(st) {
+        const param = prog.params.asSlice()[pi]
+        const comma = metaFindTopTok(src, toks, argPos, argTo, ",")
+        const v = metaEvalExpr(inout prog, src, toks, argPos, comma, modSyms, modStarts, modEnds, inout visiting, inout st)
+        prog.evalScopeSyms.push(param.nameSym)
+        prog.evalScopeVals.push(v)
+        argPos = comma + 1
+        pi += 1
+    }
+    let afterArgs = argPos
+    skipTrivia(toks, inout afterArgs)
+    if pi != pend || afterArgs < argTo {
+        metaSetErr(inout prog, inout st, "meta function argument count mismatch")
+        prog.evalScopeSyms.truncate(savedScope)
+        prog.evalScopeVals.truncate(savedScope)
+        st.callDepth -= 1
+        return 0
+    }
+    st.hasReturn = false
+    st.breakLoop = false
+    st.continueLoop = false
+    const result = evalMetaFuncBody(
+        inout prog,
+        src,
+        toks,
+        info.bodyStart,
+        info.bodyEnd,
+        modSyms,
+        modStarts,
+        modEnds,
+        inout visiting,
+        inout st
+    )
+    const outVal = if st.hasReturn {
+        st.retVal
+    } else {
+        result
+    }
+    prog.evalScopeSyms.truncate(savedScope)
+    prog.evalScopeVals.truncate(savedScope)
+    st.hasReturn = savedHasReturn
+    st.retVal = savedRetVal
+    st.callDepth -= 1
+    return outVal
 }
