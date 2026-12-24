@@ -215,6 +215,9 @@ pub fn check_module_with_imports(
         alias_refinements,
         module_type_aliases: BTreeMap::new(),
         forward_methods: BTreeMap::new(),
+        operator_functions: BTreeMap::new(),
+        symmetric_operators: BTreeSet::new(),
+        reject_operators: BTreeMap::new(),
         target,
     };
     checker.merge_imports(imports);
@@ -324,9 +327,76 @@ pub fn check_module_with_imports(
         .iter()
         .map(|(id, function)| (id, function.clone()))
         .collect::<Vec<_>>();
+    // Register RFC-0016 operator declarations before checking function bodies.
+    for function in &item_tree.functions.clone() {
+        if !function.is_operator {
+            continue;
+        }
+        let Some(info) = checker.functions.get(&function.name).cloned() else {
+            continue;
+        };
+        if info.params.len() < 2 {
+            continue;
+        }
+        let lhs_ty = &info.params[0];
+        let rhs_ty = &info.params[1];
+        let op = function.operator.unwrap_or(kor_hir::BinaryOp::Other);
+        let lhs_key = checker.operator_type_key(lhs_ty);
+        let rhs_key = checker.operator_type_key(rhs_ty);
+        if function.is_symmetric {
+            let allowed = matches!(
+                op,
+                kor_hir::BinaryOp::Add
+                    | kor_hir::BinaryOp::AddWrap
+                    | kor_hir::BinaryOp::AddSat
+                    | kor_hir::BinaryOp::AddChecked
+                    | kor_hir::BinaryOp::Mul
+                    | kor_hir::BinaryOp::MulWrap
+                    | kor_hir::BinaryOp::MulSat
+                    | kor_hir::BinaryOp::MulChecked
+                    | kor_hir::BinaryOp::BitAnd
+                    | kor_hir::BinaryOp::BitOr
+                    | kor_hir::BinaryOp::BitXor
+                    | kor_hir::BinaryOp::Eq
+            );
+            if !allowed {
+                checker.error(
+                    DiagCode::TypeMismatch,
+                    function.span,
+                    "@symmetric is not allowed on this operator".to_string(),
+                );
+            }
+            if lhs_key == rhs_key {
+                checker.error(
+                    DiagCode::TypeMismatch,
+                    function.span,
+                    "@symmetric requires L != R".to_string(),
+                );
+            }
+        }
+        if let Some(reason) = &function.reject_reason {
+            let key = format!("{}|{:?}|{}", lhs_key, op, rhs_key);
+            checker.reject_operators.insert(key, reason.clone());
+            continue;
+        }
+        let key = format!("{}|{:?}|{}", lhs_key, op, rhs_key);
+
+        checker
+            .operator_functions
+            .insert(key.clone(), function.name);
+        if function.is_symmetric {
+            let rev_key = format!("{}|{:?}|{}", rhs_key, op, lhs_key);
+            checker
+                .operator_functions
+                .insert(rev_key.clone(), function.name);
+            checker.symmetric_operators.insert(rev_key);
+        }
+    }
+
     for (func_id, function) in function_snapshot {
         checker.check_function(func_id, &function);
     }
+
     checker.diagnostics.sort_deterministic();
     (
         TypedModule {
@@ -370,6 +440,8 @@ pub fn check_module_with_imports(
                 .collect(),
             module_type_aliases: checker.module_type_aliases,
             forward_methods: checker.forward_methods,
+            operator_functions: checker.operator_functions.clone(),
+            symmetric_operators: checker.symmetric_operators.clone(),
         },
         checker.diagnostics,
     )
@@ -484,6 +556,9 @@ struct Checker<'a> {
     alias_refinements: BTreeMap<SymId, kor_hir::TypeRefinementSummary>,
     module_type_aliases: BTreeMap<(SymId, SymId), Ty>,
     forward_methods: BTreeMap<(SymId, SymId), ty::ForwardMethodInfo>,
+    operator_functions: BTreeMap<String, SymId>,
+    symmetric_operators: BTreeSet<String>,
+    reject_operators: BTreeMap<String, String>,
     /// Active compile target, exposed to meta evaluation as `Target.*`.
     target: crate::const_eval::TargetDesc,
 }
@@ -881,6 +956,10 @@ impl Checker<'_> {
         self.typed_functions.push(TypedFunction {
             func: func_id,
             name: function.name,
+            is_operator: function.is_operator,
+            operator: function.operator,
+            is_symmetric: function.is_symmetric,
+            reject_reason: function.reject_reason.clone(),
             visibility: function.visibility,
             owner_type: function.owner_type,
             generic_params: info.generic_params.clone(),
@@ -1309,4 +1388,24 @@ fn build_interface_table(
         );
     }
     interfaces
+}
+
+impl Checker<'_> {
+    pub(crate) fn operator_type_key(&self, ty: &Ty) -> String {
+        match ty {
+            Ty::Aggregate(id) | Ty::GenericApp { base: id, .. } => self
+                .type_ids
+                .iter()
+                .find(|(_, value)| *value == id)
+                .map(|(name, _)| self.resolve(*name))
+                .unwrap_or_else(|| format!("{:?}", ty)),
+            Ty::Enum(id) => self
+                .enum_ids
+                .iter()
+                .find(|(_, value)| *value == id)
+                .map(|(name, _)| self.resolve(*name))
+                .unwrap_or_else(|| format!("{:?}", ty)),
+            other => format!("{:?}", other),
+        }
+    }
 }
