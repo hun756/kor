@@ -20,6 +20,12 @@ import sema.effects {
     EFF_LOCK,
     EFF_ATOMIC
 }
+import sema.derive {
+    MetaForEntry,
+    MetaForHeader,
+    collectMetaEntries,
+    parseMetaForHeader
+}
 import sema.model {
     FIELD_ROLE_TAG,
     GENK_TYPE,
@@ -697,7 +703,76 @@ func metaLayoutOfName(
 
 // Type lookup that stays valid during ingest: the current module is not in
 // prog.modules yet, so its items are scanned linearly.
-func metaFindTypeItem(prog: SemaProgram, modIdx: u32, sym: u32): u32 {
+// RFC-0008 Phase 2: interned meta string handles stored in SemaProgram.exprText.
+export func metaInternStr(inout prog: SemaProgram, text: Str): i64 uses { Alloc.Heap } {
+    const starts = prog.metaStrStart.asSlice()
+    const lens = prog.metaStrLen.asSlice()
+    const expr = prog.exprText.asSlice()
+    for i in 0..starts.len {
+        const s = starts[i]
+        const l = lens[i]
+        if l != text.len || s + l > expr.len {
+            continue
+        }
+        let same = true
+        for j in 0..l {
+            if expr[s + j] != text[j] {
+                same = false
+                break
+            }
+        }
+        if same {
+            return i.toI64()
+        }
+    }
+    let tmp = List<u8>.withCapacity(text.len)
+    defer {
+        (move tmp).free()
+    }
+    for j in 0..text.len {
+        tmp.push(text[j])
+    }
+    const at = prog.exprText.len()
+    const bytes = tmp.asSlice()
+    for j in 0..bytes.len {
+        prog.exprText.push(bytes[j])
+    }
+    prog.metaStrStart.push(at)
+    prog.metaStrLen.push(bytes.len)
+    return (prog.metaStrStart.len() - 1).toI64()
+}
+
+export func metaStrEq(prog: SemaProgram, lhs: i64, rhs: i64): bool {
+    if lhs < 0 || rhs < 0 {
+        return lhs == rhs
+    }
+    const li = lhs.toUsize()
+    const ri = rhs.toUsize()
+    const starts = prog.metaStrStart.asSlice()
+    const lens = prog.metaStrLen.asSlice()
+    if li >= starts.len || ri >= starts.len {
+        return lhs == rhs
+    }
+    const ls = starts[li]
+    const rs = starts[ri]
+    const ll = lens[li]
+    const rl = lens[ri]
+    if ll != rl {
+        return false
+    }
+    const expr = prog.exprText.asSlice()
+    if ls + ll > expr.len || rs + rl > expr.len {
+        return false
+    }
+    for j in 0..ll {
+        if expr[ls + j] != expr[rs + j] {
+            return false
+        }
+    }
+    return true
+}
+
+export func metaFindTypeItem(prog: SemaProgram, modIdx: u32, sym: u32): u32 {
     if modIdx.toUsize() < prog.modules.len() {
         return findTypeItem(prog, modIdx, sym)
     }
@@ -726,7 +801,9 @@ export func evalMetaCompare(
     inout st: MetaEval,
     inout hook: poly<MetaCallHook>
 ): i64 uses { Alloc.Heap } {
+    st.strMode = false
     let v = evalMetaBitOr(inout prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st, inout hook)
+    const lhsStr = st.strMode
     loop {
         if metaStopped(st) { break }
         skipTrivia(toks, inout pos)
@@ -751,11 +828,20 @@ export func evalMetaCompare(
             break
         }
         pos += 1
+        st.strMode = false
         const r = evalMetaBitOr(inout prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st, inout hook)
-        const res = if op == 1 {
+        const rhsStr = st.strMode
+        st.strMode = false
+        const isStrCmp = lhsStr && rhsStr && (op == 1 || op == 2)
+        const eq = if isStrCmp {
+            metaStrEq(prog, v, r)
+        } else {
             v == r
+        }
+        const res = if op == 1 {
+            eq
         } else if op == 2 {
-            v != r
+            !eq
         } else if op == 3 {
             v <= r
         } else if op == 4 {
@@ -772,6 +858,7 @@ export func evalMetaCompare(
         }
         st.boolResult = true
     }
+    st.strMode = false
     return v
 }
 
@@ -1131,6 +1218,32 @@ export func evalMetaIf(
     return 0
 }
 
+// `Type<T>.fields.len` / `Type<T>.variants.len` in a meta expression.
+export func evalMetaTypeLen(
+    inout prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    from: usize,
+    stop: usize,
+    inout st: MetaEval
+): i64 uses { Alloc.Heap } {
+    const h = parseMetaForHeader(src, toks, from, stop)
+    if !h.ok || !h.hasLen {
+        st.ok = false
+        return 0
+    }
+    const itemIdx = metaFindTypeItem(prog, prog.evalModIdx, h.typeNameSym)
+    let entries = List<MetaForEntry>.new()
+    defer {
+        (move entries).free()
+    }
+    if !collectMetaEntries(prog.items.asSlice(), prog.fields.asSlice(), itemIdx, h.isVariants, inout entries) {
+        st.ok = false
+        return 0
+    }
+    return entries.len().toI64()
+}
+
 export func evalMetaUnary(
     inout prog: SemaProgram,
     src: Str,
@@ -1148,6 +1261,7 @@ export func evalMetaUnary(
     if pos >= stop || metaStopped(st) {
         return 0
     }
+    st.strMode = false
     if tokIs(src, toks, pos, "!") {
         pos += 1
         const v = evalMetaUnary(inout prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st, inout hook)
@@ -1194,6 +1308,27 @@ export func evalMetaUnary(
         pos += 1
         return v.toI64()
     }
+    if toks[pos].kind == .StringLit {
+        const tokIdx = pos
+        const litText = tokText(src, toks[tokIdx])
+        let fromByte: usize = 0
+        let toByte: usize = litText.len
+        if toByte >= 1 && litText[toByte - 1] == b'"' {
+            toByte -= 1
+        }
+        if toByte >= 1 && litText[0] == b'"' {
+            fromByte = 1
+        } else if toByte >= 2 && litText[0] == b'r' && litText[1] == b'"' {
+            fromByte = 2
+        }
+        if fromByte > toByte {
+            st.ok = false
+            return 0
+        }
+        pos = tokIdx + 1
+        st.strMode = true
+        return metaInternStr(inout prog, src[toks[tokIdx].start + fromByte..toks[tokIdx].start + toByte])
+    }
     if toks[pos].kind == .Ident || toks[pos].kind == .Keyword {
         const sym = toks[pos].sym
         const name = tokText(src, toks[pos])
@@ -1206,6 +1341,25 @@ export func evalMetaUnary(
             pos += 1
             st.boolResult = true
             return 0
+        }
+        if strEq(name, "Type") {
+            const d = nextSig(toks, pos + 1)
+            if d < stop && tokIs(src, toks, d, ".") {
+                const val = evalMetaTypeLen(inout prog, src, toks, pos, stop, inout st)
+                if st.ok {
+                    const lt = nextSig(toks, pos + 1)
+                    const gt = matchAngle(src, toks, lt, stop)
+                    const dot2 = nextSig(toks, gt + 1)
+                    const view = nextSig(toks, dot2 + 1)
+                    const lenTok = nextSig(toks, view + 1)
+                    pos = if lenTok < stop {
+                        lenTok + 1
+                    } else {
+                        stop
+                    }
+                }
+                return val
+            }
         }
         if strEq(name, "Target") {
             const d = nextSig(toks, pos + 1)
@@ -1262,6 +1416,47 @@ export func evalMetaUnary(
             return hook.call(inout prog, src, toks, fi, par + 1, close, modSyms, modStarts, modEnds, inout visiting, inout st)
         }
         pos += 1
+        const binds = prog.metaForBindings.asSlice()
+        let bi = binds.len()
+        while bi > 0 {
+            bi -= 1
+            const b = binds[bi]
+            if b.sym != sym {
+                continue
+            }
+            const dot = nextSig(toks, pos)
+            if dot >= stop || !tokIs(src, toks, dot, ".") {
+                st.ok = false
+                return 0
+            }
+            const seg = nextSig(toks, dot + 1)
+            if seg >= stop || (toks[seg].kind != .Ident && toks[seg].kind != .Keyword) {
+                st.ok = false
+                return 0
+            }
+            const member = tokText(src, toks[seg])
+            pos = seg + 1
+            if strEq(member, "index") {
+                return b.index
+            }
+            if strEq(member, "isExport") {
+                st.boolResult = true
+                return if b.isExport {
+                    1
+                } else {
+                    0
+                }
+            }
+            if strEq(member, "name") {
+                const expr = prog.exprText.asSlice()
+                if b.nameStart + b.nameLen <= expr.len {
+                    st.strMode = true
+                    return metaInternStr(inout prog, expr[b.nameStart..b.nameStart + b.nameLen])
+                }
+            }
+            st.ok = false
+            return 0
+        }
         const scSyms = prog.evalScopeSyms.asSlice()
         const scVals = prog.evalScopeVals.asSlice()
         let si = scSyms.len()
