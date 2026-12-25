@@ -769,7 +769,7 @@ impl HirLowerer<'_> {
             .effect_clause()
             .map(|clause| effect_row(&clause, self.interner))
             .unwrap_or_default();
-        let realm = realms::realm_ceiling(&func, self.interner);
+        let realm = realms::realm_ceiling(func, self.interner);
         let where_conds = match func.where_clause() {
             Some(where_clause) => vec![self.lower_where_clause(&where_clause, name, owner_type)],
             None => Vec::new(),

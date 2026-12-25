@@ -92,15 +92,19 @@ pub(crate) fn build_realm_env(
     file: FileId,
     diagnostics: &mut DiagnosticBag,
 ) -> BTreeMap<SymId, EffectMask> {
-    let mut decls = BTreeMap::new();
-    let mut resolved = BTreeMap::new();
+    let mut resolver = RealmResolver {
+        decls: BTreeMap::new(),
+        visiting: BTreeSet::new(),
+        resolved: BTreeMap::new(),
+        interner,
+        file,
+        diagnostics,
+    };
     for decl in &item_tree.realms {
-        if decls.insert(decl.name, decl).is_some() {
-            diagnostics.error(
+        if resolver.decls.insert(decl.name, decl).is_some() {
+            resolver.error(
                 DiagCode::InvalidEffectOrProperty,
-                file,
-                decl.span.start,
-                decl.span.end,
+                decl.span,
                 format!(
                     "duplicate realm `{}`",
                     interner.resolve(decl.name, str::to_string)
@@ -108,186 +112,104 @@ pub(crate) fn build_realm_env(
             );
         }
     }
-    let names = decls.keys().copied().collect::<Vec<_>>();
+    let names = resolver.decls.keys().copied().collect::<Vec<_>>();
     for name in names {
-        let mut visiting = BTreeSet::new();
-        resolve_realm(
-            name,
-            &decls,
-            &mut visiting,
-            &mut resolved,
-            interner,
-            file,
-            diagnostics,
-        );
+        resolver.visiting.clear();
+        resolver.resolve(name);
     }
-    resolved
+    resolver.resolved
 }
 
-fn resolve_realm(
-    name: SymId,
-    decls: &BTreeMap<SymId, &RealmDeclItem>,
-    visiting: &mut BTreeSet<SymId>,
-    resolved: &mut BTreeMap<SymId, EffectMask>,
-    interner: &Interner,
+struct RealmResolver<'a> {
+    decls: BTreeMap<SymId, &'a RealmDeclItem>,
+    visiting: BTreeSet<SymId>,
+    resolved: BTreeMap<SymId, EffectMask>,
+    interner: &'a Interner,
     file: FileId,
-    diagnostics: &mut DiagnosticBag,
-) -> Option<EffectMask> {
-    if let Some(mask) = resolved.get(&name).copied() {
-        return Some(mask);
-    }
-    let decl = *decls.get(&name)?;
-    if !visiting.insert(name) {
-        diagnostics.error(
-            DiagCode::CyclicDefinition,
-            file,
-            decl.span.start,
-            decl.span.end,
-            format!(
-                "cyclic realm definition involving `{}`",
-                interner.resolve(name, str::to_string)
-            ),
-        );
-        return None;
-    }
-    let mask = eval_realm_expr(
-        &decl.expr,
-        decl,
-        decls,
-        visiting,
-        resolved,
-        interner,
-        file,
-        diagnostics,
-    )
-    .unwrap_or(EffectMask::EMPTY);
-    visiting.remove(&name);
-    resolved.insert(name, mask);
-    Some(mask)
+    diagnostics: &'a mut DiagnosticBag,
 }
 
-fn eval_realm_expr(
-    expr: &RealmExpr,
-    decl: &RealmDeclItem,
-    decls: &BTreeMap<SymId, &RealmDeclItem>,
-    visiting: &mut BTreeSet<SymId>,
-    resolved: &mut BTreeMap<SymId, EffectMask>,
-    interner: &Interner,
-    file: FileId,
-    diagnostics: &mut DiagnosticBag,
-) -> Option<EffectMask> {
-    match expr {
-        RealmExpr::Allow(effects) => {
-            let mut mask = EffectMask::EMPTY;
-            for symbol in effects {
-                let name = interner.resolve(*symbol, str::to_string);
-                let bit = EffectMask::bit(&name);
-                if !bit.is_known() {
-                    diagnostics.error(
-                        DiagCode::InvalidEffectOrProperty,
-                        file,
-                        decl.span.start,
-                        decl.span.end,
-                        format!(
-                            "unknown effect `{name}` in realm `{}`",
-                            interner.resolve(decl.name, str::to_string)
-                        ),
-                    );
-                    continue;
-                }
-                mask = mask.union(bit);
-            }
-            Some(mask)
+impl RealmResolver<'_> {
+    fn error(&mut self, code: DiagCode, span: TextSpan, message: impl Into<String>) {
+        self.diagnostics
+            .error(code, self.file, span.start, span.end, message);
+    }
+
+    fn name(&self, symbol: SymId) -> String {
+        self.interner.resolve(symbol, str::to_string)
+    }
+
+    fn resolve(&mut self, name: SymId) -> Option<EffectMask> {
+        if let Some(mask) = self.resolved.get(&name).copied() {
+            return Some(mask);
         }
-        RealmExpr::Ref(name) => {
-            let text = interner.resolve(*name, str::to_string);
-            if decls.contains_key(name) {
-                resolve_realm(
-                    *name,
-                    decls,
-                    visiting,
-                    resolved,
-                    interner,
-                    file,
-                    diagnostics,
-                )
-            } else {
-                let bit = EffectMask::bit(&text);
-                if bit.is_known() {
-                    // Bare effect name shorthand: `~Atomic` == `~{ Atomic }`.
-                    Some(bit)
+        let decl = *self.decls.get(&name)?;
+        if !self.visiting.insert(name) {
+            self.error(
+                DiagCode::CyclicDefinition,
+                decl.span,
+                format!("cyclic realm definition involving `{}`", self.name(name)),
+            );
+            return None;
+        }
+        let mask = self.eval(&decl.expr, decl).unwrap_or(EffectMask::EMPTY);
+        self.visiting.remove(&name);
+        self.resolved.insert(name, mask);
+        Some(mask)
+    }
+
+    fn eval(&mut self, expr: &RealmExpr, decl: &RealmDeclItem) -> Option<EffectMask> {
+        match expr {
+            RealmExpr::Allow(effects) => {
+                let mut mask = EffectMask::EMPTY;
+                for symbol in effects {
+                    let name = self.name(*symbol);
+                    let bit = EffectMask::bit(&name);
+                    if !bit.is_known() {
+                        self.error(
+                            DiagCode::InvalidEffectOrProperty,
+                            decl.span,
+                            format!(
+                                "unknown effect `{name}` in realm `{}`",
+                                self.name(decl.name)
+                            ),
+                        );
+                        continue;
+                    }
+                    mask = mask.union(bit);
+                }
+                Some(mask)
+            }
+            RealmExpr::Ref(name) => {
+                let text = self.name(*name);
+                if self.decls.contains_key(name) {
+                    self.resolve(*name)
                 } else {
-                    diagnostics.error(
-                        DiagCode::UndefinedSymbol,
-                        file,
-                        decl.span.start,
-                        decl.span.end,
-                        format!("unknown realm or effect `{text}`"),
-                    );
-                    None
+                    let bit = EffectMask::bit(&text);
+                    if bit.is_known() {
+                        // Bare effect name shorthand: `~Atomic` == `~{ Atomic }`.
+                        Some(bit)
+                    } else {
+                        self.error(
+                            DiagCode::UndefinedSymbol,
+                            decl.span,
+                            format!("unknown realm or effect `{text}`"),
+                        );
+                        None
+                    }
                 }
             }
-        }
-        RealmExpr::Complement(inner) => eval_realm_expr(
-            inner,
-            decl,
-            decls,
-            visiting,
-            resolved,
-            interner,
-            file,
-            diagnostics,
-        )
-        .map(EffectMask::complement),
-        RealmExpr::Intersect(lhs, rhs) => {
-            let left = eval_realm_expr(
-                lhs,
-                decl,
-                decls,
-                visiting,
-                resolved,
-                interner,
-                file,
-                diagnostics,
-            )
-            .unwrap_or(EffectMask::EMPTY);
-            let right = eval_realm_expr(
-                rhs,
-                decl,
-                decls,
-                visiting,
-                resolved,
-                interner,
-                file,
-                diagnostics,
-            )
-            .unwrap_or(EffectMask::EMPTY);
-            Some(left.intersect(right))
-        }
-        RealmExpr::Union(lhs, rhs) => {
-            let left = eval_realm_expr(
-                lhs,
-                decl,
-                decls,
-                visiting,
-                resolved,
-                interner,
-                file,
-                diagnostics,
-            )
-            .unwrap_or(EffectMask::EMPTY);
-            let right = eval_realm_expr(
-                rhs,
-                decl,
-                decls,
-                visiting,
-                resolved,
-                interner,
-                file,
-                diagnostics,
-            )
-            .unwrap_or(EffectMask::EMPTY);
-            Some(left.union(right))
+            RealmExpr::Complement(inner) => self.eval(inner, decl).map(EffectMask::complement),
+            RealmExpr::Intersect(lhs, rhs) => {
+                let left = self.eval(lhs, decl).unwrap_or(EffectMask::EMPTY);
+                let right = self.eval(rhs, decl).unwrap_or(EffectMask::EMPTY);
+                Some(left.intersect(right))
+            }
+            RealmExpr::Union(lhs, rhs) => {
+                let left = self.eval(lhs, decl).unwrap_or(EffectMask::EMPTY);
+                let right = self.eval(rhs, decl).unwrap_or(EffectMask::EMPTY);
+                Some(left.union(right))
+            }
         }
     }
 }
