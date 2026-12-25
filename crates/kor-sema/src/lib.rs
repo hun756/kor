@@ -382,8 +382,7 @@ pub fn check_module_with_imports(
         }
         // RFC-0016 Phase 1.5: validate `-> (dst: Out)` destination-passing operators.
         if let Some((dst_name, dest_ty_summary)) = &function.dps_dest {
-            if info.params.len() != 2
-                || info.param_modes.iter().any(|mode| *mode != ParamMode::In)
+            if info.params.len() != 2 || info.param_modes.iter().any(|mode| *mode != ParamMode::In)
             {
                 checker.error(
                     DiagCode::TypeMismatch,

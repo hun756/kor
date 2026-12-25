@@ -268,7 +268,12 @@ fn option_local_slot(lowerer: &Lowerer<'_>, expr: HirExprId) -> Option<crate::lo
     }
 }
 
-fn operator_target(lowerer: &Lowerer<'_>, op: BinaryOp, lhs: HirExprId, rhs: HirExprId) -> Option<SymId> {
+fn operator_target(
+    lowerer: &Lowerer<'_>,
+    op: BinaryOp,
+    lhs: HirExprId,
+    rhs: HirExprId,
+) -> Option<SymId> {
     let lhs_mono = lowerer.expr_ty(lhs);
     let rhs_mono = lowerer.expr_ty(rhs);
     let op_key = format!(
@@ -334,12 +339,12 @@ fn expr_uses_local(lowerer: &Lowerer<'_>, root: HirExprId, target: SymId) -> boo
                 stack.push(*lhs);
                 stack.push(*rhs);
             }
-            HirExprKind::Call { args, .. } | HirExprKind::ArrayLit(args) | HirExprKind::Tuple(args) => {
+            HirExprKind::Call { args, .. }
+            | HirExprKind::ArrayLit(args)
+            | HirExprKind::Tuple(args) => {
                 stack.extend(args.iter().copied());
             }
-            HirExprKind::MethodCall {
-                receiver, args, ..
-            } => {
+            HirExprKind::MethodCall { receiver, args, .. } => {
                 stack.push(*receiver);
                 stack.extend(args.iter().copied());
             }
@@ -389,9 +394,7 @@ fn expr_uses_local(lowerer: &Lowerer<'_>, root: HirExprId, target: SymId) -> boo
                 stack.extend(start);
                 stack.extend(end);
             }
-            HirExprKind::Range {
-                start, end, ..
-            } => {
+            HirExprKind::Range { start, end, .. } => {
                 stack.push(*start);
                 stack.push(*end);
             }

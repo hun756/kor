@@ -404,12 +404,9 @@ impl Checker<'_> {
             Ty::Aggregate(id) | Ty::GenericApp { base: id, .. } => *id,
             _ => return false,
         };
-        self.types.get(id).is_some_and(|info| {
-            matches!(
-                info.kind,
-                TypeDeclKind::Struct | TypeDeclKind::Distinct
-            )
-        })
+        self.types
+            .get(id)
+            .is_some_and(|info| matches!(info.kind, TypeDeclKind::Struct | TypeDeclKind::Distinct))
     }
 
     /// Structural `Trivial` guard used by raw pointer dereference/indexing:

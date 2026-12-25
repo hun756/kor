@@ -51,7 +51,13 @@ pub(super) fn check_definite_init(checker: &mut Checker<'_>, function: &HirFunc,
     let Some(required) = required_fields(checker, out_ty) else {
         return;
     };
-    let state = walk_stmts(checker, &function.body.stmts, dst, &required, InitState::default());
+    let state = walk_stmts(
+        checker,
+        &function.body.stmts,
+        dst,
+        &required,
+        InitState::default(),
+    );
     if !state.is_complete(&required) {
         checker.error(
             DiagCode::TypeMismatch,

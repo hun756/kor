@@ -81,11 +81,7 @@ pub(super) fn lower_expr(
         HirExprKind::FloatLit(value) => lower_float_lit(lowerer, value, &ty),
         HirExprKind::LocalRef(name) => lower_local_ref(lowerer, name, expr, &ty),
         HirExprKind::Unary { op, operand } => lower_unary(lowerer, op, operand, &ty),
-        HirExprKind::Binary {
-            op,
-            lhs,
-            rhs,
-        } => lower_binary(lowerer, op, lhs, rhs, expr, dest),
+        HirExprKind::Binary { op, lhs, rhs } => lower_binary(lowerer, op, lhs, rhs, expr, dest),
         HirExprKind::Call { callee, args, .. } => lower_call(lowerer, expr, callee, &args),
         HirExprKind::MethodCall {
             receiver,
