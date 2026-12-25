@@ -5,7 +5,11 @@ import hir.types {
     Visibility,
 }
 import sema.model {
+    FIELD_ROLE_NORMAL,
+    FIELD_ROLE_TAG,
     NONE_ITEM,
+    SemaField,
+    SemaItem,
     SemaProgram,
 }
 import sema.ty {
@@ -19,7 +23,7 @@ import sema.diag {
 import sema.ty { TyId }
 import std.interner { Interner }
 import std.list { List }
-import std.str { Str }
+import std.str { Str, strEq }
 import syntax.kind {
     NodeKind,
     SyntaxNode,
@@ -840,4 +844,181 @@ export func registerDerivesForModule(
             checkEqFields(inout prog, i.toU32(), modSym, inout interner, inout diags)
         }
     }
+}
+
+// RFC-0008 Phase 2: shared static reflection over Type<T>.fields / .variants.
+// Both the meta-func evaluator (sema) and the KIR unroller consume this header
+// and entry list so the two phases agree on field order and visibility.
+export struct MetaForHeader {
+    export ok: bool
+    export isVariants: bool
+    export hasLen: bool
+    export typeNameSym: u32
+    export loopSym: u32
+    export bodyOpen: usize
+    export bodyClose: usize
+}
+
+export struct MetaForEntry {
+    export nameSym: u32
+    export isExport: bool
+}
+
+// `from` points at `meta`, `for`, or `Type`. Returns bodyOpen/bodyClose when a
+// `for` header is present; hasLen marks the `Type<T>.fields.len` value form.
+export func parseMetaForHeader(
+    src: Str,
+    toks: Token[],
+    from: usize,
+    stop: usize
+): MetaForHeader uses { Alloc.Heap } {
+    let p = from
+    skipTrivia(toks, inout p)
+    let hasFor = false
+    let loopSym: u32 = 0
+    if p < stop && tokIs(src, toks, p, "meta") {
+        p += 1
+        skipTrivia(toks, inout p)
+    }
+    if p < stop && tokIs(src, toks, p, "for") {
+        hasFor = true
+        p += 1
+        skipTrivia(toks, inout p)
+        if p >= stop || toks[p].kind != .Ident {
+            return MetaForHeader { ok: false, isVariants: false, hasLen: false, typeNameSym: 0, loopSym: 0, bodyOpen: stop, bodyClose: stop }
+        }
+        loopSym = toks[p].sym
+        p += 1
+        skipTrivia(toks, inout p)
+        if p >= stop || !tokIs(src, toks, p, "in") {
+            return MetaForHeader { ok: false, isVariants: false, hasLen: false, typeNameSym: 0, loopSym: 0, bodyOpen: stop, bodyClose: stop }
+        }
+        p += 1
+        skipTrivia(toks, inout p)
+    }
+    if p >= stop || !tokIs(src, toks, p, "Type") {
+        return MetaForHeader { ok: false, isVariants: false, hasLen: false, typeNameSym: 0, loopSym: 0, bodyOpen: stop, bodyClose: stop }
+    }
+    p += 1
+    skipTrivia(toks, inout p)
+    if p >= stop || !tokIs(src, toks, p, "<") {
+        return MetaForHeader { ok: false, isVariants: false, hasLen: false, typeNameSym: 0, loopSym: 0, bodyOpen: stop, bodyClose: stop }
+    }
+    let angle: i32 = 1
+    p += 1
+    let typeNameSym: u32 = 0
+    let argStart = p
+    while p < stop && angle > 0 {
+        if tokIs(src, toks, p, "<") {
+            angle += 1
+        } else if tokIs(src, toks, p, ">") {
+            angle -= 1
+            if angle == 0 {
+                break
+            }
+        } else if toks[p].kind == .Ident && p >= argStart {
+            typeNameSym = toks[p].sym
+        }
+        p += 1
+    }
+    if angle != 0 || p >= stop {
+        return MetaForHeader { ok: false, isVariants: false, hasLen: false, typeNameSym: 0, loopSym: 0, bodyOpen: stop, bodyClose: stop }
+    }
+    p += 1
+    skipTrivia(toks, inout p)
+    if p >= stop || !tokIs(src, toks, p, ".") {
+        return MetaForHeader { ok: false, isVariants: false, hasLen: false, typeNameSym: 0, loopSym: 0, bodyOpen: stop, bodyClose: stop }
+    }
+    p += 1
+    skipTrivia(toks, inout p)
+    if p >= stop {
+        return MetaForHeader { ok: false, isVariants: false, hasLen: false, typeNameSym: 0, loopSym: 0, bodyOpen: stop, bodyClose: stop }
+    }
+    const viewText = tokTextOf(src, toks, p)
+    const isVariants = strEq(viewText, "variants")
+    if !isVariants && !strEq(viewText, "fields") {
+        return MetaForHeader { ok: false, isVariants: false, hasLen: false, typeNameSym: 0, loopSym: 0, bodyOpen: stop, bodyClose: stop }
+    }
+    p += 1
+    skipTrivia(toks, inout p)
+    let hasLen = false
+    if p + 1 < stop && tokIs(src, toks, p, ".") && strEq(tokTextOf(src, toks, p + 1), "len") {
+        hasLen = true
+        p += 2
+        skipTrivia(toks, inout p)
+    }
+    let bodyOpen = stop
+    let bodyClose = stop
+    if hasFor {
+        if p >= stop || !tokIs(src, toks, p, "{") {
+            return MetaForHeader { ok: false, isVariants: false, hasLen: false, typeNameSym: 0, loopSym: 0, bodyOpen: stop, bodyClose: stop }
+        }
+        bodyOpen = p
+        let depth: i32 = 0
+        while p < stop {
+            if tokIs(src, toks, p, "{") {
+                depth += 1
+            } else if tokIs(src, toks, p, "}") {
+                depth -= 1
+                if depth == 0 {
+                    bodyClose = p
+                    break
+                }
+            }
+            p += 1
+        }
+        if bodyClose >= stop {
+            return MetaForHeader { ok: false, isVariants: false, hasLen: false, typeNameSym: 0, loopSym: 0, bodyOpen: stop, bodyClose: stop }
+        }
+    }
+    return MetaForHeader {
+        ok: true,
+        isVariants,
+        hasLen,
+        typeNameSym,
+        loopSym,
+        bodyOpen,
+        bodyClose
+    }
+}
+
+// Collects fields (normal fields only) or enum variants (tag fields in source
+// order). Returns false when T is not an aggregate / not an enum respectively.
+export func collectMetaEntries(
+    items: SemaItem[],
+    fields: SemaField[],
+    itemIdx: u32,
+    isVariants: bool,
+    inout out: List<MetaForEntry>
+): bool uses { Alloc.Heap } {
+    if itemIdx.toUsize() >= items.len {
+        return false
+    }
+    const it = items[itemIdx.toUsize()]
+    const k = it.kind
+    const isAgg = k == HirItemKind.Struct || k == HirItemKind.Class || k == HirItemKind.LinearClass || k == HirItemKind.ViewStruct || k == HirItemKind.SealedStruct || k == HirItemKind.DistinctStruct || k == HirItemKind.Enum || k == HirItemKind.Union
+    if isVariants && k != HirItemKind.Enum && k != HirItemKind.SealedStruct {
+        return false
+    }
+    if !isVariants && !isAgg {
+        return false
+    }
+    if it.fieldStart + it.fieldCount > fields.len {
+        return false
+    }
+    for f in it.fieldStart..it.fieldStart + it.fieldCount {
+        const fld = fields[f]
+        if isVariants {
+            if fld.fieldRole != FIELD_ROLE_TAG {
+                continue
+            }
+        } else if fld.fieldRole != FIELD_ROLE_NORMAL {
+            continue
+        }
+        out.push(MetaForEntry {
+                nameSym: fld.nameSym,
+                isExport: fld.vis == Visibility.Export
+            })
+    }
+    return true
 }
