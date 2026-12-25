@@ -287,6 +287,8 @@ pub struct FuncSigItem {
     pub generic_params: Vec<GenericParamSummary>,
     pub params: Vec<ParamSig>,
     pub ret_ty: Option<TypeRefSummary>,
+    /// RFC-0016 Phase 1.5 DPS destination `-> (dst: Out)` on operator declarations.
+    pub dps_dest: Option<(SymId, TypeRefSummary)>,
     pub effects: EffectRowSummary,
     pub is_raw: bool,
     pub profiles: ProfileSet,

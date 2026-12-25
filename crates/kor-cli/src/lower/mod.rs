@@ -206,8 +206,11 @@ pub fn lower_workspace_to_kir<'a>(
         function_result_ty: void_ty,
         function_ret: MonoTy::Void,
         function_sret: None,
+        function_sret_ptr_ty: None,
         function_sret_option: false,
         function_option_inner: None,
+        function_dps: false,
+        dps_dest: None,
         suppress_option_lift: false,
         this_mutable: false,
         function_has_loop: false,
@@ -326,6 +329,9 @@ fn reset_function_state(lowerer: &mut Lowerer<'_>) {
     lowerer.function_result_ty = lowerer.void_ty;
     lowerer.function_ret = MonoTy::Void;
     lowerer.function_sret = None;
+    lowerer.function_sret_ptr_ty = None;
+    lowerer.function_dps = false;
+    lowerer.dps_dest = None;
     lowerer.this_mutable = false;
     lowerer.state = None;
     lowerer.void_value = None;
@@ -433,8 +439,13 @@ struct Lowerer<'a> {
     function_result_ty: KirTypeId,
     function_ret: MonoTy,
     function_sret: Option<KirValId>,
+    function_sret_ptr_ty: Option<KirTypeId>,
     function_sret_option: bool,
     function_option_inner: Option<MonoTy>,
+    /// True while lowering a RFC-0016 DPS operator body (`dst` aliases `%sret`).
+    function_dps: bool,
+    /// One-shot destination pointer for a destination-passing operator call.
+    dps_dest: Option<KirValId>,
     suppress_option_lift: bool,
     this_mutable: bool,
     function_has_loop: bool,
@@ -515,6 +526,9 @@ impl Lowerer<'_> {
         self.result_exit = None;
         self.function_ret = plan.ret.clone();
         self.function_sret = sret_index.map(|index| root_values[index]);
+        self.function_sret_ptr_ty = plan.sret.map(|sret| sret.ptr_ty);
+        self.function_dps = function.dps_dest.is_some();
+        self.dps_dest = None;
         self.function_sret_option = plan.option_sret.is_some();
         self.function_option_inner = plan.option_sret.clone();
         self.this_mutable = !matches!(plan.receiver, Some(kor_hir::ReceiverMode::In));
@@ -585,6 +599,26 @@ impl Lowerer<'_> {
                 slot
             };
             self.env.insert(param.name, slot);
+        }
+        if let Some((dst_name, _)) = function.dps_dest {
+            let ptr = self
+                .function_sret
+                .ok_or_else(|| LowerError::new("DPS operator has no destination pointer"))?;
+            let ptr_ty = self
+                .function_sret_ptr_ty
+                .ok_or_else(|| LowerError::new("DPS operator has no destination pointer type"))?;
+            self.env.insert(
+                dst_name,
+                LocalSlot {
+                    ptr,
+                    ty: plan.ret.clone(),
+                    ptr_ty,
+                    aggregate: true,
+                    mutable: true,
+                    option: None,
+                    slice: None,
+                },
+            );
         }
 
         // Option-of-aggregate results are delivered by packing straight into the
@@ -781,9 +815,15 @@ impl Lowerer<'_> {
         let saved_defers = self.defers.clone();
         let branch_state = state_value(self)?;
         let (then_region, _params, saved) = control::begin_branch(self, &slots)?;
+        if aggregate && expr::is_dps_operator_expr(self, init) {
+            // Case 1: fresh binding — pass `&res` directly, zero temporaries.
+            self.dps_dest = Some(slot.ptr);
+        }
         let value = expr::lower_expr(self, init)?;
         if aggregate {
-            memory::copy_aggregate(self, slot.ptr, value, &binding_ty, true, true)?;
+            if value != slot.ptr {
+                memory::copy_aggregate(self, slot.ptr, value, &binding_ty, true, true)?;
+            }
         } else {
             store_slot(self, &slot, value)?;
         }
@@ -856,10 +896,19 @@ impl Lowerer<'_> {
         init: HirExprId,
         binding_ty: MonoTy,
     ) -> Result<StmtStep, LowerError> {
+        let aggregate = types::monoty_is_aggregate_like(self.arena, &binding_ty)
+            || matches!(binding_ty, MonoTy::Array { .. });
+        if aggregate && expr::is_dps_operator_expr(self, init) {
+            // Case 1: fresh binding — allocate `res` and pass `&res` directly,
+            // with no stack temporary and no aggregate copy.
+            let slot = self.gated_binding_slot(&binding_ty, true)?;
+            self.dps_dest = Some(slot.ptr);
+            let _ = expr::lower_expr(self, init)?;
+            self.env.insert(name, slot);
+            return Ok(StmtStep::Next(void(self)?));
+        }
         let value = expr::lower_expr(self, init)?;
-        let slot = if types::monoty_is_aggregate_like(self.arena, &binding_ty)
-            || matches!(binding_ty, MonoTy::Array { .. })
-        {
+        let slot = if aggregate {
             memory::bind_aggregate_slot(self, binding_ty, value)?
         } else {
             let slot = alloc_slot(self, &binding_ty)?;
@@ -872,6 +921,12 @@ impl Lowerer<'_> {
 
     /// A `return` statement: always leaves the block.
     fn block_return(&mut self, value: Option<HirExprId>) -> Result<StmtStep, LowerError> {
+        if self.function_dps && value.is_none() {
+            if self.early_return.is_some() {
+                control::guarded_early_return(self, None)?;
+            }
+            return Ok(StmtStep::Done(void(self)?, state_value(self)?));
+        }
         if self.function_sret_option {
             let sret = self
                 .function_sret

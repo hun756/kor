@@ -482,6 +482,8 @@ pub struct TypedFunction {
     pub operator: Option<kor_hir::BinaryOp>,
     pub is_symmetric: bool,
     pub reject_reason: Option<String>,
+    /// Name of the `-> (dst: Out)` destination for DPS operators.
+    pub dps_dest: Option<SymId>,
     pub visibility: Visibility,
     pub owner_type: Option<SymId>,
     pub generic_params: Vec<GenericParamInfo>,

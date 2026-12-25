@@ -8,6 +8,7 @@ use crate::lower::memory::{alloc_kir_slot, load, load_slot, state_value, store, 
 use crate::lower::mono::MonoTy;
 use crate::lower::types::build_error;
 use crate::lower::{LowerError, Lowerer};
+use kor_base::SymId;
 use kor_hir::{BinaryOp, HirExprId, HirExprKind};
 use kor_kir::{KirOp, KirType, KirValId};
 
@@ -267,13 +268,13 @@ fn option_local_slot(lowerer: &Lowerer<'_>, expr: HirExprId) -> Option<crate::lo
     }
 }
 
-pub(super) fn lower_binary(
-    lowerer: &mut Lowerer<'_>,
+/// Resolves an operator declaration and whether it is `@symmetric`.
+fn operator_target(
+    lowerer: &Lowerer<'_>,
     op: BinaryOp,
     lhs: HirExprId,
     rhs: HirExprId,
-    expr: HirExprId,
-) -> Result<KirValId, LowerError> {
+) -> Option<(SymId, bool)> {
     let lhs_mono = lowerer.expr_ty(lhs);
     let rhs_mono = lowerer.expr_ty(rhs);
     let op_key = format!(
@@ -282,8 +283,83 @@ pub(super) fn lower_binary(
         op,
         mono_type_key(lowerer, &rhs_mono)
     );
-    if let Some(func_name) = lowerer.typed.operator_functions.get(&op_key).cloned() {
-        let symmetric = lowerer.typed.symmetric_operators.contains(&op_key);
+    let name = *lowerer.typed.operator_functions.get(&op_key)?;
+    let symmetric = lowerer.typed.symmetric_operators.contains(&op_key);
+    Some((name, symmetric))
+}
+
+/// True when `expr` is a call to a RFC-0016 destination-passing operator.
+pub(in crate::lower) fn is_dps_operator_expr(lowerer: &Lowerer<'_>, expr: HirExprId) -> bool {
+    let Some(HirExprKind::Binary { op, lhs, rhs }) =
+        lowerer.hir.exprs.get(expr).map(|node| &node.kind)
+    else {
+        return false;
+    };
+    let Some((name, _)) = operator_target(lowerer, *op, *lhs, *rhs) else {
+        return false;
+    };
+    lowerer
+        .typed
+        .functions
+        .iter()
+        .any(|func| func.name == name && func.dps_dest.is_some())
+}
+
+fn local_place(lowerer: &Lowerer<'_>, expr: HirExprId) -> Option<SymId> {
+    match lowerer.hir.exprs.get(expr).map(|node| &node.kind) {
+        Some(HirExprKind::LocalRef(name)) => Some(*name),
+        Some(HirExprKind::Inout(inner) | HirExprKind::Move(inner)) => local_place(lowerer, *inner),
+        _ => None,
+    }
+}
+
+fn plain_local_operand(lowerer: &Lowerer<'_>, expr: HirExprId) -> Option<SymId> {
+    match lowerer.hir.exprs.get(expr).map(|node| &node.kind) {
+        Some(HirExprKind::LocalRef(name)) => Some(*name),
+        Some(
+            HirExprKind::Inout(inner)
+            | HirExprKind::Move(inner)
+            | HirExprKind::TypeInst { base: inner, .. },
+        ) => plain_local_operand(lowerer, *inner),
+        _ => None,
+    }
+}
+
+/// RFC-0016 §4 case 2: a plain local destination is provably disjoint from
+/// the operator's operands, so `&res` can be passed directly.
+///
+/// Aggregate bindings in KOR-0 may alias their initializer (`let r = a` shares
+/// `a`'s slot), so disjointness is checked on the lowered slot pointers rather
+/// than on names alone. Complex operands (fields, indices, calls) fall back to
+/// the case-3 stack temporary; that is conservative but always sound.
+fn disjoint_local_place(lowerer: &Lowerer<'_>, lhs: HirExprId, rhs: HirExprId) -> bool {
+    let Some(target) = local_place(lowerer, lhs) else {
+        return false;
+    };
+    let Some(target_ptr) = lowerer.env.get(&target).map(|slot| slot.ptr) else {
+        return false;
+    };
+    let Some(HirExprKind::Binary { lhs: a, rhs: b, .. }) =
+        lowerer.hir.exprs.get(rhs).map(|node| &node.kind)
+    else {
+        return false;
+    };
+    [a, b].iter().all(|operand| {
+        plain_local_operand(lowerer, **operand)
+            .and_then(|name| lowerer.env.get(&name).map(|slot| slot.ptr))
+            .is_some_and(|ptr| ptr != target_ptr)
+    })
+}
+
+pub(super) fn lower_binary(
+    lowerer: &mut Lowerer<'_>,
+    op: BinaryOp,
+    lhs: HirExprId,
+    rhs: HirExprId,
+    expr: HirExprId,
+    dest: Option<KirValId>,
+) -> Result<KirValId, LowerError> {
+    if let Some((func_name, symmetric)) = operator_target(lowerer, op, lhs, rhs) {
         let lhs_value = lower_expr(lowerer, lhs)?;
         let rhs_value = lower_expr(lowerer, rhs)?;
         let plan = lowerer
@@ -291,7 +367,10 @@ pub(super) fn lower_binary(
             .get(&(None, func_name))
             .cloned()
             .ok_or_else(|| LowerError::new("operator target has no KIR lambda"))?;
-        let sret_slot = super::calls::reserve_sret(lowerer, &plan)?;
+        let sret_slot = match dest {
+            Some(ptr) => Some(ptr),
+            None => super::calls::reserve_sret(lowerer, &plan)?,
+        };
         let mut values = Vec::new();
         if let Some(slot) = sret_slot {
             values.push(slot);
@@ -430,13 +509,25 @@ fn lower_assign(
         return void(lowerer);
     }
     let (ptr, place_ty) = lower_place_ptr(lowerer, lhs)?;
+    if op == BinaryOp::Assign
+        && crate::lower::types::monoty_is_aggregate_like(lowerer.arena, &place_ty)
+        && is_dps_operator_expr(lowerer, rhs)
+        && disjoint_local_place(lowerer, lhs, rhs)
+    {
+        // Case 2: provably disjoint local — pass `&res` directly, 0 temps.
+        lowerer.dps_dest = Some(ptr);
+    }
     let rhs_value = lower_expr(lowerer, rhs)?;
     let value = match op {
         BinaryOp::Assign => {
             if crate::lower::types::monoty_is_aggregate_like(lowerer.arena, &place_ty) {
-                crate::lower::memory::copy_aggregate(
-                    lowerer, ptr, rhs_value, &place_ty, true, true,
-                )?;
+                // Case 3 falls here: op wrote into a temp, copy into the target.
+                // Case 2 already wrote directly into `ptr`, so skip the self-copy.
+                if rhs_value != ptr {
+                    crate::lower::memory::copy_aggregate(
+                        lowerer, ptr, rhs_value, &place_ty, true, true,
+                    )?;
+                }
                 return void(lowerer);
             }
             rhs_value

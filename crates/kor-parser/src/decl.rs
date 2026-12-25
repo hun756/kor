@@ -1164,6 +1164,13 @@ impl Parser<'_> {
         self.peek() == SyntaxKind::Ident && self.current().text == "pure"
     }
 
+    /// True at `-> (` (lexed as `Minus`, `Gt`, `LParen`) for a DPS destination.
+    fn at_dps_dest(&self) -> bool {
+        self.peek() == SyntaxKind::Minus
+            && self.peek_significant(1) == Some(SyntaxKind::Gt)
+            && self.peek_significant(2) == Some(SyntaxKind::LParen)
+    }
+
     fn parse_attributes(&mut self) {
         while self.peek() == SyntaxKind::At {
             self.parse_attr();
@@ -1330,7 +1337,17 @@ impl Parser<'_> {
             self.consume_trivia();
             self.parse_param_list();
             self.consume_trivia();
-            if self.peek() == SyntaxKind::Colon {
+            if self.at_dps_dest() {
+                // RFC-0016 Phase 1.5: `-> (dst: Out)` destination-passing clause.
+                // `->` is `Minus` + `Gt` in the existing token set; the parenthesized
+                // destination uses the ordinary `ParamList` CST node, so no grammar
+                // or generated-file change is needed and all tokens stay lossless.
+                self.bump();
+                self.consume_trivia();
+                self.bump();
+                self.consume_trivia();
+                self.parse_param_list();
+            } else if self.peek() == SyntaxKind::Colon {
                 self.parse_return_type();
             }
             self.consume_trivia();

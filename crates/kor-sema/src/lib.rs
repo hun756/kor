@@ -13,6 +13,7 @@ pub mod layout;
 
 mod call;
 mod const_eval;
+mod dps;
 mod expr;
 mod generics;
 mod imports;
@@ -378,6 +379,34 @@ pub fn check_module_with_imports(
             let key = format!("{}|{:?}|{}", lhs_key, op, rhs_key);
             checker.reject_operators.insert(key, reason.clone());
             continue;
+        }
+        // RFC-0016 Phase 1.5: validate `-> (dst: Out)` destination-passing operators.
+        if let Some((dst_name, dest_ty_summary)) = &function.dps_dest {
+            if info.params.len() != 2 || info.param_modes.iter().any(|mode| *mode != ParamMode::In)
+            {
+                checker.error(
+                    DiagCode::TypeMismatch,
+                    function.span,
+                    "DPS operator operands must be `in`",
+                );
+            }
+            if info.param_names.iter().any(|param| param == dst_name) {
+                checker.error(
+                    DiagCode::TypeMismatch,
+                    function.span,
+                    "DPS destination name conflicts with an operand",
+                );
+            }
+            let dest_ty = checker.ty_from_summary(Some(dest_ty_summary));
+            if dest_ty != Ty::Error
+                && (!checker.is_dps_value_type(&dest_ty) || !checker.is_trivial_ty(&dest_ty))
+            {
+                checker.error(
+                    DiagCode::TypeMismatch,
+                    function.span,
+                    "DPS destination must be a plain value (Trivial) struct type",
+                );
+            }
         }
         let key = format!("{}|{:?}|{}", lhs_key, op, rhs_key);
 
@@ -825,7 +854,12 @@ impl Checker<'_> {
                 }
             }
         }
-        self.return_ty = info.ret.clone();
+        // A DPS operator has no expression return: its payload goes through `dst`.
+        self.return_ty = if function.dps_dest.is_some() {
+            Ty::Void
+        } else {
+            info.ret.clone()
+        };
         self.defer_depth = 0;
         self.defer_consumed.clear();
         self.errdefer_consumed.clear();
@@ -887,6 +921,19 @@ impl Checker<'_> {
                 },
             );
         }
+        // The `dst` of a DPS operator is the writable destination output.
+        if let Some((dst_name, _)) = function.dps_dest {
+            self.current.insert(
+                dst_name,
+                LocalInfo {
+                    ty: info.ret.clone(),
+                    mutable: true,
+                    state: OwnershipState::Live,
+                    provenance: None,
+                    moved_fields: BTreeSet::new(),
+                },
+            );
+        }
         if let (Some(owner), Some(mode)) = (function.owner_type, &function.receiver_mode)
             && *mode != ReceiverMode::Static
             && let Some(type_id) = self.type_ids.get(&owner).copied()
@@ -928,9 +975,12 @@ impl Checker<'_> {
             }
         }
         let mut locals = std::mem::take(&mut self.current);
-        let body_ty = self.check_block(&function.body, Some(info.ret.clone()), &mut locals);
-        if info.ret != Ty::Void && info.ret != Ty::Error {
+        let body_ty = self.check_block(&function.body, Some(self.return_ty.clone()), &mut locals);
+        if function.dps_dest.is_none() && info.ret != Ty::Void && info.ret != Ty::Error {
             self.require_type_span(body_ty, info.ret.clone(), function.span);
+        }
+        if function.dps_dest.is_some() {
+            dps::check_definite_init(self, function, &info.ret);
         }
         let this_symbol = self.interner.intern("this");
         let borrowed_params = function
@@ -963,6 +1013,7 @@ impl Checker<'_> {
             operator: function.operator,
             is_symmetric: function.is_symmetric,
             reject_reason: function.reject_reason.clone(),
+            dps_dest: function.dps_dest.as_ref().map(|(name, _)| *name),
             visibility: function.visibility,
             owner_type: function.owner_type,
             generic_params: info.generic_params.clone(),
