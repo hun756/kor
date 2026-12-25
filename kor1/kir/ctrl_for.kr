@@ -21,6 +21,7 @@ import kir.ctx_eval {
     RS_SRET
 }
 import kir.ctx_types {
+    findTypeItem,
     i32Of,
     isAggregateKir,
     isFloatTy,
@@ -91,6 +92,12 @@ import kir.types {
     KTY_PTR,
     KTY_SLICE,
     KirModule
+}
+import sema.derive {
+    MetaForEntry,
+    MetaForHeader,
+    collectMetaEntries,
+    parseMetaForHeader
 }
 import sema.ty { TY_NONE, TY_VOID, TyId }
 import std.interner { Interner }
@@ -779,4 +786,67 @@ export func lowerHofParamCall(
         return valE(voidOf(c), c.types.voidVal)
     }
     return valEId(retTy, valOf(inout m, n, 0), fnRetSema)
+}
+
+// RFC-0008 Phase 2: static unrolling of `meta for` reflection loops. Each
+// field or variant lowers the body once with compile-time metadata bound, so
+// no runtime loop or allocation survives in KIR.
+export func lowerMetaForStmtNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    stmtId: u32,
+    mv: ModView,
+    inout hook: poly<LowerHook>): EVal uses { Alloc.Heap, Env } {
+    const node = mv.nodes[stmtId.toUsize()]
+    const stop = node.firstTok + node.tokCount
+    const h = parseMetaForHeader(mv.src, mv.toks, node.firstTok, stop)
+    if !h.ok || h.hasLen || h.bodyOpen >= stop {
+        return badE()
+    }
+    const itemIdx = findTypeItem(inout c, h.typeNameSym)
+    let entries = List<MetaForEntry>.new()
+    defer {
+        (move entries).free()
+    }
+    if itemIdx == NO_ITEM || !collectMetaEntries(c.module.items, c.module.sfields, itemIdx, h.isVariants, inout entries) {
+        return badE()
+    }
+    let bodyId: u32 = NO_NODE
+    let ch = firstChildOf(mv.nodes, stmtId)
+    while ch != NO_NODE {
+        if mv.nodes[ch.toUsize()].kind == NodeKind.Block {
+            bodyId = ch
+            break
+        }
+        ch = nextSiblingOf(mv.nodes, ch)
+    }
+    if bodyId == NO_NODE {
+        return badE()
+    }
+    let ei: usize = 0
+    while ei < entries.len() {
+        const entry = entries.asSlice()[ei]
+        c.module.metaForSym.push(h.loopSym)
+        c.module.metaForNameSym.push(entry.nameSym)
+        c.module.metaForIndex.push(ei.toI32())
+        c.module.metaForExport.push(if entry.isExport {
+                1
+            } else {
+                0
+            })
+        const scope = bindScope(c)
+        let bc = firstChildOf(mv.nodes, bodyId)
+        while bc != NO_NODE {
+            const _ = lowerGuardedStmtNode(inout m, inout c, inout interner, bc, NO_TY, false, mv, inout hook)
+            bc = nextSiblingOf(mv.nodes, bc)
+        }
+        bindRestore(inout c, scope)
+        c.module.metaForSym.truncate(c.module.metaForSym.len() - 1)
+        c.module.metaForNameSym.truncate(c.module.metaForNameSym.len() - 1)
+        c.module.metaForIndex.truncate(c.module.metaForIndex.len() - 1)
+        c.module.metaForExport.truncate(c.module.metaForExport.len() - 1)
+        ei += 1
+    }
+    return badE()
 }

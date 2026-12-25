@@ -157,6 +157,11 @@ import kir.types {
     KTY_SLICE,
     KirModule
 }
+import sema.derive {
+    MetaForEntry,
+    collectMetaEntries,
+    parseMetaForHeader
+}
 import sema.ty {
     TY_NONE,
     TyId,
@@ -225,7 +230,8 @@ import kir.ctrl_for {
     needGuard,
     lowerGuardNode,
     lowerGuardedStmtNode,
-    lowerForNode
+    lowerForNode,
+    lowerMetaForStmtNode
 }
 import kir.ctrl_intrinsic { lowerIndexSliceNode, lowerIfNode, staticPlaceE }
 import kir.ctrl_lock {
@@ -383,6 +389,9 @@ func lowerStmtNodeImpl(
     }
     if kind == NodeKind.ForStmt {
         return lowerForNode(inout m, inout c, inout interner, stmtId, want, mv, hook)
+    }
+    if kind == NodeKind.MetaForStmt {
+        return lowerMetaForStmtNode(inout m, inout c, inout interner, stmtId, mv, hook)
     }
     if kind == NodeKind.WhileStmt {
         return lowerWhileNode(inout m, inout c, inout interner, stmtId, false, want, mv, hook)
@@ -647,6 +656,54 @@ func lowerFieldExprNode(
     const baseId = firstChildOf(mv.nodes, nodeId)
     if baseId == NO_NODE {
         return badE()
+    }
+    const mfDepth = c.module.metaForSym.len()
+    if mfDepth > 0 && mv.nodes[baseId.toUsize()].kind == NodeKind.IdentExpr {
+        const baseSym = mv.toks[mv.nodes[baseId.toUsize()].firstTok].sym
+        let mi = mfDepth
+        while mi > 0 {
+            mi -= 1
+            if c.module.metaForSym.asSlice()[mi] == baseSym {
+                const mMem = interner.resolve(fieldNameSym(mv, nodeId, baseId))
+                if strEq(mMem, "index") {
+                    const iv = c.module.metaForIndex.asSlice()[mi]
+                    const it = i32Of(c)
+                    return intLitE(it, constInt(inout m, inout c, it, iv.toU64(), 0), iv.toU64(), 0)
+                }
+                if strEq(mMem, "isExport") {
+                    return valE(boolOf(c), constBool(inout m, inout c, c.module.metaForExport.asSlice()[mi] != 0))
+                }
+                if strEq(mMem, "name") {
+                    const ns = c.module.metaForNameSym.asSlice()[mi]
+                    let ti = 0
+                    while ti < mv.toks.len {
+                        const tk = mv.toks[ti]
+                        if (tk.kind == .Ident || tk.kind == .Keyword) && tk.sym == ns {
+                            const sv = rodataStringLit(inout m, inout c, inout interner, ti, mv)
+                            return valE(internSlice(inout m, u8Of(c), false), sv)
+                        }
+                        ti += 1
+                    }
+                }
+                return badE()
+            }
+        }
+    }
+    if mv.nodes[baseId.toUsize()].kind == NodeKind.IdentExpr && strEq(tokText(mv.src, mv.toks[mv.nodes[baseId.toUsize()].firstTok]), "Type") {
+        const nf = mv.nodes[nodeId.toUsize()]
+        const h = parseMetaForHeader(mv.src, mv.toks, nf.firstTok, nf.firstTok + nf.tokCount)
+        if h.ok && h.hasLen && !h.hasFor {
+            const ti = findTypeItem(inout c, h.typeNameSym)
+            let entries = List<MetaForEntry>.new()
+            defer {
+                (move entries).free()
+            }
+            if ti != NO_ITEM && collectMetaEntries(c.module.items, c.module.sfields, ti, h.isVariants, inout entries) {
+                const ct = i32Of(c)
+                const cv = entries.len().toU64()
+                return intLitE(ct, constInt(inout m, inout c, ct, cv, 0), cv, 0)
+            }
+        }
     }
     let cur = lowerExprNodeImpl(
         inout m,
