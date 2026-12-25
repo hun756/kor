@@ -16,8 +16,15 @@ import hir.types {
     Visibility
 }
 import sema.diag { SemaDiag }
+import sema.derive {
+    MetaForEntry,
+    MetaForHeader,
+    collectMetaEntries,
+    parseMetaForHeader
+}
 import sema.ty { TY_NONE, TY_UNKNOWN, TY_VOID }
 import sema.model {
+    MetaForBinding,
     NONE_ITEM,
     NO_SPEC,
     SemaItem,
@@ -52,7 +59,7 @@ import sema.scan {
     skipFxBrace
 }
 import sema.scan_spec { pushTypeSpec }
-import sema.scan_decl { isFuncSigEnd, findKeyword, evalMetaAt, evalMetaExprSpan }
+import sema.scan_decl { isFuncSigEnd, findKeyword, evalMetaAt, evalMetaExprSpan, metaFindTypeItem, metaInternStr }
 import std.list { List }
 
 // `@layout(.transparent)` marker. It shares the `layoutKind` u8 slot with the
@@ -1510,6 +1517,72 @@ func evalMetaWhileStmt(
     return last
 }
 
+// RFC-0008 Phase 2: `meta for <ident> in Type<T>.fields|variants { ... }`.
+// Unrolls the body once per field or enum variant, binding `<ident>.name`,
+// `<ident>.index` and `<ident>.isExport` as compile-time constants.
+func evalMetaForEntriesStmt(
+    inout prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    h: MetaForHeader,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout visiting: List<u32>,
+    inout st: MetaEval
+): i64 uses { Alloc.Heap } {
+    const itemIdx = metaFindTypeItem(prog, prog.evalModIdx, h.typeNameSym)
+    let entries = List<MetaForEntry>.new()
+    defer {
+        (move entries).free()
+    }
+    if itemIdx == NONE_ITEM || !collectMetaEntries(prog.items.asSlice(), prog.fields.asSlice(), itemIdx, h.isVariants, inout entries) {
+        st.ok = false
+        return 0
+    }
+    const savedBindings = prog.metaForBindings.len()
+    const savedScope = prog.evalScopeSyms.len()
+    prog.evalScopeSyms.push(h.loopSym)
+    prog.evalScopeVals.push(0)
+    let last: i64 = 0
+    let ei: usize = 0
+    while ei < entries.len() && metaHealthy(st) {
+        if !metaTick(inout prog, inout st) {
+            break
+        }
+        const entry = entries.asSlice()[ei]
+        let nameStart: usize = 0
+        let nameLen: usize = 0
+        const ni = entry.nameSym.toUsize()
+        if ni < prog.metaStrStart.len() && ni < prog.metaStrLen.len() {
+            nameStart = prog.metaStrStart.asSlice()[ni]
+            nameLen = prog.metaStrLen.asSlice()[ni]
+        }
+        prog.metaForBindings.push(MetaForBinding {
+                sym: h.loopSym,
+                nameStart,
+                nameLen,
+                index: ei.toI64(),
+                isExport: entry.isExport
+            })
+        const _ = metaSetLocal(inout prog, h.loopSym, ei.toI64())
+        st.breakLoop = false
+        st.continueLoop = false
+        last = evalMetaBlock(inout prog, src, toks, h.bodyOpen, h.bodyClose, modSyms, modStarts, modEnds, inout visiting, inout st)
+        prog.metaForBindings.truncate(prog.metaForBindings.len() - 1)
+        if st.breakLoop {
+            st.breakLoop = false
+            break
+        }
+        st.continueLoop = false
+        ei += 1
+    }
+    prog.evalScopeSyms.truncate(savedScope)
+    prog.evalScopeVals.truncate(savedScope)
+    prog.metaForBindings.truncate(savedBindings)
+    return last
+}
+
 func evalMetaForStmt(
     inout prog: SemaProgram,
     src: Str,
@@ -1522,6 +1595,12 @@ func evalMetaForStmt(
     inout visiting: List<u32>,
     inout st: MetaEval
 ): i64 uses { Alloc.Heap } {
+    const h = parseMetaForHeader(src, toks, pos, stop)
+    if h.ok && !h.hasLen && h.bodyOpen < stop {
+        const result = evalMetaForEntriesStmt(inout prog, src, toks, h, modSyms, modStarts, modEnds, inout visiting, inout st)
+        pos = h.bodyClose + 1
+        return result
+    }
     let p = pos + 1
     skipTrivia(toks, inout p)
     if p >= stop || toks[p].kind != .Ident {
@@ -1659,6 +1738,9 @@ func evalMetaStmt(
         if ae < stop && tokIs(src, toks, ae, "error") {
             evalMetaErrorStmt(inout prog, src, toks, inout pos, stop, inout st)
             return 0
+        }
+        if ae < stop && tokIs(src, toks, ae, "for") {
+            return evalMetaForStmt(inout prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
         }
     }
     if tokIs(src, toks, pos, "let") || tokIs(src, toks, pos, "const") {
