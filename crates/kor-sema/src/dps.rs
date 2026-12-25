@@ -109,10 +109,10 @@ fn note_assignment(
     expr: HirExprId,
     dst: SymId,
     required: &Option<BTreeSet<SymId>>,
-    state: &mut InitState,
-) {
+    state: InitState,
+) -> InitState {
     let Some(node) = checker.hir.exprs.get(expr).cloned() else {
-        return;
+        return state;
     };
     match &node.kind {
         HirExprKind::Binary {
@@ -120,6 +120,7 @@ fn note_assignment(
             lhs,
             ..
         } => {
+            let mut state = state;
             if dst_ref(checker, *lhs, dst) {
                 state.whole = true;
                 if let Some(fields) = required {
@@ -128,6 +129,7 @@ fn note_assignment(
             } else if let Some(field) = dst_field(checker, *lhs, dst) {
                 state.fields.insert(field);
             }
+            state
         }
         HirExprKind::If {
             then_block,
@@ -139,7 +141,10 @@ fn note_assignment(
                 Some(kor_hir::HirElse::Block(block)) => {
                     walk_stmts(checker, &block.stmts, dst, required, state.clone())
                 }
-                _ => InitState::default(),
+                Some(kor_hir::HirElse::If(else_expr)) => {
+                    note_assignment(checker, *else_expr, dst, required, state)
+                }
+                None => InitState::default(),
             };
             if !then_state.is_complete(required) || !else_state.is_complete(required) {
                 checker.error(
@@ -151,9 +156,9 @@ fn note_assignment(
                     ),
                 );
             }
-            *state = then_state.intersect(else_state, required);
+            then_state.intersect(else_state, required)
         }
-        _ => {}
+        _ => state,
     }
 }
 
@@ -169,7 +174,9 @@ fn walk_stmts(
             continue;
         };
         match stmt.kind {
-            HirStmtKind::Expr { expr } => note_assignment(checker, expr, dst, required, &mut state),
+            HirStmtKind::Expr { expr } => {
+                state = note_assignment(checker, expr, dst, required, state);
+            }
             HirStmtKind::Return { .. } => {
                 if !state.is_complete(required) {
                     checker.error(

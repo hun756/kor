@@ -160,6 +160,14 @@ export func main(): i32 {
     if m.m1 != 22 { return -10 }
     if m.m2 != 43 { return -11 }
     if m.m3 != 50 { return -12 }
+    // Aggregate `let` may alias its initializer: slot-based disjointness
+    // detection must still fall back to a temp for exact results.
+    let alias = a
+    alias = alias * b
+    if alias.m0 != 19 { return -13 }
+    if alias.m1 != 22 { return -14 }
+    if alias.m2 != 43 { return -15 }
+    if alias.m3 != 50 { return -16 }
     return res.m0 + res2.m1 + m.m2 - 42
 }
 "#;
