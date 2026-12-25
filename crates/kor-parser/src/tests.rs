@@ -2398,3 +2398,21 @@ fn v024_productions_round_trip_together_in_one_file() {
     assert!(items[2].type_alias_decl().unwrap().meta().is_some());
     assert!(items[3].meta_assert_decl().is_some());
 }
+
+#[test]
+fn rfc0017_realm_decls_and_func_ceiling_round_trip_losslessly() {
+    let source = "module main\n\nexport realm HardPure = allow {}\nexport realm Pure = allow { Reclaim }\nexport realm Realtime = allow { Alloc.Frame, Atomic }\nexport realm AudioDsp = Realtime & ~Atomic | ~{ Fs.Read }\n\nrealm AudioDsp\nexport func mixAudio(inout buf: i32[]): i32 uses { Alloc.Frame } {\n    return buf[0]\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let items = source_file.items().collect::<Vec<_>>();
+    assert_eq!(items.len(), 5);
+    for item in &items[..4] {
+        assert!(item.type_alias_decl().is_some());
+    }
+    let func = items[4].func_decl().unwrap();
+    assert_eq!(func.name().unwrap().text(), "mixAudio");
+    assert!(func.effect_clause().is_some());
+}

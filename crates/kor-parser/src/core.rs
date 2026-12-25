@@ -39,6 +39,8 @@ impl Parser<'_> {
             SyntaxKind::Type => self.type_alias_decl(),
             SyntaxKind::Sealed if self.at_sealed_interface(0) => self.type_decl(),
             SyntaxKind::Ident if self.at_union_decl(0) => self.union_decl(),
+            SyntaxKind::Ident if self.at_realm_decl(0) => self.realm_decl(),
+            SyntaxKind::Ident if self.at_realm_ceiling(0) => self.function_decl(),
             SyntaxKind::Raw if self.peek_significant(1) == Some(SyntaxKind::Extern) => {
                 self.extern_decl();
             }
@@ -65,6 +67,10 @@ impl Parser<'_> {
                     self.static_decl();
                 } else if self.peek_significant(1) == Some(SyntaxKind::Type) {
                     self.type_alias_decl();
+                } else if self.at_realm_decl(1) {
+                    self.attributed_item();
+                } else if self.at_realm_ceiling(1) {
+                    self.function_decl();
                 } else if self.at_union_decl(1)
                     || self.at_sealed_interface(1)
                     || self.peek_significant(1).is_some_and(|kind| {
