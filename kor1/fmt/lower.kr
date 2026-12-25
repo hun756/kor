@@ -1,11 +1,11 @@
 module fmt.lower
 
 import std.list { List }
-import std.str { Str, strEq }
+import std.str { Str, cmpBytes, findByte, strEq }
 import syntax.kind { NO_NODE, NodeKind, SyntaxNode, TokKind, Token }
 import syntax.tree { SyntaxTree, nodeEnd }
 import syntax.parser_core { prevLooksLikeType }
-import fmt.config { FmtConfig, trailingCommaMode }
+import fmt.config { FmtConfig, ImportSort, trailingCommaMode }
 import fmt.comments {
     SLOT_DANGLING,
     SLOT_LEADING,
@@ -14,7 +14,9 @@ import fmt.comments {
     CommentMap,
     blankBefore,
     collectComments,
+    emitCommentText,
     emitTrailing,
+    isDocFenceLine,
     isFmtOff,
     lineEnd,
     lineStart,
@@ -246,7 +248,7 @@ func newlineBetween(toks: Token[], from: usize, to: usize): bool {
 
 // Preorder stack walk mapping every token to its innermost CST node so spacing
 // decisions read syntactic facts (binary vs unary, generic vs comparison).
-func innermostByTok(nodes: SyntaxNode[], tokLen: usize): List<u32> uses { Alloc.Heap } {
+export func innermostByTok(nodes: SyntaxNode[], tokLen: usize): List<u32> uses { Alloc.Heap } {
     let inner = List<u32>.withCapacity(tokLen)
     for i in 0..tokLen {
         inner.push(NO_NODE)
@@ -575,6 +577,222 @@ func isDelimiterOpener(text: Str): bool => strEq(text, "(") || strEq(text, "[") 
 
 func isDelimiterCloser(text: Str): bool => strEq(text, ")") || strEq(text, "]") || strEq(text, "}")
 
+struct ImportChunk {
+    startTok: u32
+    endTok: u32
+    path: Str
+    group: u32
+}
+
+func importPath(src: Str, toks: Token[], start: usize, lineEndTok: usize): Str {
+    let first = NO_PREV
+    let last = NO_PREV
+    let i = start + 1
+    while i < lineEndTok {
+        const k = toks[i].kind
+        if k == .Whitespace || k == .Newline {
+            i += 1
+            continue
+        }
+        const t = tokText(src, toks[i])
+        if strEq(t, "as") || strEq(t, "{") {
+            break
+        }
+        if k == .Ident || strEq(t, ".") {
+            if first == NO_PREV {
+                first = i
+            }
+            last = i
+            i += 1
+            continue
+        }
+        break
+    }
+    if first == NO_PREV || last == NO_PREV {
+        return ""
+    }
+    return src[toks[first].start..toks[last].start + toks[last].len]
+}
+
+func importGroup(path: Str): u32 {
+    let dot = findByte(path, b'.')
+    const root = if dot >= 0 {
+        path[0..dot.toUsize()]
+    } else {
+        path
+    }
+    if strEq(root, "core") {
+        return 0
+    }
+    if strEq(root, "std") {
+        return 1
+    }
+    if strEq(root, "syntax") {
+        return 2
+    }
+    if strEq(root, "sema") {
+        return 3
+    }
+    if strEq(root, "kir") {
+        return 4
+    }
+    if strEq(root, "fmt") {
+        return 5
+    }
+    if strEq(root, "app") {
+        return 6
+    }
+    return 7
+}
+
+func importChunkCmp(mode: ImportSort, a: ImportChunk, b: ImportChunk): i32 {
+    if mode == .Grouped && a.group != b.group {
+        return if a.group < b.group {
+            -1
+        } else {
+            1
+        }
+    }
+    return cmpBytes(a.path, b.path)
+}
+
+// Builds the token traversal order for one source file. Only contiguous runs
+// of top-level `import` declarations with no comments or `korfmt: off` regions
+// are permuted; every other token keeps its original index. The printer and
+// the semantic-token safety gate share this exact order.
+export func buildTokenOrder(
+    src: Str,
+    toks: Token[],
+    nodes: SyntaxNode[],
+    inner: List<u32>,
+    cmap: CommentMap,
+    cfg: FmtConfig
+): List<u32> uses { Alloc.Heap } {
+    let order = List<u32>.withCapacity(toks.len)
+    for i in 0..toks.len {
+        order.push(i.toU32())
+    }
+    if cfg.importSort == .Preserve {
+        return move order
+    }
+
+    let offMask = List<u8>.withCapacity(toks.len)
+    for i in 0..toks.len {
+        offMask.push(0)
+    }
+    const offStarts = cmap.offStarts.asSlice()
+    const offEnds = cmap.offEnds.asSlice()
+    for r in 0..offStarts.len {
+        if r < offEnds.len {
+            let j = offStarts[r].toUsize()
+            const e = offEnds[r].toUsize()
+            while j < e && j < toks.len {
+                const _ = offMask.set(j, 1)
+                j += 1
+            }
+        }
+    }
+
+    let chunks = List<ImportChunk>.new()
+    let i: usize = 0
+    while i < toks.len {
+        if toks[i].kind != .Keyword || offMask.asSlice()[i] != 0 {
+            i += 1
+            continue
+        }
+        if !strEq(tokText(src, toks[i]), "import") || innerKind(nodes, inner, i) != NodeKind.ImportDecl {
+            i += 1
+            continue
+        }
+        if i > 0 {
+            const p = prevNonTrivia(toks, i)
+            if p != NO_PREV && !newlineBetween(toks, p, i) {
+                i += 1
+                continue
+            }
+        }
+        let e = i + 1
+        let blocked = offMask.asSlice()[i] != 0
+        while e < toks.len && toks[e].kind != .Newline {
+            const k = toks[e].kind
+            if k == .LineComment || k == .DocComment || k == .BlockComment || offMask.asSlice()[e] != 0 {
+                blocked = true
+            }
+            e += 1
+        }
+        if blocked {
+            i = if e < toks.len {
+                e + 1
+            } else {
+                toks.len
+            }
+            continue
+        }
+        let cEnd = e
+        while cEnd < toks.len && (toks[cEnd].kind == .Newline || toks[cEnd].kind == .Whitespace) {
+            if offMask.asSlice()[cEnd] != 0 {
+                break
+            }
+            cEnd += 1
+        }
+        if cEnd <= i {
+            i += 1
+            continue
+        }
+        const path = importPath(src, toks, i, e)
+        chunks.push(ImportChunk {
+                startTok: i.toU32(),
+                endTok: cEnd.toU32(),
+                path: path,
+                group: importGroup(path)
+            })
+        i = cEnd
+    }
+
+    const cs = chunks.asSlice()
+    let runStart: usize = 0
+    while runStart < cs.len {
+        let runEnd = runStart + 1
+        while runEnd < cs.len && cs[runEnd].startTok == cs[runEnd - 1].endTok {
+            runEnd += 1
+        }
+        if runEnd - runStart >= 2 {
+            let sorted = List<ImportChunk>.withCapacity(runEnd - runStart)
+            for k in runStart..runEnd {
+                sorted.push(cs[k])
+            }
+            const ss = sorted.asSlice()
+            let a: usize = 1
+            while a < ss.len {
+                let b = a
+                while b > 0 && importChunkCmp(cfg.importSort, ss[b - 1], ss[b]) > 0 {
+                    const tmp = ss[b - 1]
+                    const _ = sorted.set(b, ss[b])
+                    const _ = sorted.set(b - 1, tmp)
+                    b -= 1
+                }
+                a += 1
+            }
+            let pos = cs[runStart].startTok.toUsize()
+            const sortedSlice = sorted.asSlice()
+            for k in 0..sortedSlice.len {
+                const c = sortedSlice[k]
+                let t = c.startTok.toUsize()
+                while t < c.endTok.toUsize() {
+                    const _ = order.set(pos, t.toU32())
+                    pos += 1
+                    t += 1
+                }
+            }
+            (move sorted).free()
+        }
+        runStart = runEnd
+    }
+    (move chunks).free()
+    (move offMask).free()
+    return move order
+}
+
 // Lowers the lossless CST into a Wadler-Lindig DocOp stream. Every token is
 // emitted through srcSpan (zero-copy); unexpected tokens fall through to the
 // same path so no token is ever dropped.
@@ -602,6 +820,11 @@ export func lowerSourceFile(src: Str, tree: SyntaxTree, cfg: FmtConfig): DocBuil
         (move groupCommaCount).free()
         (move groupWasSignificant).free()
     }
+    const order = buildTokenOrder(src, toks, nodes, inner, cmap, cfg)
+    defer {
+        (move order).free()
+    }
+    const orderSlice = order.asSlice()
     const tcMode = trailingCommaMode(cfg)
     let nl: u32 = 0
     let prev: usize = NO_PREV
@@ -610,17 +833,19 @@ export func lowerSourceFile(src: Str, tree: SyntaxTree, cfg: FmtConfig): DocBuil
     let trailingOnPrev: bool = false
     let sigAlignOpen: bool = false
     let sigSawFunc: bool = false
-    let i: usize = 0
-    while i < toks.len {
+    let docInFence: bool = false
+    let cursor: usize = 0
+    while cursor < orderSlice.len {
+        const i = orderSlice[cursor].toUsize()
         const t = toks[i]
         const k = t.kind
         if k == .Whitespace {
-            i += 1
+            cursor += 1
             continue
         }
         if k == .Newline {
             nl += countBreaks(tokText(src, t))
-            i += 1
+            cursor += 1
             continue
         }
         if k == .LineComment || k == .DocComment || k == .BlockComment {
@@ -653,16 +878,18 @@ export func lowerSourceFile(src: Str, tree: SyntaxTree, cfg: FmtConfig): DocBuil
                 nl = 0
                 forceBreak = true
                 trailingOnPrev = false
-                i = if onIdx.toUsize() < toks.len {
+                cursor = if onIdx.toUsize() < toks.len {
                     onIdx.toUsize() + 1
                 } else {
-                    toks.len
+                    orderSlice.len
                 }
                 continue
             }
             const slot = slotOf(cmap, i)
+            const fenceLine = k == .DocComment && isDocFenceLine(ctext)
+            const verbatimDoc = docInFence || fenceLine
             if slot == SLOT_TRAILING {
-                emitTrailing(inout doc, src, toks, i)
+                emitTrailing(inout doc, src, toks, i, cfg.formatDocComments, verbatimDoc)
                 trailingOnPrev = true
             } else if slot != SLOT_NONE {
                 const prevText: Str = if prev != NO_PREV {
@@ -678,14 +905,18 @@ export func lowerSourceFile(src: Str, tree: SyntaxTree, cfg: FmtConfig): DocBuil
                         doc.hardLine()
                     }
                 }
-                doc.srcSpan(t.start, t.len)
+                emitCommentText(inout doc, t, ctext, cfg.formatDocComments, verbatimDoc)
                 forceBreak = true
+            }
+            if fenceLine {
+                docInFence = !docInFence
             }
             prev = i
             nl = 0
-            i += 1
+            cursor += 1
             continue
         }
+        docInFence = false
         const text = tokText(src, t)
 
         const isCloser = isDelimiterCloser(text)
@@ -851,7 +1082,7 @@ export func lowerSourceFile(src: Str, tree: SyntaxTree, cfg: FmtConfig): DocBuil
         nl = 0
         forceBreak = false
         trailingOnPrev = false
-        i += 1
+        cursor += 1
     }
     return move doc
 }

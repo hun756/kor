@@ -1,5 +1,6 @@
 module fmt.format
 
+import std.list { List }
 import std.str { Str, strEq }
 import std.interner { Interner }
 import std.fmt { StrBuf }
@@ -7,8 +8,8 @@ import syntax.kind { TokKind, Token }
 import syntax.parser { parseFile }
 import syntax.tree { SyntaxTree, verifyLossless }
 import fmt.config { FmtConfig, fromPreset }
-import fmt.comments { tokText }
-import fmt.lower { lowerSourceFile }
+import fmt.comments { collectComments, tokText }
+import fmt.lower { buildTokenOrder, innermostByTok, lowerSourceFile }
 import fmt.printer { printDoc }
 
 meta const NO_PREV: usize = 0xFFFFFFFFFFFFFFFF
@@ -49,16 +50,24 @@ func isDroppableComma(src: Str, toks: Token[], idx: usize): bool {
     return isCloserText(tokText(src, toks[nx]))
 }
 
+func sourceTokIndex(order: u32[], pos: usize): usize => if order.len > 0 {
+    order[pos].toUsize()
+} else {
+    pos
+}
+
 // Compares the semantic (non-trivia) token streams of source and formatted
 // output. Whitespace, line breaks and comments are ignored; a trailing comma
 // immediately before a closing delimiter may be added or removed by config.
-export func sameSemanticTokens(src: Str, tree: SyntaxTree, formatted: Str, reTree: SyntaxTree): bool {
+// An optional `order` applies the same contiguous import permutation used by
+// the lowerer; all non-import tokens stay strictly ordered.
+func semanticTokensEq(src: Str, tree: SyntaxTree, formatted: Str, reTree: SyntaxTree, order: u32[]): bool {
     const a = tree.tokens.asSlice()
     const b = reTree.tokens.asSlice()
     let ia: usize = 0
     let ib: usize = 0
     while ia < a.len || ib < b.len {
-        while ia < a.len && isTrivia(a[ia].kind) {
+        while ia < a.len && isTrivia(a[sourceTokIndex(order, ia)].kind) {
             ia += 1
         }
         while ib < b.len && isTrivia(b[ib].kind) {
@@ -67,23 +76,24 @@ export func sameSemanticTokens(src: Str, tree: SyntaxTree, formatted: Str, reTre
         if ia >= a.len || ib >= b.len {
             return ia >= a.len && ib >= b.len
         }
-        if a[ia].kind != .Error && b[ib].kind != .Error {
-            if isDroppableComma(src, a, ia) && !strEq(tokText(formatted, b[ib]), ",") {
+        const sa = sourceTokIndex(order, ia)
+        if a[sa].kind != .Error && b[ib].kind != .Error {
+            if isDroppableComma(src, a, sa) && !strEq(tokText(formatted, b[ib]), ",") {
                 ia += 1
                 continue
             }
-            if isDroppableComma(formatted, b, ib) && !strEq(tokText(src, a[ia]), ",") {
+            if isDroppableComma(formatted, b, ib) && !strEq(tokText(src, a[sa]), ",") {
                 ib += 1
                 continue
             }
         }
-        if a[ia].kind != b[ib].kind {
+        if a[sa].kind != b[ib].kind {
             return false
         }
-        if a[ia].kind == .Error {
+        if a[sa].kind == .Error {
             return false
         }
-        if !strEq(tokText(src, a[ia]), tokText(formatted, b[ib])) {
+        if !strEq(tokText(src, a[sa]), tokText(formatted, b[ib])) {
             return false
         }
         ia += 1
@@ -91,6 +101,22 @@ export func sameSemanticTokens(src: Str, tree: SyntaxTree, formatted: Str, reTre
     }
     return true
 }
+
+export func sameSemanticTokens(src: Str, tree: SyntaxTree, formatted: Str, reTree: SyntaxTree): bool => semanticTokensEq(
+    src,
+    tree,
+    formatted,
+    reTree,
+    []
+)
+
+export func sameSemanticTokensOrdered(src: Str, tree: SyntaxTree, formatted: Str, reTree: SyntaxTree, order: u32[]): bool => semanticTokensEq(
+    src,
+    tree,
+    formatted,
+    reTree,
+    order
+)
 
 // Full Wadler-Lindig formatting pipeline with an optional semantic-token
 // safety gate. Returns false (leaving `out` empty) when the input does not
@@ -115,12 +141,25 @@ export func formatSourceWithConfig(
     if verifyAst {
         const formatted = out.asStr()
         const reTree = parseFile(formatted, inout interner)
-        if reTree.diagCodes.len() > 0 || reTree.errorCount > 0 || !verifyLossless(formatted, reTree) || !sameSemanticTokens(
-            src,
-            tree,
-            formatted,
-            reTree
-        ) {
+        let order = List<u32>.new()
+        if cfg.importSort != .Preserve {
+            let inner = innermostByTok(tree.nodes.asSlice(), tree.tokens.len())
+            const cmap = collectComments(src, tree.tokens.asSlice())
+            defer {
+                (move inner).free()
+                (move cmap).free()
+            }
+            order = buildTokenOrder(src, tree.tokens.asSlice(), tree.nodes.asSlice(), inner, cmap, cfg)
+        }
+        defer {
+            (move order).free()
+        }
+        const tokensOk = if order.isEmpty() {
+            sameSemanticTokens(src, tree, formatted, reTree)
+        } else {
+            sameSemanticTokensOrdered(src, tree, formatted, reTree, order.asSlice())
+        }
+        if reTree.diagCodes.len() > 0 || reTree.errorCount > 0 || !verifyLossless(formatted, reTree) || !tokensOk {
             out.clear()
             return false
         }
