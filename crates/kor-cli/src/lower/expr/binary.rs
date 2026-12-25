@@ -8,7 +8,8 @@ use crate::lower::memory::{alloc_kir_slot, load, load_slot, state_value, store, 
 use crate::lower::mono::MonoTy;
 use crate::lower::types::build_error;
 use crate::lower::{LowerError, Lowerer};
-use kor_hir::{BinaryOp, HirExprId, HirExprKind};
+use kor_base::SymId;
+use kor_hir::{BinaryOp, HirExprId, HirExprKind, HirStmtKind};
 use kor_kir::{KirOp, KirType, KirValId};
 
 fn float_ty_of(ty: &MonoTy) -> Option<MonoTy> {
@@ -267,13 +268,7 @@ fn option_local_slot(lowerer: &Lowerer<'_>, expr: HirExprId) -> Option<crate::lo
     }
 }
 
-pub(super) fn lower_binary(
-    lowerer: &mut Lowerer<'_>,
-    op: BinaryOp,
-    lhs: HirExprId,
-    rhs: HirExprId,
-    expr: HirExprId,
-) -> Result<KirValId, LowerError> {
+fn operator_target(lowerer: &Lowerer<'_>, op: BinaryOp, lhs: HirExprId, rhs: HirExprId) -> Option<SymId> {
     let lhs_mono = lowerer.expr_ty(lhs);
     let rhs_mono = lowerer.expr_ty(rhs);
     let op_key = format!(
@@ -282,7 +277,187 @@ pub(super) fn lower_binary(
         op,
         mono_type_key(lowerer, &rhs_mono)
     );
-    if let Some(func_name) = lowerer.typed.operator_functions.get(&op_key).cloned() {
+    lowerer.typed.operator_functions.get(&op_key).copied()
+}
+
+/// True when `expr` is a call to a RFC-0016 destination-passing operator.
+pub(in crate::lower) fn is_dps_operator_expr(lowerer: &Lowerer<'_>, expr: HirExprId) -> bool {
+    let Some(HirExprKind::Binary { op, lhs, rhs }) =
+        lowerer.hir.exprs.get(expr).map(|node| &node.kind)
+    else {
+        return false;
+    };
+    let Some(name) = operator_target(lowerer, *op, *lhs, *rhs) else {
+        return false;
+    };
+    lowerer
+        .typed
+        .functions
+        .iter()
+        .any(|func| func.name == name && func.dps_dest.is_some())
+}
+
+fn local_place(lowerer: &Lowerer<'_>, expr: HirExprId) -> Option<SymId> {
+    match lowerer.hir.exprs.get(expr).map(|node| &node.kind) {
+        Some(HirExprKind::LocalRef(name)) => Some(*name),
+        Some(HirExprKind::Inout(inner) | HirExprKind::Move(inner)) => local_place(lowerer, *inner),
+        _ => None,
+    }
+}
+
+fn expr_uses_local(lowerer: &Lowerer<'_>, root: HirExprId, target: SymId) -> bool {
+    let mut stack = vec![root];
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(expr) = stack.pop() {
+        if !seen.insert(expr) {
+            continue;
+        }
+        let Some(node) = lowerer.hir.exprs.get(expr) else {
+            continue;
+        };
+        match &node.kind {
+            HirExprKind::LocalRef(name) if *name == target => return true,
+            HirExprKind::Unary { operand, .. }
+            | HirExprKind::Deref(operand)
+            | HirExprKind::Move(operand)
+            | HirExprKind::Inout(operand)
+            | HirExprKind::TupleField { base: operand, .. }
+            | HirExprKind::TypeInst { base: operand, .. }
+            | HirExprKind::Try(operand)
+            | HirExprKind::Throw(operand) => stack.push(*operand),
+            HirExprKind::Binary { lhs, rhs, .. }
+            | HirExprKind::Coalesce { lhs, rhs }
+            | HirExprKind::Catch {
+                expr: lhs,
+                fallback: rhs,
+            } => {
+                stack.push(*lhs);
+                stack.push(*rhs);
+            }
+            HirExprKind::Call { args, .. } | HirExprKind::ArrayLit(args) | HirExprKind::Tuple(args) => {
+                stack.extend(args.iter().copied());
+            }
+            HirExprKind::MethodCall {
+                receiver, args, ..
+            } => {
+                stack.push(*receiver);
+                stack.extend(args.iter().copied());
+            }
+            HirExprKind::Switch { scrutinee, arms } => {
+                stack.push(*scrutinee);
+                stack.extend(arms.iter().map(|arm| arm.body));
+            }
+            HirExprKind::IfConst {
+                value,
+                then_block,
+                else_branch,
+                ..
+            }
+            | HirExprKind::If {
+                cond: value,
+                then_block,
+                else_branch,
+            } => {
+                stack.push(*value);
+                stack.extend(then_block.stmts.iter().filter_map(|stmt| {
+                    match lowerer.hir.stmts.get(*stmt).map(|s| &s.kind) {
+                        Some(HirStmtKind::Expr { expr }) => Some(*expr),
+                        _ => None,
+                    }
+                }));
+                if let Some(kor_hir::HirElse::Block(block)) = else_branch {
+                    stack.extend(block.stmts.iter().filter_map(|stmt| {
+                        match lowerer.hir.stmts.get(*stmt).map(|s| &s.kind) {
+                            Some(HirStmtKind::Expr { expr }) => Some(*expr),
+                            _ => None,
+                        }
+                    }));
+                }
+            }
+            HirExprKind::ArrayRepeat { value, count }
+            | HirExprKind::Index {
+                base: value,
+                index: count,
+            } => {
+                stack.push(*value);
+                stack.push(*count);
+            }
+            HirExprKind::SubSlice {
+                base, start, end, ..
+            } => {
+                stack.push(*base);
+                stack.extend(start);
+                stack.extend(end);
+            }
+            HirExprKind::Range {
+                start, end, ..
+            } => {
+                stack.push(*start);
+                stack.push(*end);
+            }
+            HirExprKind::For { iterable, body, .. } => {
+                stack.push(*iterable);
+                stack.extend(body.stmts.iter().filter_map(|stmt| {
+                    match lowerer.hir.stmts.get(*stmt).map(|s| &s.kind) {
+                        Some(HirStmtKind::Expr { expr }) => Some(*expr),
+                        _ => None,
+                    }
+                }));
+            }
+            HirExprKind::StructLit { fields, .. } => {
+                stack.extend(fields.iter().map(|(_, value)| *value));
+            }
+            HirExprKind::FieldAccess { base, .. } => stack.push(*base),
+            HirExprKind::Loop { body }
+            | HirExprKind::While { body, .. }
+            | HirExprKind::Block(body)
+            | HirExprKind::RawBlock(body) => {
+                stack.extend(body.stmts.iter().filter_map(|stmt| {
+                    match lowerer.hir.stmts.get(*stmt).map(|s| &s.kind) {
+                        Some(HirStmtKind::Expr { expr }) => Some(*expr),
+                        _ => None,
+                    }
+                }));
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// RFC-0016 §4 case 2: a plain local destination is provably disjoint from
+/// the operator's operands, so `&res` can be passed directly.
+fn disjoint_local_place(lowerer: &Lowerer<'_>, lhs: HirExprId, rhs: HirExprId) -> bool {
+    let Some(target) = local_place(lowerer, lhs) else {
+        return false;
+    };
+    let Some(HirExprKind::Binary { lhs: a, rhs: b, .. }) =
+        lowerer.hir.exprs.get(rhs).map(|node| &node.kind)
+    else {
+        return false;
+    };
+    !expr_uses_local(lowerer, *a, target) && !expr_uses_local(lowerer, *b, target)
+}
+
+pub(super) fn lower_binary(
+    lowerer: &mut Lowerer<'_>,
+    op: BinaryOp,
+    lhs: HirExprId,
+    rhs: HirExprId,
+    expr: HirExprId,
+    dest: Option<KirValId>,
+) -> Result<KirValId, LowerError> {
+    if let Some(func_name) = operator_target(lowerer, op, lhs, rhs) {
+        let op_key = {
+            let lhs_mono = lowerer.expr_ty(lhs);
+            let rhs_mono = lowerer.expr_ty(rhs);
+            format!(
+                "{}|{:?}|{}",
+                mono_type_key(lowerer, &lhs_mono),
+                op,
+                mono_type_key(lowerer, &rhs_mono)
+            )
+        };
         let symmetric = lowerer.typed.symmetric_operators.contains(&op_key);
         let lhs_value = lower_expr(lowerer, lhs)?;
         let rhs_value = lower_expr(lowerer, rhs)?;
@@ -291,7 +466,10 @@ pub(super) fn lower_binary(
             .get(&(None, func_name))
             .cloned()
             .ok_or_else(|| LowerError::new("operator target has no KIR lambda"))?;
-        let sret_slot = super::calls::reserve_sret(lowerer, &plan)?;
+        let sret_slot = match dest {
+            Some(ptr) => Some(ptr),
+            None => super::calls::reserve_sret(lowerer, &plan)?,
+        };
         let mut values = Vec::new();
         if let Some(slot) = sret_slot {
             values.push(slot);
@@ -430,13 +608,25 @@ fn lower_assign(
         return void(lowerer);
     }
     let (ptr, place_ty) = lower_place_ptr(lowerer, lhs)?;
+    if op == BinaryOp::Assign
+        && crate::lower::types::monoty_is_aggregate_like(lowerer.arena, &place_ty)
+        && is_dps_operator_expr(lowerer, rhs)
+        && disjoint_local_place(lowerer, lhs, rhs)
+    {
+        // Case 2: provably disjoint local — pass `&res` directly, 0 temps.
+        lowerer.dps_dest = Some(ptr);
+    }
     let rhs_value = lower_expr(lowerer, rhs)?;
     let value = match op {
         BinaryOp::Assign => {
             if crate::lower::types::monoty_is_aggregate_like(lowerer.arena, &place_ty) {
-                crate::lower::memory::copy_aggregate(
-                    lowerer, ptr, rhs_value, &place_ty, true, true,
-                )?;
+                // Case 3 falls here: op wrote into a temp, copy into the target.
+                // Case 2 already wrote directly into `ptr`, so skip the self-copy.
+                if rhs_value != ptr {
+                    crate::lower::memory::copy_aggregate(
+                        lowerer, ptr, rhs_value, &place_ty, true, true,
+                    )?;
+                }
                 return void(lowerer);
             }
             rhs_value

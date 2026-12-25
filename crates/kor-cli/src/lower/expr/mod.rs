@@ -5,6 +5,7 @@ use self::aggregate::{
     lower_catch_value, lower_deref, lower_dot_variant, lower_field_access_expr, lower_local_ref,
     lower_struct_lit, lower_tuple_field, lower_tuple_lit,
 };
+pub(super) use self::binary::is_dps_operator_expr;
 use self::binary::{lower_binary, lower_unary, try_lower_scalar_lift};
 pub(super) use self::calls::resolve_value_method_plan;
 use self::calls::{call_returns_optional, lower_call, lower_method_call, method_returns_optional};
@@ -44,6 +45,8 @@ pub(super) fn lower_expr(
     let Some(node) = lowerer.hir.exprs.get(expr).cloned() else {
         return Err(LowerError::new("HIR expression is missing"));
     };
+    // Only the outermost expression consumes a destination hint.
+    let dest = lowerer.dps_dest.take();
     let ty = lowerer.expr_ty(expr);
     if !lowerer.suppress_option_lift
         && let MonoTy::Option(inner) = &ty
@@ -78,7 +81,11 @@ pub(super) fn lower_expr(
         HirExprKind::FloatLit(value) => lower_float_lit(lowerer, value, &ty),
         HirExprKind::LocalRef(name) => lower_local_ref(lowerer, name, expr, &ty),
         HirExprKind::Unary { op, operand } => lower_unary(lowerer, op, operand, &ty),
-        HirExprKind::Binary { op, lhs, rhs } => lower_binary(lowerer, op, lhs, rhs, expr),
+        HirExprKind::Binary {
+            op,
+            lhs,
+            rhs,
+        } => lower_binary(lowerer, op, lhs, rhs, expr, dest),
         HirExprKind::Call { callee, args, .. } => lower_call(lowerer, expr, callee, &args),
         HirExprKind::MethodCall {
             receiver,

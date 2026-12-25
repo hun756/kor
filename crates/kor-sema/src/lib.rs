@@ -399,11 +399,13 @@ pub fn check_module_with_imports(
                 );
             }
             let dest_ty = checker.ty_from_summary(Some(dest_ty_summary));
-            if dest_ty != Ty::Error && !checker.is_trivial_ty(&dest_ty) {
+            if dest_ty != Ty::Error
+                && (!checker.is_dps_value_type(&dest_ty) || !checker.is_trivial_ty(&dest_ty))
+            {
                 checker.error(
                     DiagCode::TypeMismatch,
                     function.span,
-                    "DPS destination must be a plain value (Trivial) type",
+                    "DPS destination must be a plain value (Trivial) struct type",
                 );
             }
         }
@@ -1012,6 +1014,7 @@ impl Checker<'_> {
             operator: function.operator,
             is_symmetric: function.is_symmetric,
             reject_reason: function.reject_reason.clone(),
+            dps_dest: function.dps_dest.as_ref().map(|(name, _)| *name),
             visibility: function.visibility,
             owner_type: function.owner_type,
             generic_params: info.generic_params.clone(),

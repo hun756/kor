@@ -397,6 +397,21 @@ impl Checker<'_> {
         self.type_flag(ty, true, &mut visited)
     }
 
+    /// True for a plain value struct (`struct` / `distinct`) usable as a
+    /// destination-passing operator output.
+    pub(crate) fn is_dps_value_type(&self, ty: &Ty) -> bool {
+        let id = match ty {
+            Ty::Aggregate(id) | Ty::GenericApp { base: id, .. } => *id,
+            _ => return false,
+        };
+        self.types.get(id).is_some_and(|info| {
+            matches!(
+                info.kind,
+                TypeDeclKind::Struct | TypeDeclKind::Distinct
+            )
+        })
+    }
+
     /// Structural `Trivial` guard used by raw pointer dereference/indexing:
     /// values without ownership or drop obligations (primitives, pointers,
     /// structs/arrays of Trivial fields).

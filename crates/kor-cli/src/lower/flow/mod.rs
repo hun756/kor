@@ -303,6 +303,11 @@ fn scope_expr_value(
 
 fn scope_finish_value(lowerer: &mut Lowerer<'_>, value: KirValId) -> Result<KirValId, LowerError> {
     run_exit_hooks(lowerer, false)?;
+    // A DPS operator delivers its result through `dst` (the `%sret` pointer);
+    // a void tail must not be replaced with a default aggregate and copied back.
+    if lowerer.function_dps {
+        return void(lowerer);
+    }
     let value_is_void = lowerer
         .builder
         .value_type(value)
