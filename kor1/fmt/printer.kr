@@ -4,7 +4,7 @@ import std.list { List }
 import std.fmt { StrBuf }
 import std.str { Str }
 import fmt.config { FmtConfig }
-import fmt.ir { GROUP_ALWAYS_BREAK, DocBuilder, DocKind, DocOp, matchEnd }
+import fmt.ir { GROUP_ALWAYS_BREAK, DocBuilder, DocOp, buildJumpTable, jumpTarget }
 
 // O(N) Wadler-Lindig printer. `fits` is budgeted and stops as soon as the
 // remaining width goes negative, so no group ever triggers a super-linear
@@ -50,6 +50,7 @@ func spanWidth(src: Str, op: DocOp): i32 {
 // negative remainder fails immediately, bounding total work by O(N).
 export func fits(
     ops: DocOp[],
+    jumps: u32[],
     src: Str,
     statics: Str[],
     start: usize,
@@ -69,7 +70,7 @@ export func fits(
             }
             .IfBreakBegin => {
                 // Flat branch only: skip the break branch.
-                const flatIdx = matchEnd(ops, i0, .IfBreakBegin, .IfBreakFlat)
+                const flatIdx = jumpTarget(ops.len, jumps, i0)
                 if flatIdx <= i0 || flatIdx >= end {
                     return true
                 }
@@ -77,13 +78,13 @@ export func fits(
                 continue
             }
             .LineSuffixBegin => {
-                let suffixEnd = matchEnd(ops, i0, .LineSuffixBegin, .LineSuffixEnd)
+                let suffixEnd = jumpTarget(ops.len, jumps, i0)
                 if suffixEnd > end {
                     suffixEnd = end
                 }
                 sawSuffix = true
                 let innerSaw = false
-                if !fits(ops, src, statics, i0 + 1, suffixEnd, rem, inout innerSaw) {
+                if !fits(ops, jumps, src, statics, i0 + 1, suffixEnd, rem, inout innerSaw) {
                     return false
                 }
                 if innerSaw {
@@ -126,6 +127,7 @@ export func fits(
 export class PrintState {
     export src: Str
     export ops: DocOp[]
+    export jumps: List<u32>
     export statics: Str[]
     export modeStack: List<u8>
     export indentStack: List<u32>
@@ -141,6 +143,7 @@ export class PrintState {
         return PrintState {
             src: src,
             ops: ops,
+            jumps: buildJumpTable(ops),
             statics: statics,
             modeStack: List<u8>.withCapacity(16),
             indentStack: List<u32>.withCapacity(16),
@@ -155,6 +158,7 @@ export class PrintState {
     }
 
     export move func free() {
+        (move this.jumps).free()
         (move this.modeStack).free()
         (move this.indentStack).free()
         (move this.alignStack).free()
@@ -372,7 +376,8 @@ export func printRange(
         const op = st.ops[i]
         switch op.kind {
             .GroupBegin => {
-                const gEnd = matchEnd(st.ops, i, .GroupBegin, .GroupEnd)
+                const jumps = st.jumps.asSlice()
+                const gEnd = jumpTarget(st.ops.len, jumps, i)
                 const budget: i32 = if op.a == 0 {
                     cfg.lineWidth.toI32()
                 } else {
@@ -381,6 +386,7 @@ export func printRange(
                 let sawSuffix = false
                 const flat = op.flags != GROUP_ALWAYS_BREAK && fits(
                     st.ops,
+                    jumps,
                     st.src,
                     st.statics,
                     i + 1,
@@ -401,8 +407,9 @@ export func printRange(
                 }
             }
             .IfBreakBegin => {
-                const flatIdx = matchEnd(st.ops, i, .IfBreakBegin, .IfBreakFlat)
-                const endIdx = matchEnd(st.ops, flatIdx, .IfBreakFlat, .IfBreakEnd)
+                const jumps = st.jumps.asSlice()
+                const flatIdx = jumpTarget(st.ops.len, jumps, i)
+                const endIdx = jumpTarget(st.ops.len, jumps, flatIdx)
                 if st.currentMode() == 0 {
                     if flatIdx + 1 < endIdx {
                         printRange(inout out, inout st, cfg, flatIdx + 1, endIdx)
@@ -416,7 +423,7 @@ export func printRange(
                 continue
             }
             .LineSuffixBegin => {
-                const suffixEnd = matchEnd(st.ops, i, .LineSuffixBegin, .LineSuffixEnd)
+                const suffixEnd = jumpTarget(st.ops.len, st.jumps.asSlice(), i)
                 st.suffixStarts.push((i + 1).toU32())
                 st.suffixEnds.push(suffixEnd.toU32())
                 st.suffixModes.push(st.currentMode())
@@ -424,7 +431,7 @@ export func printRange(
                 continue
             }
             .FillBegin => {
-                const fillEnd = matchEnd(st.ops, i, .FillBegin, .FillEnd)
+                const fillEnd = jumpTarget(st.ops.len, st.jumps.asSlice(), i)
                 printFill(inout out, inout st, cfg, i, fillEnd)
                 i = fillEnd + 1
                 continue

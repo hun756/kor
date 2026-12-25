@@ -1,6 +1,7 @@
 module fmt.ir
 
 import std.list { List }
+import std.fmt { StrBuf }
 import std.str { Str }
 
 // Wadler-Lindig DocOp IR. The builder stores compact fixed-size ops and a
@@ -52,19 +53,22 @@ export struct DocOp {
 export class DocBuilder {
     export ops: List<DocOp>
     export statics: List<Str>
+    export owned: List<StrBuf>
 
     export static func new(): DocBuilder uses { Alloc.Heap } => DocBuilder.withCapacity(256)
 
     export static func withCapacity(cap: usize): DocBuilder uses { Alloc.Heap } {
         return DocBuilder {
             ops: List<DocOp>.withCapacity(cap),
-            statics: List<Str>.withCapacity(64)
+            statics: List<Str>.withCapacity(64),
+            owned: List<StrBuf>.new()
         }
     }
 
     export move func free() {
         (move this.ops).free()
         (move this.statics).free()
+        (move this.owned).free()
         consume(move this)
     }
 
@@ -83,6 +87,17 @@ export class DocBuilder {
     export inout func text(s: Str) uses { Alloc.Heap } {
         const idx = this.statics.len().toU32()
         this.statics.push(s)
+        this.ops.push(DocOp { kind: .StaticText, flags: 0, a: idx, b: s.len.toU32() })
+    }
+
+    // Stores a normalized comment in an address-stable owned buffer so the
+    // StaticText op can borrow it without copying source text.
+    export inout func ownedText(s: Str) uses { Alloc.Heap } {
+        const idx = this.statics.len().toU32()
+        let buf = StrBuf.withCapacity(s.len)
+        buf.writeBytes(s)
+        this.statics.push(buf.asStr())
+        this.owned.pushMove(move buf)
         this.ops.push(DocOp { kind: .StaticText, flags: 0, a: idx, b: s.len.toU32() })
     }
 
@@ -183,21 +198,64 @@ export class DocBuilder {
     }
 }
 
-// Matching close of an opener/begin op at nesting depth 0, or ops.len.
-export func matchEnd(ops: DocOp[], open: usize, openKind: DocKind, closeKind: DocKind): usize {
-    let depth: u32 = 0
-    let i = open + 1
-    while i < ops.len {
-        const k = ops[i].kind
-        if k == openKind {
-            depth += 1
-        } else if k == closeKind {
-            if depth == 0 {
-                return i
-            }
-            depth -= 1
-        }
-        i += 1
+// Pre-computed jump table: one linear stack pass pairs every opener with its
+// close and every closer with its open, giving O(1) lookups in the printer.
+// Unbalanced or synthetic groups resolve to ops.len instead of triggering a
+// quadratic re-scan.
+func isDocOpener(k: DocKind): bool => k == .GroupBegin || k == .IfBreakBegin || k == .IfBreakFlat || k == .LineSuffixBegin || k == .FillBegin
+
+func isDocCloser(k: DocKind): bool => k == .GroupEnd || k == .IfBreakEnd || k == .LineSuffixEnd || k == .FillEnd
+
+func kindsMatch(open: DocKind, close: DocKind): bool => (open == .GroupBegin && close == .GroupEnd) || (open == .IfBreakBegin && close == .IfBreakFlat) || (open == .IfBreakFlat && close == .IfBreakEnd) || (open == .LineSuffixBegin && close == .LineSuffixEnd) || (open == .FillBegin && close == .FillEnd)
+
+export func buildJumpTable(ops: DocOp[]): List<u32> uses { Alloc.Heap } {
+    let jumps = List<u32>.withCapacity(ops.len)
+    let stack = List<u32>.new()
+    defer {
+        (move stack).free()
     }
-    return ops.len
+    for i in 0..ops.len {
+        jumps.push(ops.len.toU32())
+        const k = ops[i].kind
+        if isDocOpener(k) {
+            // IfBreakFlat closes the break arm and opens the flat arm.
+            if k == .IfBreakFlat && !stack.isEmpty() {
+                const n = stack.len() - 1
+                const top = stack.asSlice()[n]
+                if ops[top].kind == .IfBreakBegin {
+                    stack.truncate(n)
+                    const _ = jumps.set(top, i.toU32())
+                }
+            }
+            stack.push(i.toU32())
+        } else if isDocCloser(k) {
+            let found: usize = 0xFFFFFFFFFFFFFFFF
+            while !stack.isEmpty() {
+                const n = stack.len() - 1
+                const top = stack.asSlice()[n].toUsize()
+                stack.truncate(n)
+                if kindsMatch(ops[top].kind, k) {
+                    found = top
+                    break
+                }
+            }
+            if found != 0xFFFFFFFFFFFFFFFF {
+                const _ = jumps.set(found, i.toU32())
+                const _ = jumps.set(i, found.toU32())
+            }
+        }
+    }
+    return move jumps
+}
+
+// O(1) matching index for an opener/closer at `idx`, or opsLen when unmatched.
+export func jumpTarget(opsLen: usize, jumps: u32[], idx: usize): usize {
+    if idx >= jumps.len {
+        return opsLen
+    }
+    const v = jumps[idx].toUsize()
+    if v <= opsLen {
+        return v
+    }
+    return opsLen
 }
