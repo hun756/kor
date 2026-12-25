@@ -18,7 +18,7 @@ import sema.model {
 }
 import std.str { Str, strEq }
 import syntax.kind { Token }
-import syntax.parser_core { skipTrivia }
+import syntax.parser_core { isOpToken, skipTrivia }
 import sema.scan {
     isTypeTok,
     tokText,
@@ -212,12 +212,15 @@ export func scanParams(
         if nameIdx >= close || !isTypeTok(toks[nameIdx]) {
             break
         }
-        const nameSym = toks[nameIdx].sym
+        // RFC-0016: bare `(L)` operator parameter list names its type directly;
+        // named parameters use `name: Type`.
+        let nameSym: u32 = 0
+        let tyFrom = nameIdx
         const colon = nextSig(toks, nameIdx + 1)
-        if colon >= close || !tokIs(src, toks, colon, ":") {
-            break
+        if colon < close && tokIs(src, toks, colon, ":") {
+            nameSym = toks[nameIdx].sym
+            tyFrom = nextSig(toks, colon + 1)
         }
-        const tyFrom = nextSig(toks, colon + 1)
         const tyTo = typeSpanEnd(src, toks, tyFrom, close)
         const specIdx = pushTypeSpec(src, toks, tyFrom, tyTo, inout prog)
         prog.params.push(SemaParam { nameSym, mode, tyId: TY_NONE, specIdx, hasDefault: false, defaultExprNode: 0xFFFFFFFF, defaultExprModIdx: 0, defaultNameSym: 0 })
@@ -319,9 +322,25 @@ export func scanFuncSig(
                 start: pStart,
                 count: prog.params.len() - pStart
             }
-            if paramSpan.count > 0 {
-            }
             cursor = pEnd + 1
+            // RFC-0016: operator decl `func (in L) <op> (in R): Out` has a
+            // second parameter list after the operator token.
+            const opTok = nextSig(toks, cursor)
+            if opTok < stop && isOpToken(src, toks, opTok) {
+                const open2 = nextSig(toks, opTok + 1)
+                if open2 < stop && tokIs(src, toks, open2, "(") {
+                    const close2 = matchDelim(src, toks, open2, stop, "(", ")")
+                    const pEnd2 = if close2 < toks.len {
+                        close2
+                    } else {
+                        stop
+                    }
+                    const pStart2 = prog.params.len()
+                    scanParams(src, toks, open2, pEnd2, inout prog)
+                    paramSpan.count = paramSpan.count + (prog.params.len() - pStart2)
+                    cursor = pEnd2 + 1
+                }
+            }
         }
         const colon = findRetColon(src, toks, cursor, stop)
         if colon < stop {
@@ -380,6 +399,87 @@ export func scanFuncSig(
         retSpecIdx,
         errSpecIdx
     }
+}
+
+// RFC-0016 attribute facts preceding one operator declaration.
+export struct OperatorAttrInfo {
+    export isOperator: bool
+    export isSymmetric: bool
+    export hasReject: bool
+    export msgTok: usize
+    export atTok: usize
+}
+
+// Detects `func (in L) <op> (in R): Out` plus `@symmetric` and `@reject("...")`
+// attributes in the declaration's token span. The message is the raw content
+// between the string literal's quotes (owned later through the interner).
+export func scanOperatorAttrs(
+    src: Str,
+    toks: Token[],
+    from: usize,
+    to: usize
+): OperatorAttrInfo {
+    let out = OperatorAttrInfo {
+        isOperator: false,
+        isSymmetric: false,
+        hasReject: false,
+        msgTok: toks.len,
+        atTok: toks.len
+    }
+    const stop = if to > toks.len {
+        toks.len
+    } else {
+        to
+    }
+    let funcIdx = stop
+    let i = from
+    while i < stop {
+        if tokIs(src, toks, i, "func") {
+            funcIdx = i
+            break
+        }
+        i += 1
+    }
+    if funcIdx >= stop {
+        return out
+    }
+    let next = funcIdx + 1
+    skipTrivia(toks, inout next)
+    if next >= stop || !tokIs(src, toks, next, "(") {
+        return out
+    }
+    out.isOperator = true
+    out.atTok = funcIdx
+    let a = from
+    while a < funcIdx {
+        if !tokIs(src, toks, a, "@") {
+            a += 1
+            continue
+        }
+        let nx = a + 1
+        skipTrivia(toks, inout nx)
+        if nx >= funcIdx || (toks[nx].kind != .Ident && toks[nx].kind != .Keyword) {
+            a += 1
+            continue
+        }
+        const name = tokText(src, toks[nx])
+        if strEq(name, "symmetric") {
+            out.isSymmetric = true
+        } else if strEq(name, "reject") {
+            out.hasReject = true
+            let op = nx + 1
+            skipTrivia(toks, inout op)
+            if op < funcIdx && tokIs(src, toks, op, "(") {
+                let lit = op + 1
+                skipTrivia(toks, inout lit)
+                if lit < funcIdx && toks[lit].kind == .StringLit && toks[lit].len >= 2 {
+                    out.msgTok = lit
+                }
+            }
+        }
+        a = nx + 1
+    }
+    return out
 }
 
 // The profile bits a module declares through any `@profile(...)` attribute.
