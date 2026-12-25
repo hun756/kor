@@ -118,3 +118,146 @@ export func main(): i32 {
         "missing symmetric operator error: {combined}"
     );
 }
+
+#[test]
+fn rfc0016_dps_operators_three_case_alias_contract() {
+    let src = r#"module main
+
+export struct Mat2 {
+    export m0: i32
+    export m1: i32
+    export m2: i32
+    export m3: i32
+}
+
+export pure func (in a: Mat2) * (in b: Mat2) -> (dst: Mat2) {
+    dst.m0 = a.m0 * b.m0 + a.m1 * b.m2
+    dst.m1 = a.m0 * b.m1 + a.m1 * b.m3
+    dst.m2 = a.m2 * b.m0 + a.m3 * b.m2
+    dst.m3 = a.m2 * b.m1 + a.m3 * b.m3
+}
+
+export func main(): i32 {
+    let a = Mat2 { m0: 1, m1: 2, m2: 3, m3: 4 }
+    let b = Mat2 { m0: 5, m1: 6, m2: 7, m3: 8 }
+    // Case 1: fresh binding — pass `&res` directly, zero temporaries.
+    let res = a * b
+    // Case 2: provably disjoint local — pass `&res2` directly.
+    let res2 = Mat2 { m0: 0, m1: 0, m2: 0, m3: 0 }
+    res2 = a * b
+    // Case 3: aliasing self-assign — temp then assign, exact product, zero UB.
+    let m = Mat2 { m0: 1, m1: 2, m2: 3, m3: 4 }
+    m = m * b
+    if res.m0 != 19 { return -1 }
+    if res.m1 != 22 { return -2 }
+    if res.m2 != 43 { return -3 }
+    if res.m3 != 50 { return -4 }
+    if res2.m0 != 19 { return -5 }
+    if res2.m1 != 22 { return -6 }
+    if res2.m2 != 43 { return -7 }
+    if res2.m3 != 50 { return -8 }
+    if m.m0 != 19 { return -9 }
+    if m.m1 != 22 { return -10 }
+    if m.m2 != 43 { return -11 }
+    if m.m3 != 50 { return -12 }
+    return res.m0 + res2.m1 + m.m2 - 42
+}
+"#;
+    let path = write_temp_kr("dps", src);
+    let out = match Command::new(kor_bin())
+        .args(["run", "--stage0"])
+        .arg(&path)
+        .output()
+    {
+        Ok(output) => output,
+        Err(err) => panic!("run kor: {err}"),
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stdout.contains("result = 42"),
+        "stdout={stdout}\nstderr={stderr}"
+    );
+}
+
+#[test]
+fn rfc0016_dps_rejects_class_destination() {
+    let src = r#"module main
+
+export class Box {
+    export x: i32
+}
+
+export pure func (in a: Box) * (in b: Box) -> (dst: Box) {
+    dst.x = a.x + b.x
+}
+
+export func main(): i32 {
+    let a = Box { x: 1 }
+    let b = Box { x: 2 }
+    let c = a * b
+    return c.x
+}
+"#;
+    let path = write_temp_kr("dps_class", src);
+    let out = match Command::new(kor_bin())
+        .args(["check", "--stage0"])
+        .arg(&path)
+        .output()
+    {
+        Ok(output) => output,
+        Err(err) => panic!("run kor check: {err}"),
+    };
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!out.status.success(), "expected failure, got: {combined}");
+    assert!(
+        combined.contains("DPS destination must be a plain value (Trivial) struct type"),
+        "missing non-Trivial DPS destination error: {combined}"
+    );
+}
+
+#[test]
+fn rfc0016_dps_requires_definite_init() {
+    let src = r#"module main
+
+export struct Pair {
+    export x: i32
+    export y: i32
+}
+
+export pure func (in a: Pair) + (in b: Pair) -> (dst: Pair) {
+    dst.x = a.x + b.x
+}
+
+export func main(): i32 {
+    let a = Pair { x: 1, y: 2 }
+    let b = Pair { x: 3, y: 4 }
+    let c = a + b
+    return c.x
+}
+"#;
+    let path = write_temp_kr("dps_init", src);
+    let out = match Command::new(kor_bin())
+        .args(["check", "--stage0"])
+        .arg(&path)
+        .output()
+    {
+        Ok(output) => output,
+        Err(err) => panic!("run kor check: {err}"),
+    };
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!out.status.success(), "expected failure, got: {combined}");
+    assert!(
+        combined.contains("not definitely initialized"),
+        "missing definite-init error: {combined}"
+    );
+}
