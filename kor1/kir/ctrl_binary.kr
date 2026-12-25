@@ -43,8 +43,10 @@ import kir.ctx_types {
 import kir.ctx_lookup {
     methodItemOf,
     placeE,
+    retOf,
     sigResult,
     sliceElemOf,
+    sretOf,
     u8Of,
     valE,
     valueType,
@@ -83,7 +85,7 @@ import kir.emit_str { simdBinary, simdSplat, slotStoreE, stackSlot }
 import kir.emit_low { strSliceEq }
 import kir.pat { Arm, NO_OP, Pat }
 import kir.tymap { applySubst, valueTyKir }
-import kir.tymap_types { declInner, returnShape }
+import kir.tymap_types { declInner, paramTyKir, returnShape }
 import kir.tymap_extra { semaTyOfKir }
 import kir.types {
     KOP_CMP_EQ,
@@ -101,7 +103,7 @@ import kir.types {
     KirModule
 }
 import sema.derive { DERIVE_EQ }
-import sema.ty { TY_NONE, TyId }
+import sema.ty { TY_NONE, TyId, canonicalOpTy }
 import std.interner { Interner }
 import std.list { List, SmallList }
 import std.str { Str, strEq }
@@ -149,6 +151,92 @@ export func applyBinary(
     op: Str,
     rhs: EVal
 ): EVal uses { Alloc.Heap } {
+    // RFC-0016: lower resolved user-defined operators directly to their lambda.
+    // `lhs` and `rhs` were already evaluated in source order; coerce left then
+    // right before flipping arguments for `@symmetric`.
+    let lhsSema: TyId = 0
+    if lhs.placeId != TY_NONE {
+        lhsSema = canonicalOpTy(lhs.placeId)
+    } else if lhs.ty != NO_TY {
+        lhsSema = canonicalOpTy(semaTyOfKir(inout m, inout c, lhs.ty))
+    }
+    let rhsSema: TyId = 0
+    if rhs.placeId != TY_NONE {
+        rhsSema = canonicalOpTy(rhs.placeId)
+    } else if rhs.ty != NO_TY {
+        rhsSema = canonicalOpTy(semaTyOfKir(inout m, inout c, rhs.ty))
+    }
+    const opSym = interner.intern(op)
+    if lhsSema != 0 && rhsSema != 0 {
+        const ops = c.module.opEntries
+        let hit: u32 = 0xFFFFFFFF
+        let flipped = false
+        for i in 0..ops.len {
+            const e = ops[i]
+            if e.opSym == opSym && e.lhsTy == lhsSema && e.rhsTy == rhsSema {
+                hit = e.itemIdx
+                break
+            }
+        }
+        if hit == 0xFFFFFFFF {
+            for i in 0..ops.len {
+                const e = ops[i]
+                if e.isSymmetric && e.opSym == opSym && e.lhsTy == rhsSema && e.rhsTy == lhsSema {
+                    hit = e.itemIdx
+                    flipped = true
+                    break
+                }
+            }
+        }
+        if hit != 0xFFFFFFFF && hit.toUsize() < c.module.items.len {
+            const lam = lambdaOf(c, hit)
+            if lam != NO_VAL {
+                const it = c.module.items[hit.toUsize()]
+                const sretStruct = sretOf(c, hit)
+                const sretSlot = if sretStruct != NO_TY {
+                    stackSlot(inout m, inout c, sretStruct)
+                } else {
+                    NO_VAL
+                }
+                let vals = SmallList<u32, 8>.new()
+                defer {
+                    (move vals).free()
+                }
+                if sretSlot != NO_VAL {
+                    vals.pushSmall(sretSlot)
+                }
+                const p0Ty = paramTyKir(inout m, inout c, c.module.sparams[it.paramStart].tyId, c.module.sparams[it.paramStart].mode)
+                const p1Ty = paramTyKir(inout m, inout c, c.module.sparams[it.paramStart + 1].tyId, c.module.sparams[it.paramStart + 1].mode)
+                const leftVal = coerce(inout m, inout c, lhs, if flipped {
+                        p1Ty
+                    } else {
+                        p0Ty
+                    })
+                const rightVal = coerce(inout m, inout c, rhs, if flipped {
+                        p0Ty
+                    } else {
+                        p1Ty
+                    })
+                if flipped {
+                    vals.pushSmall(rightVal)
+                    vals.pushSmall(leftVal)
+                } else {
+                    vals.pushSmall(leftVal)
+                    vals.pushSmall(rightVal)
+                }
+                vals.pushSmall(c.flow.state)
+                const retTy = retOf(c, hit)
+                const n = callRet(inout m, inout c, lam, vals.asSlice(), retTy)
+                c.flow.state = valOf(inout m, n, 1)
+                if sretSlot != NO_VAL {
+                    return placeE(sretStruct, sretSlot, sretSlot, sretStruct, true)
+                }
+                let out = valE(retTy, valOf(inout m, n, 0))
+                out.placeId = applySubst(inout c, it.retTy)
+                return out
+            }
+        }
+    }
     if isAssignOp(op) {
         lowerAssign(inout m, inout c, inout interner, lhs, op, rhs)
         return badE()

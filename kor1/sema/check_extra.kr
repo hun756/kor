@@ -20,6 +20,7 @@ import sema.model {
     META_ITEM_META_TYPE,
     NONE_ITEM,
     NO_SPEC,
+    ParamMode,
     SemaImport,
     SemaItem,
     SemaProgram,
@@ -46,6 +47,7 @@ import sema.ty {
     TY_UNKNOWN,
     TY_VOID,
     TyId,
+    canonicalOpTy,
     TyKind,
     constArg,
     intKindMax,
@@ -1387,6 +1389,84 @@ export func resolveAliasChain(
         if it.kind == .TypeAlias && it.aliasTy == TY_NONE {
             const _ = prog.items.set(idx, itemWithAliasTy(it, TY_UNKNOWN))
         }
+    }
+}
+
+// RFC-0016: `@symmetric` is only valid on commutative, heterogeneous operators.
+func symmetricOpAllowed(opText: Str): bool {
+    return strEq(opText, "+") || strEq(opText, "+%") || strEq(opText, "+|") || strEq(opText, "+?") || strEq(opText, "*") || strEq(opText, "*%") || strEq(opText, "*|") || strEq(opText, "*?") || strEq(opText, "&") || strEq(opText, "|") || strEq(opText, "^") || strEq(opText, "==")
+}
+
+// Pass 2.5: operator entries are captured at ingest while parameter TypeRefs
+// are still unresolved. Resolve their canonical TyIds now, validate `@symmetric`
+// and operand modes (E0201), and intern `@reject` reason messages.
+export func resolveAndValidateOperators(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) uses { Alloc.Heap } {
+    const items = prog.items.asSlice()
+    const params = prog.params.asSlice()
+    for i in 0..prog.operators.len() {
+        let op = prog.operators.asSlice()[i]
+        const itIdx = op.itemIdx.toUsize()
+        if itIdx >= items.len {
+            continue
+        }
+        const it = items[itIdx]
+        if it.paramStart + 2 > params.len {
+            continue
+        }
+        const p0 = params[it.paramStart]
+        const p1 = params[it.paramStart + 1]
+        op.lhsTy = canonicalOpTy(p0.tyId)
+        op.rhsTy = canonicalOpTy(p1.tyId)
+        let bad = p0.mode != ParamMode.In || p1.mode != ParamMode.In
+        if op.isSymmetric {
+            if op.lhsTy == op.rhsTy || !symmetricOpAllowed(interner.resolve(op.opSym)) {
+                bad = true
+            }
+        }
+        if bad {
+            diags.push(SemaDiag {
+                    msgSym: 0,
+                    kind: .TypeMismatch,
+                    modSym: modSymOfItem(prog, it),
+                    subjectSym: it.nameSym,
+                    tokStart: it.tokStart,
+                    tokLen: 0
+                })
+        }
+        let _ = prog.operators.set(i, op)
+    }
+    const expr = prog.exprText.asSlice()
+    for i in 0..prog.rejects.len() {
+        let rej = prog.rejects.asSlice()[i]
+        const itIdx = rej.itemIdx.toUsize()
+        if itIdx >= items.len {
+            continue
+        }
+        const it = items[itIdx]
+        if it.paramStart + 2 <= params.len {
+            const p0 = params[it.paramStart]
+            const p1 = params[it.paramStart + 1]
+            rej.lhsTy = canonicalOpTy(p0.tyId)
+            rej.rhsTy = canonicalOpTy(p1.tyId)
+            if p0.mode != ParamMode.In || p1.mode != ParamMode.In {
+                diags.push(SemaDiag {
+                        msgSym: 0,
+                        kind: .TypeMismatch,
+                        modSym: modSymOfItem(prog, it),
+                        subjectSym: it.nameSym,
+                        tokStart: it.tokStart,
+                        tokLen: 0
+                    })
+            }
+        }
+        if rej.msgLen >= 2 && rej.msgStart + rej.msgLen <= expr.len {
+            rej.msgSym = interner.intern(expr[rej.msgStart + 1..rej.msgStart + rej.msgLen - 1])
+        }
+        let _ = prog.rejects.set(i, rej)
     }
 }
 

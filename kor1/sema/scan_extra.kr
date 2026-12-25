@@ -21,11 +21,13 @@ import sema.ty {
     TY_NONE,
     TY_U64,
     TY_UNKNOWN,
-    TY_VOID
+    TY_VOID,
+    canonicalOpTy
 }
 import sema.model {
     ATTR_ITEM_INTERIOR_MUT,
     ATTR_ITEM_NONE,
+    ATTR_ITEM_REJECT_OP,
     CallSite,
     ModMeta,
     FIELD_ROLE_NORMAL,
@@ -34,7 +36,9 @@ import sema.model {
     NONE_ITEM,
     NO_SPEC,
     NO_VARIANT,
+    OperatorEntry,
     ParamMode,
+    RejectEntry,
     SemaField,
     SemaImport,
     SemaItem,
@@ -91,8 +95,10 @@ import sema.scan_types {
     scanExtendHeader
 }
 import sema.scan_attrs {
+    OperatorAttrInfo,
     scanAliasSpec,
     scanFuncSig,
+    scanOperatorAttrs,
     scanProjections,
     profileMaskOf,
     scanConformances,
@@ -300,6 +306,16 @@ export func ingestModulePre(
             }
         }
         const interiorAttr = scanInteriorMutAttrs(src, toks, it.sigStartTok)
+        const opAttr: OperatorAttrInfo = if it.kind == .Func && !isMetaFunc {
+            scanOperatorAttrs(src, toks, it.sigStartTok, it.sigEndTok)
+        } else {
+            OperatorAttrInfo {
+                isOperator: false,
+                isSymmetric: false,
+                hasReject: false,
+                msgTok: toks.len
+            }
+        }
         if interiorAttr.present {
             const containerTarget: bool = it.kind == .Struct || it.kind == .Class || it.kind == .LinearClass || it.kind == .ViewStruct || it.kind == .SealedStruct || it.kind == .DistinctStruct
             if interiorAttr.malformed || !containerTarget {
@@ -793,14 +809,43 @@ export func ingestModulePre(
                 },
                 intrinsicKind,
                 metaFlags: it.metaFlags | (if isMetaFunc { META_ITEM_FUNC } else { 0 }),
-                attrFlags: if interiorMut {
-                    ATTR_ITEM_INTERIOR_MUT
-                } else {
-                    ATTR_ITEM_NONE
-                },
+                attrFlags: (if interiorMut {
+                        ATTR_ITEM_INTERIOR_MUT
+                    } else {
+                        ATTR_ITEM_NONE
+                    }) | (if opAttr.hasReject {
+                        ATTR_ITEM_REJECT_OP
+                    } else {
+                        0
+                    }),
                 alignExprStart,
                 alignExprEnd
             })
+        if opAttr.isOperator && paramSpan.count >= 2 {
+            const lhsTy = canonicalOpTy(prog.params.asSlice()[paramSpan.start].tyId)
+            const rhsTy = canonicalOpTy(prog.params.asSlice()[paramSpan.start + 1].tyId)
+            const itemIdx = prog.items.len().toU32() - 1
+            if opAttr.hasReject {
+                const msgStart = appendExprText(inout prog, src, toks, opAttr.msgTok, opAttr.msgTok + 1)
+                prog.rejects.push(RejectEntry {
+                        lhsTy,
+                        opSym: it.nameSym,
+                        rhsTy,
+                        itemIdx,
+                        msgSym: 0,
+                        msgStart,
+                        msgLen: prog.exprText.len() - msgStart
+                    })
+            } else {
+                prog.operators.push(OperatorEntry {
+                        lhsTy,
+                        opSym: it.nameSym,
+                        rhsTy,
+                        itemIdx,
+                        isSymmetric: opAttr.isSymmetric
+                    })
+            }
+        }
         if isMetaFunc && it.bodyStartTok < it.bodyEndTok && it.bodyEndTok <= toks.len {
             prog.metaFuncs.push(MetaFuncInfo {
                     itemIdx: prog.items.len().toU32() - 1,

@@ -18,7 +18,7 @@ import sema.model {
 }
 import std.str { Str, strEq }
 import syntax.kind { Token }
-import syntax.parser_core { skipTrivia }
+import syntax.parser_core { isOpToken, skipTrivia }
 import sema.scan {
     isTypeTok,
     tokText,
@@ -31,7 +31,7 @@ import sema.scan {
 }
 import sema.scan_spec { pushTypeSpec, pushErrorSpecRange }
 import sema.scan_decl { consumeTypeHead, skipGenericArgs, findKeyword }
-import sema.scan_meta { findTopLevel, findRetColon }
+import sema.scan_meta { findTopLevel, findRetColon, prevSig }
 import sema.scan_types { typeSpanEnd, scanGenericSpan }
 
 export func scanAliasSpec(
@@ -212,12 +212,15 @@ export func scanParams(
         if nameIdx >= close || !isTypeTok(toks[nameIdx]) {
             break
         }
-        const nameSym = toks[nameIdx].sym
+        // RFC-0016: bare `(L)` operator parameter list names its type directly;
+        // named parameters use `name: Type`.
+        let nameSym: u32 = 0
+        let tyFrom = nameIdx
         const colon = nextSig(toks, nameIdx + 1)
-        if colon >= close || !tokIs(src, toks, colon, ":") {
-            break
+        if colon < close && tokIs(src, toks, colon, ":") {
+            nameSym = toks[nameIdx].sym
+            tyFrom = nextSig(toks, colon + 1)
         }
-        const tyFrom = nextSig(toks, colon + 1)
         const tyTo = typeSpanEnd(src, toks, tyFrom, close)
         const specIdx = pushTypeSpec(src, toks, tyFrom, tyTo, inout prog)
         prog.params.push(SemaParam { nameSym, mode, tyId: TY_NONE, specIdx, hasDefault: false, defaultExprNode: 0xFFFFFFFF, defaultExprModIdx: 0, defaultNameSym: 0 })
@@ -319,9 +322,25 @@ export func scanFuncSig(
                 start: pStart,
                 count: prog.params.len() - pStart
             }
-            if paramSpan.count > 0 {
-            }
             cursor = pEnd + 1
+            // RFC-0016: operator decl `func (in L) <op> (in R): Out` has a
+            // second parameter list after the operator token.
+            const opTok = nextSig(toks, cursor)
+            if opTok < stop && isOpToken(src, toks, opTok) {
+                const open2 = nextSig(toks, opTok + 1)
+                if open2 < stop && tokIs(src, toks, open2, "(") {
+                    const close2 = matchDelim(src, toks, open2, stop, "(", ")")
+                    const pEnd2 = if close2 < toks.len {
+                        close2
+                    } else {
+                        stop
+                    }
+                    const pStart2 = prog.params.len()
+                    scanParams(src, toks, open2, pEnd2, inout prog)
+                    paramSpan.count = paramSpan.count + (prog.params.len() - pStart2)
+                    cursor = pEnd2 + 1
+                }
+            }
         }
         const colon = findRetColon(src, toks, cursor, stop)
         if colon < stop {
@@ -380,6 +399,111 @@ export func scanFuncSig(
         retSpecIdx,
         errSpecIdx
     }
+}
+
+// RFC-0016 attribute facts preceding one operator declaration.
+export struct OperatorAttrInfo {
+    export isOperator: bool
+    export isSymmetric: bool
+    export hasReject: bool
+    export msgTok: usize
+}
+
+// Detects `func (in L) <op> (in R): Out` plus `@symmetric` and `@reject("...")`
+// attributes preceding the declaration. `msgTok` indexes the reason string
+// literal token (or toks.len when absent).
+export func scanOperatorAttrs(
+    src: Str,
+    toks: Token[],
+    from: usize,
+    to: usize
+): OperatorAttrInfo {
+    let out = OperatorAttrInfo {
+        isOperator: false,
+        isSymmetric: false,
+        hasReject: false,
+        msgTok: toks.len
+    }
+    const stop = if to > toks.len {
+        toks.len
+    } else {
+        to
+    }
+    let funcIdx = stop
+    let i = from
+    while i < stop {
+        if tokIs(src, toks, i, "func") {
+            funcIdx = i
+            break
+        }
+        i += 1
+    }
+    if funcIdx >= stop {
+        return out
+    }
+    let next = funcIdx + 1
+    skipTrivia(toks, inout next)
+    if next >= stop || !tokIs(src, toks, next, "(") {
+        return out
+    }
+    out.isOperator = true
+    // Attributes are separate Attr CST nodes preceding the declaration, so
+    // walk backwards over `@name(...)` tokens from `declStart`.
+    let end = from
+    while end > 0 {
+        const i = prevSig(toks, end)
+        if i >= toks.len {
+            break
+        }
+        let argsEnd = i
+        let open: usize = toks.len
+        let nameIdx: usize = i
+        if tokIs(src, toks, i, ")") {
+            let depth: i32 = 1
+            let k: usize = i
+            while k > 0 {
+                const p0 = prevSig(toks, k)
+                if p0 >= toks.len {
+                    break
+                }
+                if tokIs(src, toks, p0, ")") {
+                    depth += 1
+                } else if tokIs(src, toks, p0, "(") {
+                    depth -= 1
+                    if depth == 0 {
+                        open = p0
+                        break
+                    }
+                }
+                k = p0
+            }
+            if open >= toks.len {
+                break
+            }
+            nameIdx = prevSig(toks, open)
+        }
+        if nameIdx >= toks.len || (toks[nameIdx].kind != .Ident && toks[nameIdx].kind != .Keyword) {
+            break
+        }
+        const atIdx = prevSig(toks, nameIdx)
+        if atIdx >= toks.len || !tokIs(src, toks, atIdx, "@") {
+            break
+        }
+        const name = tokText(src, toks[nameIdx])
+        if strEq(name, "symmetric") {
+            out.isSymmetric = true
+        } else if strEq(name, "reject") {
+            out.hasReject = true
+            if open < argsEnd {
+                const lit = nextSig(toks, open + 1)
+                if lit < argsEnd && toks[lit].kind == .StringLit && toks[lit].len >= 2 {
+                    out.msgTok = lit
+                }
+            }
+        }
+        end = atIdx
+    }
+    return out
 }
 
 // The profile bits a module declares through any `@profile(...)` attribute.
