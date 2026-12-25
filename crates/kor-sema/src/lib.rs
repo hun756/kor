@@ -18,6 +18,7 @@ mod expr;
 mod generics;
 mod imports;
 mod ownership;
+mod realms;
 mod statics;
 mod stmt;
 mod switch;
@@ -157,9 +158,12 @@ pub fn check_module_with_imports(
             },
         );
     }
+    let realms = realms::build_realm_env(item_tree, interner, file, &mut diagnostics);
     let mut checker = Checker {
         hir,
         interner,
+        realms,
+        realm_mask: None,
         functions: BTreeMap::new(),
         methods: BTreeMap::new(),
         units,
@@ -527,6 +531,9 @@ fn is_c_abi_ty(ty: &Ty) -> bool {
 struct Checker<'a> {
     hir: &'a HirModule,
     interner: &'a Interner,
+    realms: BTreeMap<SymId, realms::EffectMask>,
+    /// Active fail-closed realm allowance while checking a `realm R` function.
+    realm_mask: Option<(SymId, realms::EffectMask)>,
     functions: BTreeMap<SymId, FunctionInfo>,
     methods: BTreeMap<(SymId, SymId), FunctionInfo>,
     units: BTreeMap<String, Ty>,
@@ -825,6 +832,24 @@ impl Checker<'_> {
         self.current_receiver = function.receiver_mode.clone();
         self.allowed = info.allowed.clone();
         self.forbidden = info.forbidden.clone();
+        self.realm_mask = None;
+        if let Some(realm) = function.realm {
+            if let Some(mask) = self.realms.get(&realm).copied() {
+                self.realm_mask = Some((realm, mask));
+            } else {
+                self.error(
+                    DiagCode::UndefinedSymbol,
+                    function.span,
+                    format!("unknown realm `{}`", self.resolve(realm)),
+                );
+            }
+        }
+        let direct_effects = info
+            .allowed
+            .difference(&info.error_symbols)
+            .copied()
+            .collect::<BTreeSet<_>>();
+        self.check_realm_effects(function.span, &direct_effects);
         self.error_effects = info.error_effects.iter().copied().collect();
         self.profiles = info.profiles;
         self.current_generics.clear();

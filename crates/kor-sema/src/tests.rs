@@ -1492,3 +1492,43 @@ fn where_constraints_are_checked_at_declaration_and_instantiation() {
         codes(&diagnostics)
     );
 }
+
+#[test]
+fn rfc0017_realm_algebra_and_fail_closed_enforcement() {
+    let (_, diagnostics) = check(
+        "export realm HardPure = allow {}\nexport realm Realtime = allow { Alloc.Frame, Atomic }\nexport realm AudioDsp = Realtime & ~Atomic\nexport realm Wide = AudioDsp | allow { Fs.Read }\n\nrealm HardPure\nfunc hardPure(): i32 => 1\n\nrealm Wide\nfunc wide(): i32 uses { Fs.Read } => 2\n\nfunc main(): i32 uses { Fs.Read } => hardPure() + wide()\n",
+    );
+    assert!(!diagnostics.has_errors(), "{:?}", codes(&diagnostics));
+
+    let (_, diagnostics) = check(
+        "export realm HardPure = allow {}\nrealm HardPure\nfunc bad(): i32 uses { Fs.Read } => 1\n",
+    );
+    assert!(has_code(&diagnostics, DiagCode::EffectPropertyForbidden));
+    assert!(
+        diagnostics
+            .items()
+            .iter()
+            .any(|d| d.message.contains("HardPure") && d.message.contains("Fs.Read")),
+        "{:?}",
+        diagnostics.items()
+    );
+
+    let (_, diagnostics) = check(
+        "export realm A = allow { Atomic }\nexport realm B = A & ~{ Atomic }\nrealm B\nfunc bad() uses { Atomic } {}\n",
+    );
+    assert!(has_code(&diagnostics, DiagCode::EffectPropertyForbidden));
+}
+
+#[test]
+fn rfc0017_realm_cycles_and_unknown_names_report_cleanly() {
+    let (_, diagnostics) = check(
+        "export realm A = B\nexport realm B = A\n",
+    );
+    assert!(has_code(&diagnostics, DiagCode::CyclicDefinition));
+
+    let (_, diagnostics) = check("export realm A = Missing & allow { Atomic }\n");
+    assert!(has_code(&diagnostics, DiagCode::UndefinedSymbol));
+
+    let (_, diagnostics) = check("export realm A = allow { NotAnEffect }\n");
+    assert!(has_code(&diagnostics, DiagCode::InvalidEffectOrProperty));
+}

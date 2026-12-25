@@ -1276,6 +1276,12 @@ impl Checker<'_> {
             self.observed_errors
                 .extend(info.error_effects.iter().copied());
         }
+        let non_error_allowed = info
+            .allowed
+            .difference(&info.error_symbols)
+            .copied()
+            .collect::<BTreeSet<_>>();
+        self.check_realm_effects(span, &non_error_allowed);
         if self.in_destroy_contract {
             let error_violation = !info.error_effects.is_empty() && self.catch_depth == 0;
             let effect_violation = info.allowed.iter().any(|symbol| {
@@ -1318,11 +1324,6 @@ impl Checker<'_> {
                     );
                 }
             }
-            let non_error_allowed = info
-                .allowed
-                .difference(&info.error_symbols)
-                .copied()
-                .collect::<BTreeSet<_>>();
             if non_error_allowed.difference(&self.allowed).next().is_some() {
                 self.error(
                     DiagCode::UnhandledEffect,
