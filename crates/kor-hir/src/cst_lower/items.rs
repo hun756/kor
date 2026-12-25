@@ -198,6 +198,7 @@ impl HirLowerer<'_> {
             generic_params: Vec::new(),
             params: Vec::new(),
             ret_ty: None,
+            dps_dest: None,
             effects: crate::item::EffectRowSummary::default(),
             is_raw: false,
             is_destroy: true,
@@ -292,6 +293,7 @@ impl HirLowerer<'_> {
             generic_params: Vec::new(),
             params: params.clone(),
             ret_ty: ret_ty.clone(),
+            dps_dest: None,
             effects: effects.clone(),
             is_raw: method.raws().next().is_some(),
             profiles: ProfileSet::default(),
@@ -633,6 +635,20 @@ impl HirLowerer<'_> {
             .collect();
 
         let is_operator = param_lists.len() >= 2;
+        // Third `ParamList` on an operator is the `-> (dst: Out)` DPS destination.
+        let dps_dest = if is_operator {
+            param_lists.get(2).and_then(|list| {
+                let mut dest = self.params_of(list.clone());
+                if dest.len() == 1 {
+                    let param = dest.remove(0);
+                    Some((param.name, param.ty))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
 
         let operator_token = if is_operator {
             // The token between the two parameter lists.
@@ -727,7 +743,7 @@ impl HirLowerer<'_> {
         let profiles = profile_of(func.attrs(), module_profiles);
         let params = if is_operator {
             let mut all = Vec::new();
-            for pl in &param_lists {
+            for pl in param_lists.iter().take(2) {
                 let ps = self.params_of(pl.clone());
                 all.extend(ps);
             }
@@ -738,10 +754,13 @@ impl HirLowerer<'_> {
                 .unwrap_or_default()
         };
 
-        let ret_ty = func
-            .return_type()
-            .and_then(|return_type| return_type.ty())
-            .map(|ty| self.type_ref(Some(&ty)));
+        let ret_ty = if let Some((_, dest_ty)) = &dps_dest {
+            Some(dest_ty.clone())
+        } else {
+            func.return_type()
+                .and_then(|return_type| return_type.ty())
+                .map(|ty| self.type_ref(Some(&ty)))
+        };
         let effects = func
             .effect_clause()
             .map(|clause| effect_row(&clause, self.interner))
@@ -779,6 +798,7 @@ impl HirLowerer<'_> {
             generic_params,
             params: params.clone(),
             ret_ty: ret_ty.clone(),
+            dps_dest: dps_dest.clone(),
             effects: effects.clone(),
             is_raw,
             profiles,
@@ -796,6 +816,7 @@ impl HirLowerer<'_> {
             generic_params: hir_generic_params,
             params,
             ret_ty,
+            dps_dest,
             effects,
             is_raw,
             is_destroy: false,

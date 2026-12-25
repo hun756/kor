@@ -321,6 +321,8 @@ pub struct HirFunc {
     pub generic_params: Vec<HirGenericParam>,
     pub params: Vec<ParamSig>,
     pub ret_ty: Option<TypeRefSummary>,
+    /// RFC-0016 Phase 1.5 DPS destination `-> (dst: Out)` on operator declarations.
+    pub dps_dest: Option<(SymId, TypeRefSummary)>,
     pub effects: crate::item::EffectRowSummary,
     pub is_raw: bool,
     pub is_destroy: bool,
