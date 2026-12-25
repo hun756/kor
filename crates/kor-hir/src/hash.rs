@@ -8,7 +8,8 @@ use kor_base::{ContentHash, Interner, SymId};
 use crate::item::{
     ArrayLenSummary, EnumDeclSummary, ExportFuncSummary, ExternFuncItem, FuncSigItem,
     GenericParamSummary, HirGenericArg, ImportItemSummary, InterfaceDeclSummary, MetaConstSummary,
-    ProfileSet, ReceiverMode, TypeAliasItem, TypeDeclSummary, TypeRefSummary, UnitDeclSummary,
+    ProfileSet, RealmDeclItem, RealmExpr, ReceiverMode, TypeAliasItem, TypeDeclSummary,
+    TypeRefSummary, UnitDeclSummary,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -17,6 +18,7 @@ pub(crate) fn item_tree_hash(
     module_path: Option<&[SymId]>,
     profiles: ProfileSet,
     imports: &[ImportItemSummary],
+    realms: &[RealmDeclItem],
     types: &[TypeDeclSummary],
     interfaces: &[InterfaceDeclSummary],
     enums: &[EnumDeclSummary],
@@ -31,6 +33,9 @@ pub(crate) fn item_tree_hash(
     let _ = writeln!(canonical, "profiles={:x}", profiles.0);
     for import in imports {
         let _ = writeln!(canonical, "import={} as {:?}", import.path, import.alias);
+    }
+    for realm in realms {
+        write_realm_sig(&mut canonical, realm, interner);
     }
     for item in types {
         write_type_sig(&mut canonical, item, interner);
@@ -72,10 +77,18 @@ pub(crate) fn interface_hash(
     units: &[UnitDeclSummary],
     extern_funcs: &[ExternFuncItem],
     type_aliases: &[TypeAliasItem],
+    realms: &[RealmDeclItem],
 ) -> ContentHash {
     let mut canonical = String::new();
     write_path(&mut canonical, module_path, interner);
     let _ = writeln!(canonical, "profiles={:x}", profiles.0);
+    let mut sorted_realms = BTreeMap::new();
+    for realm in realms {
+        sorted_realms.insert(interner.resolve(realm.name, str::to_string), realm);
+    }
+    for (_, realm) in sorted_realms {
+        write_realm_sig(&mut canonical, realm, interner);
+    }
     let mut sorted = BTreeMap::new();
     for function in functions {
         sorted.insert(interner.resolve(function.name, str::to_string), function);
@@ -87,14 +100,18 @@ pub(crate) fn interface_hash(
         }
         let _ = writeln!(
             canonical,
-            ") -> {} effects={} - {}",
+            ") -> {} effects={} - {} realm={}",
             function
                 .ret_ty
                 .as_ref()
                 .map(type_summary_text)
                 .unwrap_or_else(|| "void".into()),
             sym_set_text(interner, &function.effects.allowed),
-            sym_set_text(interner, &function.effects.forbidden)
+            sym_set_text(interner, &function.effects.forbidden),
+            function
+                .realm
+                .map(|name| interner.resolve(name, str::to_string))
+                .unwrap_or_default()
         );
     }
     let mut sorted_types = BTreeMap::new();
@@ -407,7 +424,7 @@ fn write_func_sig(output: &mut String, function: &FuncSigItem, interner: &Intern
     }
     let _ = writeln!(
         output,
-        ") -> {} raw={} profiles={:x} recv={} effects={} - {}",
+        ") -> {} raw={} profiles={:x} recv={} effects={} - {} realm={}",
         function
             .ret_ty
             .as_ref()
@@ -417,7 +434,42 @@ fn write_func_sig(output: &mut String, function: &FuncSigItem, interner: &Intern
         function.profiles.0,
         receiver_text(&function.receiver_mode, interner),
         sym_set_text(interner, &function.effects.allowed),
-        sym_set_text(interner, &function.effects.forbidden)
+        sym_set_text(interner, &function.effects.forbidden),
+        function
+            .realm
+            .map(|name| interner.resolve(name, str::to_string))
+            .unwrap_or_default()
+    );
+}
+
+fn write_realm_sig(output: &mut String, item: &RealmDeclItem, interner: &Interner) {
+    fn expr_text(expr: &RealmExpr, interner: &Interner) -> String {
+        match expr {
+            RealmExpr::Allow(effects) => format!("allow {{{}}}", sym_set_text(interner, effects)),
+            RealmExpr::Ref(name) => interner.resolve(*name, str::to_string),
+            RealmExpr::Complement(inner) => format!("~{}", expr_text(inner, interner)),
+            RealmExpr::Intersect(lhs, rhs) => {
+                format!(
+                    "({} & {})",
+                    expr_text(lhs, interner),
+                    expr_text(rhs, interner)
+                )
+            }
+            RealmExpr::Union(lhs, rhs) => {
+                format!(
+                    "({} | {})",
+                    expr_text(lhs, interner),
+                    expr_text(rhs, interner)
+                )
+            }
+        }
+    }
+    let _ = writeln!(
+        output,
+        "realm {:?} {} = {}",
+        item.visibility,
+        interner.resolve(item.name, str::to_string),
+        expr_text(&item.expr, interner)
     );
 }
 

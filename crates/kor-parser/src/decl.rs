@@ -150,6 +150,20 @@ impl Parser<'_> {
                     .start_node_at(checkpoint, SyntaxKind::UnionDecl.into());
                 self.builder.finish_node();
             }
+            SyntaxKind::Ident if self.at_realm_decl(0) => {
+                self.parse_realm_decl_contents();
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::TypeAliasDecl.into());
+                self.builder.finish_node();
+            }
+            SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
+                if self.at_realm_decl(1) =>
+            {
+                self.parse_realm_decl_contents();
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::TypeAliasDecl.into());
+                self.builder.finish_node();
+            }
             SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
                 if self.at_sealed_interface(1) =>
             {
@@ -228,6 +242,151 @@ impl Parser<'_> {
         self.builder
             .start_node_at(checkpoint, SyntaxKind::TypeAliasDecl.into());
         self.builder.finish_node();
+    }
+
+    /// RFC-0017 Phase 1: `[export] realm NAME = allow { ... }` and realm
+    /// algebra (`&`, `|`, `~`). Reuses `TypeAliasDecl` as its lossless CST
+    /// envelope so no generated grammar artifact needs to change.
+    pub(super) fn realm_decl(&mut self) {
+        let checkpoint = self.builder.checkpoint();
+        self.parse_attributes();
+        self.parse_realm_decl_contents();
+        self.builder
+            .start_node_at(checkpoint, SyntaxKind::TypeAliasDecl.into());
+        self.builder.finish_node();
+    }
+
+    fn parse_realm_decl_contents(&mut self) {
+        self.consume_trivia();
+        if matches!(
+            self.peek(),
+            SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
+        ) {
+            self.builder.start_node(SyntaxKind::Visibility.into());
+            self.bump();
+            self.builder.finish_node();
+            self.consume_trivia();
+        }
+        self.expect(SyntaxKind::Ident); // contextual `realm`
+        self.consume_trivia();
+        self.expect(SyntaxKind::Ident); // realm name
+        self.consume_trivia();
+        self.expect(SyntaxKind::Eq);
+        self.parse_realm_expr();
+        self.finish_statement();
+    }
+
+    /// True when the `skip`th significant token starts `realm NAME = ...`.
+    pub(super) fn at_realm_decl(&self, skip: usize) -> bool {
+        self.at_contextual(skip, "realm")
+            && self.peek_significant(skip + 1) == Some(SyntaxKind::Ident)
+            && self.peek_significant(skip + 2) == Some(SyntaxKind::Eq)
+    }
+
+    /// True when the `skip`th significant token starts a `realm NAME` ceiling
+    /// ahead of a function declaration (no `=` after the name).
+    pub(super) fn at_realm_ceiling(&self, skip: usize) -> bool {
+        self.at_contextual(skip, "realm")
+            && self.peek_significant(skip + 1) == Some(SyntaxKind::Ident)
+            && self.peek_significant(skip + 2) != Some(SyntaxKind::Eq)
+    }
+
+    /// Optional `realm NAME` ceiling immediately before a `func` header.
+    /// Wrapped in a `ConstraintExpr` node so `FuncDecl::name()` (which reads
+    /// direct `Ident` tokens) keeps resolving to the function name.
+    fn parse_realm_ceiling_opt(&mut self) {
+        self.consume_trivia();
+        if !self.at_realm_ceiling(0) {
+            return;
+        }
+        self.builder.start_node(SyntaxKind::ConstraintExpr.into());
+        self.bump();
+        self.consume_trivia();
+        self.expect(SyntaxKind::Ident);
+        self.builder.finish_node();
+    }
+
+    fn parse_realm_expr(&mut self) {
+        self.builder.start_node(SyntaxKind::ConstraintExpr.into());
+        self.parse_realm_intersect();
+        loop {
+            self.consume_trivia();
+            if self.peek() != SyntaxKind::Pipe {
+                break;
+            }
+            self.bump();
+            self.parse_realm_intersect();
+        }
+        self.builder.finish_node();
+    }
+
+    fn parse_realm_intersect(&mut self) {
+        self.builder.start_node(SyntaxKind::ConstraintExpr.into());
+        self.parse_realm_unary();
+        loop {
+            self.consume_trivia();
+            if self.peek() != SyntaxKind::Amp {
+                break;
+            }
+            self.bump();
+            self.parse_realm_unary();
+        }
+        self.builder.finish_node();
+    }
+
+    fn parse_realm_unary(&mut self) {
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Tilde {
+            self.builder.start_node(SyntaxKind::ConstraintExpr.into());
+            self.bump();
+            self.parse_realm_unary();
+            self.builder.finish_node();
+        } else if self.peek() == SyntaxKind::LParen {
+            self.builder.start_node(SyntaxKind::ConstraintExpr.into());
+            self.bump();
+            self.parse_realm_expr();
+            self.consume_trivia();
+            self.expect(SyntaxKind::RParen);
+            self.builder.finish_node();
+        } else if self.at_contextual(0, "allow")
+            && self.peek_significant(1) == Some(SyntaxKind::LBrace)
+        {
+            self.builder.start_node(SyntaxKind::ConstraintExpr.into());
+            self.bump();
+            self.consume_trivia();
+            self.parse_realm_set();
+            self.builder.finish_node();
+        } else if self.peek() == SyntaxKind::LBrace {
+            self.builder.start_node(SyntaxKind::ConstraintExpr.into());
+            self.parse_realm_set();
+            self.builder.finish_node();
+        } else {
+            self.builder.start_node(SyntaxKind::ConstraintExpr.into());
+            self.expect(SyntaxKind::Ident);
+            self.builder.finish_node();
+        }
+    }
+
+    fn parse_realm_set(&mut self) {
+        self.expect(SyntaxKind::LBrace);
+        loop {
+            self.consume_trivia();
+            if matches!(self.peek(), SyntaxKind::RBrace | SyntaxKind::Eof) {
+                break;
+            }
+            let before = self.position;
+            self.parse_constraint_atom();
+            self.consume_trivia();
+            if self.peek() == SyntaxKind::Comma {
+                self.bump();
+            } else if self.peek() != SyntaxKind::RBrace {
+                break;
+            }
+            if self.position == before {
+                self.bump();
+            }
+        }
+        self.expect(SyntaxKind::RBrace);
     }
 
     fn parse_type_alias_contents(&mut self) {
@@ -1272,6 +1431,7 @@ impl Parser<'_> {
     }
 
     fn parse_function_contents(&mut self, has_bodyless: bool) {
+        self.parse_realm_ceiling_opt();
         self.consume_trivia();
         if matches!(
             self.peek(),
@@ -1281,6 +1441,7 @@ impl Parser<'_> {
             self.bump();
             self.builder.finish_node();
         }
+        self.parse_realm_ceiling_opt();
         self.consume_trivia();
         while matches!(
             self.peek(),

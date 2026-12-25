@@ -324,6 +324,8 @@ pub struct HirFunc {
     /// RFC-0016 Phase 1.5 DPS destination `-> (dst: Out)` on operator declarations.
     pub dps_dest: Option<(SymId, TypeRefSummary)>,
     pub effects: crate::item::EffectRowSummary,
+    /// RFC-0017 Phase 1 fail-closed effect realm ceiling on this function.
+    pub realm: Option<SymId>,
     pub is_raw: bool,
     pub is_destroy: bool,
     pub visibility: Visibility,
