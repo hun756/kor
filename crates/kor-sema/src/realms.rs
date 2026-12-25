@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kor_base::{FileId, Interner, SymId, TextSpan};
 use kor_diag::{DiagCode, DiagnosticBag};
-use kor_hir::{RealmDeclItem, RealmExpr, ItemTree};
+use kor_hir::{ItemTree, RealmDeclItem, RealmExpr};
 
 use crate::Checker;
 
@@ -111,7 +111,15 @@ pub(crate) fn build_realm_env(
     let names = decls.keys().copied().collect::<Vec<_>>();
     for name in names {
         let mut visiting = BTreeSet::new();
-        resolve_realm(name, &decls, &mut visiting, &mut resolved, interner, file, diagnostics);
+        resolve_realm(
+            name,
+            &decls,
+            &mut visiting,
+            &mut resolved,
+            interner,
+            file,
+            diagnostics,
+        );
     }
     resolved
 }
@@ -142,8 +150,17 @@ fn resolve_realm(
         );
         return None;
     }
-    let mask = eval_realm_expr(&decl.expr, decl, decls, visiting, resolved, interner, file, diagnostics)
-        .unwrap_or(EffectMask::EMPTY);
+    let mask = eval_realm_expr(
+        &decl.expr,
+        decl,
+        decls,
+        visiting,
+        resolved,
+        interner,
+        file,
+        diagnostics,
+    )
+    .unwrap_or(EffectMask::EMPTY);
     visiting.remove(&name);
     resolved.insert(name, mask);
     Some(mask)
@@ -171,7 +188,10 @@ fn eval_realm_expr(
                         file,
                         decl.span.start,
                         decl.span.end,
-                        format!("unknown effect `{name}` in realm `{}`", interner.resolve(decl.name, str::to_string)),
+                        format!(
+                            "unknown effect `{name}` in realm `{}`",
+                            interner.resolve(decl.name, str::to_string)
+                        ),
                     );
                     continue;
                 }
@@ -182,7 +202,15 @@ fn eval_realm_expr(
         RealmExpr::Ref(name) => {
             let text = interner.resolve(*name, str::to_string);
             if decls.contains_key(name) {
-                resolve_realm(*name, decls, visiting, resolved, interner, file, diagnostics)
+                resolve_realm(
+                    *name,
+                    decls,
+                    visiting,
+                    resolved,
+                    interner,
+                    file,
+                    diagnostics,
+                )
             } else {
                 let bit = EffectMask::bit(&text);
                 if bit.is_known() {
@@ -201,21 +229,64 @@ fn eval_realm_expr(
             }
         }
         RealmExpr::Complement(inner) => eval_realm_expr(
-            inner, decl, decls, visiting, resolved, interner, file, diagnostics,
+            inner,
+            decl,
+            decls,
+            visiting,
+            resolved,
+            interner,
+            file,
+            diagnostics,
         )
         .map(EffectMask::complement),
         RealmExpr::Intersect(lhs, rhs) => {
-            let left = eval_realm_expr(lhs, decl, decls, visiting, resolved, interner, file, diagnostics)
-                .unwrap_or(EffectMask::EMPTY);
-            let right = eval_realm_expr(rhs, decl, decls, visiting, resolved, interner, file, diagnostics)
-                .unwrap_or(EffectMask::EMPTY);
+            let left = eval_realm_expr(
+                lhs,
+                decl,
+                decls,
+                visiting,
+                resolved,
+                interner,
+                file,
+                diagnostics,
+            )
+            .unwrap_or(EffectMask::EMPTY);
+            let right = eval_realm_expr(
+                rhs,
+                decl,
+                decls,
+                visiting,
+                resolved,
+                interner,
+                file,
+                diagnostics,
+            )
+            .unwrap_or(EffectMask::EMPTY);
             Some(left.intersect(right))
         }
         RealmExpr::Union(lhs, rhs) => {
-            let left = eval_realm_expr(lhs, decl, decls, visiting, resolved, interner, file, diagnostics)
-                .unwrap_or(EffectMask::EMPTY);
-            let right = eval_realm_expr(rhs, decl, decls, visiting, resolved, interner, file, diagnostics)
-                .unwrap_or(EffectMask::EMPTY);
+            let left = eval_realm_expr(
+                lhs,
+                decl,
+                decls,
+                visiting,
+                resolved,
+                interner,
+                file,
+                diagnostics,
+            )
+            .unwrap_or(EffectMask::EMPTY);
+            let right = eval_realm_expr(
+                rhs,
+                decl,
+                decls,
+                visiting,
+                resolved,
+                interner,
+                file,
+                diagnostics,
+            )
+            .unwrap_or(EffectMask::EMPTY);
             Some(left.union(right))
         }
     }
@@ -224,11 +295,7 @@ fn eval_realm_expr(
 impl Checker<'_> {
     /// Emits `E0274` for every effect in `effects` outside the active realm's
     /// fail-closed allow-list, naming both the offending effect and the realm.
-    pub(crate) fn check_realm_effects(
-        &mut self,
-        span: TextSpan,
-        effects: &BTreeSet<SymId>,
-    ) {
+    pub(crate) fn check_realm_effects(&mut self, span: TextSpan, effects: &BTreeSet<SymId>) {
         let Some((realm, allow)) = self.realm_mask else {
             return;
         };

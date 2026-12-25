@@ -449,10 +449,18 @@ fn write_realm_sig(output: &mut String, item: &RealmDeclItem, interner: &Interne
             RealmExpr::Ref(name) => interner.resolve(*name, str::to_string),
             RealmExpr::Complement(inner) => format!("~{}", expr_text(inner, interner)),
             RealmExpr::Intersect(lhs, rhs) => {
-                format!("({} & {})", expr_text(lhs, interner), expr_text(rhs, interner))
+                format!(
+                    "({} & {})",
+                    expr_text(lhs, interner),
+                    expr_text(rhs, interner)
+                )
             }
             RealmExpr::Union(lhs, rhs) => {
-                format!("({} | {})", expr_text(lhs, interner), expr_text(rhs, interner))
+                format!(
+                    "({} | {})",
+                    expr_text(lhs, interner),
+                    expr_text(rhs, interner)
+                )
             }
         }
     }

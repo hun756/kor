@@ -1521,9 +1521,7 @@ fn rfc0017_realm_algebra_and_fail_closed_enforcement() {
 
 #[test]
 fn rfc0017_realm_cycles_and_unknown_names_report_cleanly() {
-    let (_, diagnostics) = check(
-        "export realm A = B\nexport realm B = A\n",
-    );
+    let (_, diagnostics) = check("export realm A = B\nexport realm B = A\n");
     assert!(has_code(&diagnostics, DiagCode::CyclicDefinition));
 
     let (_, diagnostics) = check("export realm A = Missing & allow { Atomic }\n");

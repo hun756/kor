@@ -83,7 +83,10 @@ export func main(): i32 => mixAudio()
     let (ok, text) = run_kor(&["check", "--stage0"], &path);
     assert!(!ok, "expected E0274 failure, got: {text}");
     assert!(text.contains("E0274"), "missing E0274: {text}");
-    assert!(text.contains("Fs.Read"), "offending effect not named: {text}");
+    assert!(
+        text.contains("Fs.Read"),
+        "offending effect not named: {text}"
+    );
     assert!(text.contains("Realtime"), "realm not named: {text}");
 }
 
@@ -134,7 +137,10 @@ export func main(): i32 uses { Atomic } => mixAudio()
     let (ok, text) = run_kor(&["check", "--stage0"], &path);
     assert!(!ok, "expected E0274 failure, got: {text}");
     assert!(text.contains("E0274"), "missing E0274: {text}");
-    assert!(text.contains("Atomic"), "offending effect not named: {text}");
+    assert!(
+        text.contains("Atomic"),
+        "offending effect not named: {text}"
+    );
     assert!(text.contains("AudioDsp"), "realm not named: {text}");
 }
 

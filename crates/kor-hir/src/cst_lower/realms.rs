@@ -45,10 +45,7 @@ pub(super) fn lower_realm_decl(decl: &ast::TypeAliasDecl, interner: &Interner) -
 }
 
 /// Reads the optional `realm NAME` ceiling attached to a `FuncDecl`.
-pub(super) fn realm_ceiling(
-    func: &ast::FuncDecl,
-    interner: &Interner,
-) -> Option<kor_base::SymId> {
+pub(super) fn realm_ceiling(func: &ast::FuncDecl, interner: &Interner) -> Option<kor_base::SymId> {
     let ceiling = func.syntax().children().find(|node| {
         node.kind() == SyntaxKind::ConstraintExpr
             && direct_idents(node)
