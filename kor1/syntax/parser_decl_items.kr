@@ -11,6 +11,7 @@ import std.list { List }
 import syntax.kind { NodeKind, SyntaxNode, Token }
 import syntax.builder { TreeBuilder }
 import syntax.parser_core {
+    isOpToken,
     skipInline,
     skipParenTokens,
     skipTrivia,
@@ -21,12 +22,15 @@ import syntax.parse_hook { ParseHook }
 import syntax.parser_expr { parseBlock, parseExprAt, parseExprAtImpl, parseTypeRef, parseVarStmt }
 import syntax.parser_types { parseEffectList, parseGenericParams }
 
-// One parameter: `meta`? mode? name `:` Type (`=` default)?
+// One parameter: `meta`? mode? (name `:`)? Type (`=` default)?
+// `bareTypes` is true in RFC-0016 operator parameter lists, where `(L)` is
+// shorthand for an unnamed parameter of type `L`.
 func parseParam(
     src: Str,
     toks: Token[],
     inout pos: usize,
-    inout b: TreeBuilder
+    inout b: TreeBuilder,
+    bareTypes: bool
 ) uses { Alloc.Heap } {
     const pStart = pos
     const _ = b.startNode(NodeKind.Param, pStart)
@@ -45,25 +49,41 @@ func parseParam(
         pos += 1
         skipTrivia(toks, inout pos)
     }
-    if pos < toks.len && toks[pos].kind == .Ident {
+    let hasName = false
+    if bareTypes {
+        let nm = pos
+        skipTrivia(toks, inout nm)
+        if nm < toks.len && toks[nm].kind == .Ident {
+            let cl = nm + 1
+            skipTrivia(toks, inout cl)
+            if cl < toks.len && tokIs(src, toks, cl, ":") {
+                hasName = true
+                pos = cl
+                skipTrivia(toks, inout pos)
+            }
+        }
+    } else if pos < toks.len && toks[pos].kind == .Ident {
+        hasName = true
         pos += 1
+        skipTrivia(toks, inout pos)
     } else {
         b.errorCount += 1
     }
-    skipTrivia(toks, inout pos)
-    if pos < toks.len && tokIs(src, toks, pos, ":") {
-        pos += 1
-        skipTrivia(toks, inout pos)
-        parseTypeRef(src, toks, inout pos, inout b)
-        let dflt = pos
-        skipTrivia(toks, inout dflt)
-        if dflt < toks.len && tokIs(src, toks, dflt, "=") {
-            pos = dflt + 1
+    if hasName {
+        if pos < toks.len && tokIs(src, toks, pos, ":") {
+            pos += 1
             skipTrivia(toks, inout pos)
-            parseExprAt(src, toks, inout pos, inout b, 1, true)
+        } else {
+            b.errorCount += 1
         }
-    } else {
-        b.errorCount += 1
+    }
+    parseTypeRef(src, toks, inout pos, inout b)
+    let dflt = pos
+    skipTrivia(toks, inout dflt)
+    if dflt < toks.len && tokIs(src, toks, dflt, "=") {
+        pos = dflt + 1
+        skipTrivia(toks, inout pos)
+        parseExprAt(src, toks, inout pos, inout b, 1, true)
     }
     b.finishNode(pos)
 }
@@ -73,6 +93,7 @@ export func parseParamList(
     toks: Token[],
     inout pos: usize,
     inout b: TreeBuilder,
+    bareTypes: bool
 ) uses { Alloc.Heap } {
     if pos >= toks.len || !tokIs(src, toks, pos, "(") {
         b.errorCount += 1
@@ -90,7 +111,7 @@ export func parseParamList(
             pos += 1
             break
         }
-        parseParam(src, toks, inout pos, inout b)
+        parseParam(src, toks, inout pos, inout b, bareTypes)
         skipTrivia(toks, inout pos)
         if pos < toks.len && tokIs(src, toks, pos, ",") {
             pos += 1
@@ -355,14 +376,28 @@ export func parseFuncDecl(
         b.errorCount += 1
     }
     skipTrivia(toks, inout pos)
-    if pos < toks.len && toks[pos].kind == .Ident {
-        pos += 1
+    let isOperator = pos < toks.len && tokIs(src, toks, pos, "(")
+    if isOperator {
+        // RFC-0016: `func (in a: L) <op> (in b: R): Out`.
+        parseParamList(src, toks, inout pos, inout b, true)
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && isOpToken(src, toks, pos) {
+            pos += 1
+        } else {
+            b.errorCount += 1
+        }
+        skipTrivia(toks, inout pos)
+        parseParamList(src, toks, inout pos, inout b, true)
     } else {
-        b.errorCount += 1
+        if pos < toks.len && toks[pos].kind == .Ident {
+            pos += 1
+        } else {
+            b.errorCount += 1
+        }
+        parseGenericParams(src, toks, inout pos, inout b)
+        skipTrivia(toks, inout pos)
+        parseParamList(src, toks, inout pos, inout b, false)
     }
-    parseGenericParams(src, toks, inout pos, inout b)
-    skipTrivia(toks, inout pos)
-    parseParamList(src, toks, inout pos, inout b)
     let sig = pos
     skipTrivia(toks, inout sig)
     if sig < toks.len && tokIs(src, toks, sig, ":") {
@@ -724,7 +759,7 @@ export func parseInitDecl(
         pos += 1
         skipTrivia(toks, inout pos)
     }
-    parseParamList(src, toks, inout pos, inout b)
+    parseParamList(src, toks, inout pos, inout b, false)
     skipTrivia(toks, inout pos)
     parseEffectList(src, toks, inout pos, inout b)
     // Sprint 58: v2 uses/forbids trailers on init decls, mirroring funcs.
