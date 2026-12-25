@@ -8,6 +8,7 @@
 
 mod expr;
 mod items;
+mod realms;
 mod stmts;
 mod types;
 
@@ -68,6 +69,7 @@ pub fn lower_cst_to_hir(
         })
         .collect::<Vec<_>>();
 
+    let mut realms = Vec::new();
     let mut types = Vec::new();
     let mut interfaces = Vec::new();
     let mut enums = Vec::new();
@@ -114,7 +116,11 @@ pub fn lower_cst_to_hir(
         } else if let Some(extern_decl) = item.extern_func_decl() {
             extern_funcs.push(lowerer.lower_extern(&extern_decl));
         } else if let Some(alias_decl) = item.type_alias_decl() {
-            type_aliases.push(lowerer.lower_type_alias(&alias_decl));
+            if realms::is_realm_decl(&alias_decl) {
+                realms.push(realms::lower_realm_decl(&alias_decl, interner));
+            } else {
+                type_aliases.push(lowerer.lower_type_alias(&alias_decl));
+            }
         }
     }
 
@@ -123,6 +129,7 @@ pub fn lower_cst_to_hir(
         module_path.as_deref(),
         module_profiles,
         &imports,
+        &realms,
         &types,
         &interfaces,
         &enums,
@@ -136,6 +143,7 @@ pub fn lower_cst_to_hir(
         module_path,
         profiles: module_profiles,
         imports,
+        realms,
         types,
         interfaces,
         enums,
@@ -164,6 +172,7 @@ pub fn kri_from_item_tree(item_tree: &ItemTree, interner: &Interner) -> KriInter
                 .collect(),
             ret_ty: function.ret_ty.clone(),
             effects: function.effects.clone(),
+            realm: function.realm,
             span: function.span,
         })
         .collect::<Vec<_>>();
@@ -235,6 +244,7 @@ pub fn kri_from_item_tree(item_tree: &ItemTree, interner: &Interner) -> KriInter
         &exported_units,
         &exported_extern_funcs,
         &exported_type_aliases,
+        &item_tree.realms,
     );
     let mut transitive_effects = BTreeSet::new();
     for function in &exported {

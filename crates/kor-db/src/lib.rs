@@ -693,6 +693,7 @@ fn empty_item_tree() -> ItemTree {
         module_path: None,
         profiles: kor_hir::ProfileSet::default(),
         imports: Vec::new(),
+        realms: Vec::new(),
         types: Vec::new(),
         interfaces: Vec::new(),
         enums: Vec::new(),

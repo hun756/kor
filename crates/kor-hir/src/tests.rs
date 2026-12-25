@@ -245,3 +245,18 @@ fn intrinsic_attributes_and_where_clauses_lower() {
     assert!(attrs[2].present && !attrs[2].target_is_func);
     assert_eq!(module.where_clauses.len(), 1);
 }
+
+#[test]
+fn rfc0017_realms_and_func_ceiling_lower_into_item_tree() {
+    let (tree, _, module) = lower(
+        "export realm HardPure = allow {}\nexport realm Realtime = allow { Alloc.Frame, Atomic }\nexport realm AudioDsp = Realtime & ~Atomic\n\nrealm AudioDsp\nexport func mixAudio(): i32 => 42\n",
+    );
+    assert_eq!(tree.realms.len(), 3);
+    assert!(matches!(tree.realms[0].expr, RealmExpr::Allow(ref set) if set.is_empty()));
+    assert!(matches!(tree.realms[2].expr, RealmExpr::Intersect(_, _)));
+    assert_eq!(tree.functions.len(), 1);
+    assert!(tree.functions[0].realm.is_some());
+    let hir_func = module.functions.iter().next().unwrap().1;
+    assert_eq!(hir_func.name, tree.functions[0].name);
+    assert_eq!(hir_func.realm, tree.functions[0].realm);
+}

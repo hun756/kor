@@ -18,7 +18,9 @@ use crate::item::{
 };
 
 use super::types::{type_ref_summary, unit_factors};
-use super::{HirLowerer, effect_row, intern_name, param_mode, profile_of, span_of, visibility_of};
+use super::{
+    HirLowerer, effect_row, intern_name, param_mode, profile_of, realms, span_of, visibility_of,
+};
 
 pub(super) fn lower_unit_decl(decl: &ast::UnitDecl, interner: &Interner) -> UnitDeclSummary {
     let name = intern_name(interner, decl.name());
@@ -200,6 +202,7 @@ impl HirLowerer<'_> {
             ret_ty: None,
             dps_dest: None,
             effects: crate::item::EffectRowSummary::default(),
+            realm: None,
             is_raw: false,
             is_destroy: true,
             visibility: Visibility::Private,
@@ -295,6 +298,7 @@ impl HirLowerer<'_> {
             ret_ty: ret_ty.clone(),
             dps_dest: None,
             effects: effects.clone(),
+            realm: None,
             is_raw: method.raws().next().is_some(),
             profiles: ProfileSet::default(),
             owner_type: None,
@@ -765,6 +769,7 @@ impl HirLowerer<'_> {
             .effect_clause()
             .map(|clause| effect_row(&clause, self.interner))
             .unwrap_or_default();
+        let realm = realms::realm_ceiling(&func, self.interner);
         let where_conds = match func.where_clause() {
             Some(where_clause) => vec![self.lower_where_clause(&where_clause, name, owner_type)],
             None => Vec::new(),
@@ -805,6 +810,7 @@ impl HirLowerer<'_> {
             owner_type,
             receiver_mode: receiver_mode.clone(),
             where_conds,
+            realm,
             span,
         };
         let hir = HirFunc {
@@ -825,6 +831,7 @@ impl HirLowerer<'_> {
             owner_type,
             receiver_mode,
             body,
+            realm,
             span,
         };
         (summary, hir)

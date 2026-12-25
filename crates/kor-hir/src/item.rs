@@ -151,6 +151,25 @@ pub struct EffectRowSummary {
     pub forbidden: BTreeSet<SymId>,
 }
 
+/// RFC-0017 Phase 1 fail-closed effect realm expression, lowered losslessly
+/// from the CST before sema resolves realm references into effect bitmasks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RealmExpr {
+    Allow(BTreeSet<SymId>),
+    Ref(SymId),
+    Complement(Box<RealmExpr>),
+    Intersect(Box<RealmExpr>, Box<RealmExpr>),
+    Union(Box<RealmExpr>, Box<RealmExpr>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RealmDeclItem {
+    pub name: SymId,
+    pub visibility: Visibility,
+    pub expr: RealmExpr,
+    pub span: TextSpan,
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum TypeDeclKind {
     Struct,
@@ -296,6 +315,8 @@ pub struct FuncSigItem {
     pub receiver_mode: Option<ReceiverMode>,
     /// `where` conditions attached to the declaration, checked on instantiation.
     pub where_conds: Vec<HirExprId>,
+    /// RFC-0017 Phase 1 fail-closed effect realm ceiling on this function.
+    pub realm: Option<SymId>,
     pub span: TextSpan,
 }
 
@@ -304,6 +325,7 @@ pub struct ItemTree {
     pub module_path: Option<Vec<SymId>>,
     pub profiles: ProfileSet,
     pub imports: Vec<ImportItemSummary>,
+    pub realms: Vec<RealmDeclItem>,
     pub types: Vec<TypeDeclSummary>,
     pub interfaces: Vec<InterfaceDeclSummary>,
     pub enums: Vec<EnumDeclSummary>,
@@ -321,6 +343,7 @@ pub struct ExportFuncSummary {
     pub params: Vec<TypeRefSummary>,
     pub ret_ty: Option<TypeRefSummary>,
     pub effects: EffectRowSummary,
+    pub realm: Option<SymId>,
     pub span: TextSpan,
 }
 
