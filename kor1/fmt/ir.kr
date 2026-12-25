@@ -1,0 +1,203 @@
+module fmt.ir
+
+import std.list { List }
+import std.str { Str }
+
+// Wadler-Lindig DocOp IR. The builder stores compact fixed-size ops and a
+// side table of borrowed static strings; source text is never copied, each
+// `SrcText` op records (start, len) into the original input buffer.
+
+export meta const GROUP_AUTO: u8 = 0
+export meta const GROUP_ALWAYS_BREAK: u8 = 1
+
+export meta const TC_MULTILINE: u8 = 0
+export meta const TC_ALWAYS: u8 = 1
+export meta const TC_NEVER: u8 = 2
+
+// Budget sentinel for layout-preserving groups: source line breaks are already
+// HardLine ops, so the flat scan stops at the first break and keeps them.
+export meta const PRESERVE_BUDGET: u32 = 0x3FFFFFFF
+
+export enum DocKind: u8 {
+    SrcText,
+    StaticText,
+    Space,
+    SoftLine,
+    SoftLineOrSpace,
+    HardLine,
+    EmptyLine,
+    IndentBegin,
+    IndentEnd,
+    AlignBegin,
+    AlignEnd,
+    GroupBegin,
+    GroupEnd,
+    IfBreakBegin,
+    IfBreakFlat,
+    IfBreakEnd,
+    LineSuffixBegin,
+    LineSuffixEnd,
+    FillBegin,
+    FillSep,
+    FillEnd
+}
+
+export struct DocOp {
+    export kind: DocKind
+    export flags: u8
+    export a: u32
+    export b: u32
+}
+
+export class DocBuilder {
+    export ops: List<DocOp>
+    export statics: List<Str>
+
+    export static func new(): DocBuilder uses { Alloc.Heap } => DocBuilder.withCapacity(256)
+
+    export static func withCapacity(cap: usize): DocBuilder uses { Alloc.Heap } {
+        return DocBuilder {
+            ops: List<DocOp>.withCapacity(cap),
+            statics: List<Str>.withCapacity(64)
+        }
+    }
+
+    export move func free() {
+        (move this.ops).free()
+        (move this.statics).free()
+        consume(move this)
+    }
+
+    export inout func pushOp(op: DocOp) uses { Alloc.Heap } {
+        this.ops.push(op)
+    }
+
+    export inout func patchOp(idx: usize, op: DocOp) {
+        const _ = this.ops.set(idx, op)
+    }
+
+    export inout func srcSpan(start: usize, len: usize) uses { Alloc.Heap } {
+        this.ops.push(DocOp { kind: .SrcText, flags: 0, a: start.toU32(), b: len.toU32() })
+    }
+
+    export inout func text(s: Str) uses { Alloc.Heap } {
+        const idx = this.statics.len().toU32()
+        this.statics.push(s)
+        this.ops.push(DocOp { kind: .StaticText, flags: 0, a: idx, b: s.len.toU32() })
+    }
+
+    export inout func space() uses { Alloc.Heap } {
+        this.ops.push(DocOp { kind: .Space, flags: 0, a: 0, b: 0 })
+    }
+
+    export inout func softLine() uses { Alloc.Heap } {
+        this.ops.push(DocOp { kind: .SoftLine, flags: 0, a: 0, b: 0 })
+    }
+
+    export inout func softSpace() uses { Alloc.Heap } {
+        this.ops.push(DocOp { kind: .SoftLineOrSpace, flags: 0, a: 0, b: 0 })
+    }
+
+    export inout func hardLine() uses { Alloc.Heap } {
+        this.ops.push(DocOp { kind: .HardLine, flags: 0, a: 0, b: 0 })
+    }
+
+    export inout func emptyLine() uses { Alloc.Heap } {
+        this.ops.push(DocOp { kind: .EmptyLine, flags: 0, a: 0, b: 0 })
+    }
+
+    export inout func indentBegin() uses { Alloc.Heap } {
+        this.ops.push(DocOp { kind: .IndentBegin, flags: 0, a: 0, b: 0 })
+    }
+
+    export inout func indentEnd() uses { Alloc.Heap } {
+        this.ops.push(DocOp { kind: .IndentEnd, flags: 0, a: 0, b: 0 })
+    }
+
+    export inout func alignBegin(cols: u32) uses { Alloc.Heap } {
+        this.ops.push(DocOp { kind: .AlignBegin, flags: 0, a: cols, b: 0 })
+    }
+
+    export inout func alignEnd() uses { Alloc.Heap } {
+        this.ops.push(DocOp { kind: .AlignEnd, flags: 0, a: 0, b: 0 })
+    }
+
+    export inout func groupBegin() uses { Alloc.Heap } {
+        this.groupBeginOpts(GROUP_AUTO, 0)
+    }
+
+    export inout func groupBeginOpts(flags: u8, budget: u32) uses { Alloc.Heap } {
+        this.ops.push(DocOp { kind: .GroupBegin, flags: flags, a: budget, b: 0 })
+    }
+
+    export inout func groupEnd() uses { Alloc.Heap } {
+        this.ops.push(DocOp { kind: .GroupEnd, flags: 0, a: 0, b: 0 })
+    }
+
+    export inout func ifBreakBegin() uses { Alloc.Heap } {
+        this.ops.push(DocOp { kind: .IfBreakBegin, flags: 0, a: 0, b: 0 })
+    }
+
+    export inout func ifBreakFlat() uses { Alloc.Heap } {
+        this.ops.push(DocOp { kind: .IfBreakFlat, flags: 0, a: 0, b: 0 })
+    }
+
+    export inout func ifBreakEnd() uses { Alloc.Heap } {
+        this.ops.push(DocOp { kind: .IfBreakEnd, flags: 0, a: 0, b: 0 })
+    }
+
+    // Emits a conditional trailing comma (break branch only). `mode` follows
+    // TrailingComma: Multiline=0, Always=1, Never=2.
+    export inout func trailingComma(mode: u8) uses { Alloc.Heap } {
+        if mode == TC_NEVER {
+            return
+        }
+        if mode == TC_ALWAYS {
+            this.text(",")
+            return
+        }
+        this.ifBreakBegin()
+        this.text(",")
+        this.ifBreakFlat()
+        this.ifBreakEnd()
+    }
+
+    export inout func lineSuffixBegin() uses { Alloc.Heap } {
+        this.ops.push(DocOp { kind: .LineSuffixBegin, flags: 0, a: 0, b: 0 })
+    }
+
+    export inout func lineSuffixEnd() uses { Alloc.Heap } {
+        this.ops.push(DocOp { kind: .LineSuffixEnd, flags: 0, a: 0, b: 0 })
+    }
+
+    export inout func fillBegin() uses { Alloc.Heap } {
+        this.ops.push(DocOp { kind: .FillBegin, flags: 0, a: 0, b: 0 })
+    }
+
+    export inout func fillSep() uses { Alloc.Heap } {
+        this.ops.push(DocOp { kind: .FillSep, flags: 0, a: 0, b: 0 })
+    }
+
+    export inout func fillEnd() uses { Alloc.Heap } {
+        this.ops.push(DocOp { kind: .FillEnd, flags: 0, a: 0, b: 0 })
+    }
+}
+
+// Matching close of an opener/begin op at nesting depth 0, or ops.len.
+export func matchEnd(ops: DocOp[], open: usize, openKind: DocKind, closeKind: DocKind): usize {
+    let depth: u32 = 0
+    let i = open + 1
+    while i < ops.len {
+        const k = ops[i].kind
+        if k == openKind {
+            depth += 1
+        } else if k == closeKind {
+            if depth == 0 {
+                return i
+            }
+            depth -= 1
+        }
+        i += 1
+    }
+    return ops.len
+}

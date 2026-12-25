@@ -1,0 +1,512 @@
+module fmt.printer
+
+import std.list { List }
+import std.fmt { StrBuf }
+import std.str { Str }
+import fmt.config { FmtConfig }
+import fmt.ir { GROUP_ALWAYS_BREAK, DocBuilder, DocKind, DocOp, matchEnd }
+
+// O(N) Wadler-Lindig printer. `fits` is budgeted and stops as soon as the
+// remaining width goes negative, so no group ever triggers a super-linear
+// re-scan of the document.
+
+export func utf8Cols(s: Str): u32 {
+    let cols: u32 = 0
+    let i: usize = 0
+    while i < s.len {
+        if (s[i] & 0xC0) != 0x80 {
+            cols += 1
+        }
+        i += 1
+    }
+    return cols
+}
+
+export func containsNewline(s: Str): bool {
+    let i: usize = 0
+    while i < s.len {
+        if s[i] == b'\n' || s[i] == b'\r' {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func statWidth(s: Str): i32 => utf8Cols(s).toI32()
+
+func spanWidth(src: Str, op: DocOp): i32 {
+    const start = op.a.toUsize()
+    const end = start + op.b.toUsize()
+    if end > src.len || start > end {
+        return 0
+    }
+    return statWidth(src[start..end])
+}
+
+// Checks whether the document in [start, end) fits in `budget` columns when
+// rendered flat. A HardLine/EmptyLine terminates the current line and reports
+// success (classic Wadler-Lindig); a GroupBegin with GROUP_ALWAYS_BREAK or a
+// negative remainder fails immediately, bounding total work by O(N).
+export func fits(
+    ops: DocOp[],
+    src: Str,
+    statics: Str[],
+    start: usize,
+    end: usize,
+    budget: i32,
+    inout sawSuffix: bool
+): bool {
+    let rem = budget
+    let i0 = start
+    while i0 < end && i0 < ops.len {
+        const op = ops[i0]
+        switch op.kind {
+            .GroupBegin => {
+                if op.flags == GROUP_ALWAYS_BREAK {
+                    return false
+                }
+            }
+            .IfBreakBegin => {
+                // Flat branch only: skip the break branch.
+                const flatIdx = matchEnd(ops, i0, .IfBreakBegin, .IfBreakFlat)
+                if flatIdx <= i0 || flatIdx >= end {
+                    return true
+                }
+                i0 = flatIdx + 1
+                continue
+            }
+            .LineSuffixBegin => {
+                let suffixEnd = matchEnd(ops, i0, .LineSuffixBegin, .LineSuffixEnd)
+                if suffixEnd > end {
+                    suffixEnd = end
+                }
+                sawSuffix = true
+                let innerSaw = false
+                if !fits(ops, src, statics, i0 + 1, suffixEnd, rem, inout innerSaw) {
+                    return false
+                }
+                if innerSaw {
+                    sawSuffix = true
+                }
+                i0 = suffixEnd + 1
+                continue
+            }
+            .HardLine,
+            .EmptyLine => {
+                return true
+            }
+            .SrcText => {
+                if containsNewline(src[op.a.toUsize()..op.a.toUsize() + op.b.toUsize()]) {
+                    return true
+                }
+                rem -= spanWidth(src, op)
+            }
+            .StaticText => {
+                if op.a.toUsize() < statics.len {
+                    rem -= statWidth(statics[op.a.toUsize()])
+                }
+            }
+            .Space,
+            .SoftLineOrSpace,
+            .FillSep => {
+                rem -= 1
+            }
+            _ => {
+            }
+        }
+        if rem < 0 {
+            return false
+        }
+        i0 += 1
+    }
+    return true
+}
+
+export class PrintState {
+    export src: Str
+    export ops: DocOp[]
+    export statics: Str[]
+    export modeStack: List<u8>
+    export indentStack: List<u32>
+    export alignStack: List<u32>
+    export suffixStarts: List<u32>
+    export suffixEnds: List<u32>
+    export suffixModes: List<u8>
+    export indent: u32
+    export align: u32
+    export col: u32
+
+    export static func new(src: Str, ops: DocOp[], statics: Str[]): PrintState uses { Alloc.Heap } {
+        return PrintState {
+            src: src,
+            ops: ops,
+            statics: statics,
+            modeStack: List<u8>.withCapacity(16),
+            indentStack: List<u32>.withCapacity(16),
+            alignStack: List<u32>.withCapacity(8),
+            suffixStarts: List<u32>.new(),
+            suffixEnds: List<u32>.new(),
+            suffixModes: List<u8>.new(),
+            indent: 0,
+            align: 0,
+            col: 0
+        }
+    }
+
+    export move func free() {
+        (move this.modeStack).free()
+        (move this.indentStack).free()
+        (move this.alignStack).free()
+        (move this.suffixStarts).free()
+        (move this.suffixEnds).free()
+        (move this.suffixModes).free()
+        consume(move this)
+    }
+
+    export func currentMode(): u8 {
+        if this.modeStack.isEmpty() {
+            return 1
+        }
+        const slice = this.modeStack.asSlice()
+        return slice[slice.len - 1]
+    }
+}
+
+export func emitIndent(inout out: StrBuf, inout st: PrintState, cfg: FmtConfig, extra: u32) uses { Alloc.Heap } {
+    const total = st.indent + extra
+    if cfg.indentStyle == .Tabs && cfg.indentWidth > 0 {
+        const tabs = total / cfg.indentWidth
+        const rest = total % cfg.indentWidth
+        for i in 0..tabs {
+            out.writeBytes("\t")
+        }
+        for i in 0..rest {
+            out.writeBytes(" ")
+        }
+    } else {
+        for i in 0..total {
+            out.writeBytes(" ")
+        }
+    }
+    st.col = total
+}
+
+// Line suffixes are buffered until the next line break so trailing comments
+// can never be swallowed by `else`, `catch` or a following token.
+export func flushSuffixes(inout out: StrBuf, inout st: PrintState, cfg: FmtConfig) uses { Alloc.Heap } {
+    while !st.suffixStarts.isEmpty() {
+        const n = st.suffixStarts.len() - 1
+        const s = st.suffixStarts.asSlice()[n]
+        const e = st.suffixEnds.asSlice()[n]
+        const m = st.suffixModes.asSlice()[n]
+        st.suffixStarts.truncate(n)
+        st.suffixEnds.truncate(n)
+        st.suffixModes.truncate(n)
+        st.modeStack.push(m)
+        printRange(inout out, inout st, cfg, s.toUsize(), e.toUsize())
+        const _ = st.modeStack.pop()
+    }
+}
+
+export func emitNewline(inout out: StrBuf, inout st: PrintState, cfg: FmtConfig) uses { Alloc.Heap } {
+    flushSuffixes(inout out, inout st, cfg)
+    if cfg.lineEnding == .Crlf {
+        out.writeBytes("\r\n")
+    } else {
+        out.writeBytes("\n")
+    }
+    st.col = 0
+}
+
+func emitEmptyLine(inout out: StrBuf, inout st: PrintState, cfg: FmtConfig) uses { Alloc.Heap } {
+    if out.len() == 0 {
+        return
+    }
+    emitNewline(inout out, inout st, cfg)
+    if cfg.maxBlankLines > 0 {
+        if cfg.lineEnding == .Crlf {
+            out.writeBytes("\r\n")
+        } else {
+            out.writeBytes("\n")
+        }
+    }
+    st.col = 0
+}
+
+func emitTextBytes(inout out: StrBuf, inout st: PrintState, s: Str) uses { Alloc.Heap } {
+    out.writeBytes(s)
+    if containsNewline(s) {
+        let last = s.len
+        let i = s.len
+        while i > 0 {
+            const b = s[i - 1]
+            if b == b'\n' || (b == b'\r' && (i >= s.len || s[i] != b'\n')) {
+                last = i
+                break
+            }
+            i -= 1
+        }
+        if last >= s.len {
+            st.col = 0
+        } else {
+            st.col = utf8Cols(s[last..s.len])
+        }
+    } else {
+        st.col += utf8Cols(s)
+    }
+}
+
+func measureItem(ops: DocOp[], src: Str, statics: Str[], start: usize, end: usize): i32 {
+    let width: i32 = 0
+    let i = start
+    while i < end && i < ops.len {
+        const op = ops[i]
+        switch op.kind {
+            .HardLine,
+            .EmptyLine,
+            .LineSuffixBegin,
+            .FillBegin,
+            .FillEnd => {
+                return -1
+            }
+            .GroupBegin => {
+                if op.flags == GROUP_ALWAYS_BREAK {
+                    return -1
+                }
+            }
+            .SrcText => {
+                const s = src[op.a.toUsize()..op.a.toUsize() + op.b.toUsize()]
+                if containsNewline(s) {
+                    return -1
+                }
+                width += statWidth(s)
+            }
+            .StaticText => {
+                if op.a.toUsize() < statics.len {
+                    width += statWidth(statics[op.a.toUsize()])
+                }
+            }
+            .Space,
+            .SoftLineOrSpace,
+            .FillSep => {
+                width += 1
+            }
+            _ => {
+            }
+        }
+        i += 1
+    }
+    return width
+}
+
+func printFillItem(
+    inout out: StrBuf,
+    inout st: PrintState,
+    cfg: FmtConfig,
+    start: usize,
+    end: usize,
+    first: bool,
+    fillWidth: i32
+) uses { Alloc.Heap } {
+    if start >= end {
+        return
+    }
+    const firstKind = st.ops[start].kind
+    const startsWithBreak = firstKind == .HardLine || firstKind == .EmptyLine
+    if !first && !startsWithBreak {
+        const w = measureItem(st.ops, st.src, st.statics, start, end)
+        if w >= 0 && st.col.toI32() + 1 + w <= fillWidth {
+            out.writeBytes(" ")
+            st.col += 1
+        } else {
+            emitNewline(inout out, inout st, cfg)
+            emitIndent(inout out, inout st, cfg, 0)
+        }
+    }
+    st.modeStack.push(0)
+    printRange(inout out, inout st, cfg, start, end)
+    const _ = st.modeStack.pop()
+}
+
+// Bin-packs fill items against `fillWidth`; source-derived HardLine ops are
+// honoured as-is, so the Kor preset keeps the original line layout.
+func printFill(inout out: StrBuf, inout st: PrintState, cfg: FmtConfig, begin: usize, end: usize) uses { Alloc.Heap } {
+    const budget = st.ops[begin].a
+    const fillWidth: i32 = if budget == 0 {
+        cfg.lineWidth.toI32()
+    } else {
+        budget.toI32()
+    }
+    let depth: u32 = 0
+    let itemStart = begin + 1
+    let first = true
+    let i = begin + 1
+    while i < end && i < st.ops.len {
+        const k = st.ops[i].kind
+        if k == .GroupBegin || k == .IfBreakBegin || k == .LineSuffixBegin || k == .FillBegin {
+            depth += 1
+        } else if k == .GroupEnd || k == .IfBreakEnd || k == .LineSuffixEnd || k == .FillEnd {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if k == .FillSep && depth == 0 {
+            printFillItem(inout out, inout st, cfg, itemStart, i, first, fillWidth)
+            first = false
+            itemStart = i + 1
+        }
+        i += 1
+    }
+    printFillItem(inout out, inout st, cfg, itemStart, end, first, fillWidth)
+}
+
+export func printRange(
+    inout out: StrBuf,
+    inout st: PrintState,
+    cfg: FmtConfig,
+    start: usize,
+    end: usize
+) uses { Alloc.Heap } {
+    let i = start
+    while i < end && i < st.ops.len {
+        const op = st.ops[i]
+        switch op.kind {
+            .GroupBegin => {
+                const gEnd = matchEnd(st.ops, i, .GroupBegin, .GroupEnd)
+                const budget: i32 = if op.a == 0 {
+                    cfg.lineWidth.toI32()
+                } else {
+                    op.a.toI32()
+                }
+                let sawSuffix = false
+                const flat = op.flags != GROUP_ALWAYS_BREAK && fits(
+                    st.ops,
+                    st.src,
+                    st.statics,
+                    i + 1,
+                    gEnd,
+                    budget - st.col.toI32(),
+                    inout sawSuffix
+                )
+                const mode: u8 = if flat && !(sawSuffix && op.a != 0x3FFFFFFF) {
+                    0
+                } else {
+                    1
+                }
+                st.modeStack.push(mode)
+            }
+            .GroupEnd => {
+                if !st.modeStack.isEmpty() {
+                    const _ = st.modeStack.pop()
+                }
+            }
+            .IfBreakBegin => {
+                const flatIdx = matchEnd(st.ops, i, .IfBreakBegin, .IfBreakFlat)
+                const endIdx = matchEnd(st.ops, flatIdx, .IfBreakFlat, .IfBreakEnd)
+                if st.currentMode() == 0 {
+                    if flatIdx + 1 < endIdx {
+                        printRange(inout out, inout st, cfg, flatIdx + 1, endIdx)
+                    }
+                } else {
+                    if i + 1 < flatIdx {
+                        printRange(inout out, inout st, cfg, i + 1, flatIdx)
+                    }
+                }
+                i = endIdx + 1
+                continue
+            }
+            .LineSuffixBegin => {
+                const suffixEnd = matchEnd(st.ops, i, .LineSuffixBegin, .LineSuffixEnd)
+                st.suffixStarts.push((i + 1).toU32())
+                st.suffixEnds.push(suffixEnd.toU32())
+                st.suffixModes.push(st.currentMode())
+                i = suffixEnd + 1
+                continue
+            }
+            .FillBegin => {
+                const fillEnd = matchEnd(st.ops, i, .FillBegin, .FillEnd)
+                printFill(inout out, inout st, cfg, i, fillEnd)
+                i = fillEnd + 1
+                continue
+            }
+            .IndentBegin => {
+                st.indentStack.push(st.indent)
+                st.indent += cfg.indentWidth
+            }
+            .IndentEnd => {
+                if !st.indentStack.isEmpty() {
+                    const n = st.indentStack.len() - 1
+                    st.indent = st.indentStack.asSlice()[n]
+                    st.indentStack.truncate(n)
+                }
+            }
+            .AlignBegin => {
+                st.alignStack.push(st.align)
+                st.align += op.a
+            }
+            .AlignEnd => {
+                if !st.alignStack.isEmpty() {
+                    const n = st.alignStack.len() - 1
+                    st.align = st.alignStack.asSlice()[n]
+                    st.alignStack.truncate(n)
+                }
+            }
+            .HardLine => {
+                emitNewline(inout out, inout st, cfg)
+                emitIndent(inout out, inout st, cfg, 0)
+            }
+            .EmptyLine => {
+                emitEmptyLine(inout out, inout st, cfg)
+                emitIndent(inout out, inout st, cfg, 0)
+            }
+            .SoftLine => {
+                if st.currentMode() == 1 {
+                    emitNewline(inout out, inout st, cfg)
+                    emitIndent(inout out, inout st, cfg, st.align)
+                }
+            }
+            .SoftLineOrSpace => {
+                if st.currentMode() == 1 {
+                    emitNewline(inout out, inout st, cfg)
+                    emitIndent(inout out, inout st, cfg, st.align)
+                } else {
+                    out.writeBytes(" ")
+                    st.col += 1
+                }
+            }
+            .Space => {
+                out.writeBytes(" ")
+                st.col += 1
+            }
+            .StaticText => {
+                if op.a.toUsize() < st.statics.len {
+                    const s = st.statics[op.a.toUsize()]
+                    emitTextBytes(inout out, inout st, s)
+                }
+            }
+            .SrcText => {
+                const s0 = op.a.toUsize()
+                const s1 = s0 + op.b.toUsize()
+                if s1 <= st.src.len && s0 <= s1 {
+                    const s = st.src[s0..s1]
+                    if containsNewline(s) {
+                        flushSuffixes(inout out, inout st, cfg)
+                    }
+                    emitTextBytes(inout out, inout st, s)
+                }
+            }
+            _ => {
+            }
+        }
+        i += 1
+    }
+}
+
+export func printDoc(inout out: StrBuf, src: Str, doc: DocBuilder, cfg: FmtConfig) uses { Alloc.Heap } {
+    let st = PrintState.new(src, doc.ops.asSlice(), doc.statics.asSlice())
+    defer {
+        (move st).free()
+    }
+    printRange(inout out, inout st, cfg, 0, st.ops.len)
+    emitNewline(inout out, inout st, cfg)
+}

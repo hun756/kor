@@ -1,0 +1,273 @@
+module fmt.comments
+
+import std.list { List }
+import std.str { Str, startsWith, trim }
+import syntax.kind { TokKind, Token }
+import fmt.ir { DocBuilder }
+
+// Single pre-pass over the lossless CST token stream that attaches every
+// comment to its nearest neighbour in one of three slots: Leading (own line
+// before the node), Trailing (same line after the node, buffered as a line
+// suffix), or Dangling (inside an empty block). `// korfmt: off` ... `on`
+// regions are recorded as verbatim source spans.
+
+export meta const SLOT_NONE: u8 = 255
+export meta const SLOT_LEADING: u8 = 0
+export meta const SLOT_TRAILING: u8 = 1
+export meta const SLOT_DANGLING: u8 = 2
+
+export class CommentMap {
+    export slotByTok: List<u8>
+    export anchorByTok: List<u32>
+    export blankByTok: List<u32>
+    export offStarts: List<u32>
+    export offEnds: List<u32>
+    export commentCount: u32
+
+    export move func free() {
+        (move this.slotByTok).free()
+        (move this.anchorByTok).free()
+        (move this.blankByTok).free()
+        (move this.offStarts).free()
+        (move this.offEnds).free()
+        consume(move this)
+    }
+}
+
+export func tokText(src: Str, t: Token): Str => src[t.start..t.start + t.len]
+
+export func isComment(k: TokKind): bool => k == .LineComment || k == .DocComment || k == .BlockComment
+
+func countBreaks(s: Str): u32 {
+    let n: u32 = 0
+    let i: usize = 0
+    while i < s.len {
+        if s[i] == b'\n' {
+            n += 1
+        } else if s[i] == b'\r' && (i + 1 >= s.len || s[i + 1] != b'\n') {
+            n += 1
+        }
+        i += 1
+    }
+    return n
+}
+
+export func isFmtOff(s: Str): bool => startsWith(trim(s), "// korfmt: off")
+
+export func isFmtOn(s: Str): bool => startsWith(trim(s), "// korfmt: on")
+
+export func lineStart(src: Str, pos: usize): usize {
+    if pos > src.len {
+        return src.len
+    }
+    let i = pos
+    while i > 0 {
+        if src[i - 1] == b'\n' {
+            return i
+        }
+        i -= 1
+    }
+    return 0
+}
+
+export func lineEnd(src: Str, pos: usize): usize {
+    if pos > src.len {
+        return src.len
+    }
+    let i = pos
+    while i < src.len {
+        if src[i] == b'\n' || src[i] == b'\r' {
+            return i
+        }
+        i += 1
+    }
+    return src.len
+}
+
+// Computes the nearest non-trivia neighbour and the number of line breaks
+// preceding each token in one linear sweep, then classifies every comment.
+export func collectComments(src: Str, toks: Token[]): CommentMap uses { Alloc.Heap } {
+    let slot = List<u8>.withCapacity(toks.len)
+    let anchor = List<u32>.withCapacity(toks.len)
+    let blank = List<u32>.withCapacity(toks.len)
+    let offStarts = List<u32>.new()
+    let offEnds = List<u32>.new()
+    for i in 0..toks.len {
+        slot.push(SLOT_NONE)
+        anchor.push(0xFFFFFFFF)
+        blank.push(0)
+    }
+
+    let prevTok = List<u32>.withCapacity(toks.len)
+    let nextTok = List<u32>.withCapacity(toks.len)
+    let nlBefore = List<u32>.withCapacity(toks.len)
+    for i in 0..toks.len {
+        nextTok.push(0xFFFFFFFF)
+    }
+    let lastNonTrivia: u32 = 0xFFFFFFFF
+    let nlRun: u32 = 0
+    let i: usize = 0
+    while i < toks.len {
+        const k = toks[i].kind
+        if k == .Newline {
+            nlRun += countBreaks(tokText(src, toks[i]))
+        }
+        prevTok.push(lastNonTrivia)
+        nlBefore.push(nlRun)
+        if k != .Whitespace && k != .Newline {
+            blank.set(i, if nlRun >= 2 {
+                    1
+                } else {
+                    0
+                })
+            lastNonTrivia = i.toU32()
+            nlRun = 0
+        }
+        i += 1
+    }
+    let nextNonTrivia: u32 = 0xFFFFFFFF
+    let j: usize = toks.len
+    while j > 0 {
+        j -= 1
+        const k = toks[j].kind
+        if k == .Whitespace || k == .Newline {
+            nextTok.set(j, nextNonTrivia)
+            continue
+        }
+        nextTok.set(j, nextNonTrivia)
+        nextNonTrivia = j.toU32()
+    }
+
+    let activeOff: u32 = 0xFFFFFFFF
+    let commentCount: u32 = 0
+    for t in 0..toks.len {
+        const k = toks[t].kind
+        if !isComment(k) {
+            continue
+        }
+        const text = tokText(src, toks[t])
+        if activeOff != 0xFFFFFFFF {
+            if isFmtOn(text) {
+                const _ = offEnds.push(t.toU32())
+                activeOff = 0xFFFFFFFF
+            }
+            continue
+        }
+        if isFmtOff(text) {
+            activeOff = t.toU32()
+            const _ = offStarts.push(t.toU32())
+            continue
+        }
+        commentCount += 1
+        const p = prevTok.asSlice()[t]
+        const n = nextTok.asSlice()[t]
+        const before = nlBefore.asSlice()[t]
+        const after = if n != 0xFFFFFFFF {
+            nlBefore.asSlice()[n.toUsize()]
+        } else {
+            0
+        }
+        const pText: Str = if p != 0xFFFFFFFF {
+            tokText(src, toks[p.toUsize()])
+        } else {
+            ""
+        }
+        const nText: Str = if n != 0xFFFFFFFF {
+            tokText(src, toks[n.toUsize()])
+        } else {
+            ""
+        }
+        let s: u8 = SLOT_TRAILING
+        let a: u32 = p
+        if (pText == "{" || nText == "}") && (before > 0 || p == 0xFFFFFFFF) {
+            s = SLOT_DANGLING
+            a = if pText == "{" {
+                p
+            } else {
+                n
+            }
+        } else if before > 0 || p == 0xFFFFFFFF {
+            s = SLOT_LEADING
+            a = n
+        }
+        const _ = slot.set(t, s)
+        const _ = anchor.set(t, a)
+    }
+    if activeOff != 0xFFFFFFFF {
+        const _ = offEnds.push(toks.len.toU32())
+    }
+    (move prevTok).free()
+    (move nextTok).free()
+    (move nlBefore).free()
+    return CommentMap {
+        slotByTok: move slot,
+        anchorByTok: move anchor,
+        blankByTok: move blank,
+        offStarts: move offStarts,
+        offEnds: move offEnds,
+        commentCount: commentCount
+    }
+}
+
+export func slotOf(map: CommentMap, tokIdx: usize): u8 {
+    if tokIdx >= map.slotByTok.len() {
+        return SLOT_NONE
+    }
+    return map.slotByTok.asSlice()[tokIdx]
+}
+
+export func blankBefore(map: CommentMap, tokIdx: usize): u32 {
+    if tokIdx >= map.blankByTok.len() {
+        return 0
+    }
+    return map.blankByTok.asSlice()[tokIdx]
+}
+
+export func anchorOf(map: CommentMap, tokIdx: usize): u32 {
+    if tokIdx >= map.anchorByTok.len() {
+        return 0xFFFFFFFF
+    }
+    return map.anchorByTok.asSlice()[tokIdx]
+}
+
+// Trailing comments are buffered as line suffixes so a following `else` or
+// `catch` can never swallow them into the preceding line.
+export func emitTrailing(inout doc: DocBuilder, src: Str, toks: Token[], tokIdx: usize) uses { Alloc.Heap } {
+    const t = toks[tokIdx]
+    doc.lineSuffixBegin()
+    doc.space()
+    doc.srcSpan(t.start, t.len)
+    doc.lineSuffixEnd()
+}
+
+export func emitLeading(
+    inout doc: DocBuilder,
+    src: Str,
+    toks: Token[],
+    map: CommentMap,
+    tokIdx: usize,
+    allowBlank: bool
+) uses { Alloc.Heap } {
+    if doc.ops.isEmpty() {
+        doc.srcSpan(toks[tokIdx].start, toks[tokIdx].len)
+        return
+    }
+    if allowBlank && blankBefore(map, tokIdx) > 0 {
+        doc.emptyLine()
+    } else {
+        doc.hardLine()
+    }
+    doc.srcSpan(toks[tokIdx].start, toks[tokIdx].len)
+}
+
+// Finds the `korfmt: on` index paired with an `off` comment, or toks.len.
+export func offEndFor(map: CommentMap, offTok: u32, toksLen: usize): u32 {
+    const starts = map.offStarts.asSlice()
+    const ends = map.offEnds.asSlice()
+    for i in 0..starts.len {
+        if starts[i] == offTok && i < ends.len {
+            return ends[i]
+        }
+    }
+    return toksLen.toU32()
+}

@@ -53,7 +53,7 @@ workspace "kor1" {
         ceilings = ["-Io", "-Fs"]
     }
     layer fmt {
-        modules = ["fmt.format"]
+        modules = ["fmt.config", "fmt.ir", "fmt.printer", "fmt.comments", "fmt.lower", "fmt.format"]
         allow = ["std", "syntax"]
         ceilings = ["-Io", "-Fs"]
     }
