@@ -39,6 +39,13 @@ impl Parser<'_> {
         self.builder.finish_node();
     }
 
+    fn meta_for_statement(&mut self) {
+        self.builder.start_node(SyntaxKind::ExprStmt.into());
+        self.parse_meta_for();
+        self.finish_statement();
+        self.builder.finish_node();
+    }
+
     pub(super) fn parse_block(&mut self) {
         self.builder.start_node(SyntaxKind::Block.into());
         let saved = self.stop_at_newline;
@@ -64,6 +71,9 @@ impl Parser<'_> {
             SyntaxKind::Ident if self.at_hold_statement(0) => self.hold_statement(),
             SyntaxKind::Ident if self.at_release_statement(0) => self.release_statement(),
             SyntaxKind::Meta if self.at_meta_assert(0) => self.meta_assert_decl(),
+            SyntaxKind::Meta if self.peek_significant(1) == Some(SyntaxKind::For) => {
+                self.meta_for_statement()
+            }
             SyntaxKind::Meta => self.meta_const_decl(),
             SyntaxKind::Return => self.return_statement(),
             SyntaxKind::Guard => self.guard_statement(),
