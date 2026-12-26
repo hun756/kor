@@ -201,6 +201,11 @@ pub(crate) fn format_type_ref(engine: &WorkspaceEngine, ty: &TypeRefSummary) -> 
             kor_hir::ArrayLenSummary::Expr { text, .. } => output.push_str(&format!("[{text}]")),
         }
     }
+    if let Some(methods) = &ty.projected_methods {
+        output.push_str(".{");
+        output.push_str(&methods.join(", "));
+        output.push('}');
+    }
     let _ = engine;
     output
 }

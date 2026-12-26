@@ -260,3 +260,22 @@ fn rfc0017_realms_and_func_ceiling_lower_into_item_tree() {
     assert_eq!(hir_func.name, tree.functions[0].name);
     assert_eq!(hir_func.realm, tree.functions[0].realm);
 }
+
+#[test]
+fn rfc0017_projected_capability_slices_lower_into_type_summaries() {
+    let (tree, _, _) = lower(
+        "export interface Store {\n    in func len(): i32\n    inout func read(x: i32): i32\n}\nexport func readOnly(inout s: Store.{read}): i32 => s.read(42)\nexport func sized(inout s: Store.{read, len}): i32 => s.len()\n",
+    );
+    assert_eq!(tree.functions.len(), 2);
+    assert_eq!(tree.functions[0].params[0].ty.name, "Store");
+    assert_eq!(
+        tree.functions[0].params[0].ty.projected_methods.as_deref(),
+        Some(&["read".to_string()][..])
+    );
+    assert_eq!(
+        tree.functions[1].params[0].ty.projected_methods.as_deref(),
+        Some(&["read".to_string(), "len".to_string()][..])
+    );
+    let (other, _, _) = lower("export func plain(inout s: Store): i32 => s.read(42)\n");
+    assert_eq!(other.functions[0].params[0].ty.projected_methods, None);
+}

@@ -166,6 +166,7 @@ impl HirLowerer<'_> {
                 .then_some(false),
             array_len,
             tuple,
+            projected_methods: projected_slice_methods(ty),
         }
     }
 
@@ -252,6 +253,7 @@ pub(super) fn type_ref_summary(ty: Option<&ast::TypeRef>) -> TypeRefSummary {
             array_len: None,
             tuple: None,
             refinement: None,
+            projected_methods: None,
         };
     };
     let has_tuple = ty.tuple_type().is_some();
@@ -308,7 +310,28 @@ pub(super) fn type_ref_summary(ty: Option<&ast::TypeRef>) -> TypeRefSummary {
                 .map(|inner| type_ref_summary(Some(&inner)))
                 .collect()
         }),
+        projected_methods: projected_slice_methods(ty),
     }
+}
+
+/// Reads the optional RFC-0017 `Interface.{m1, m2}` projection from a type
+/// reference's `ConstraintExpr` CST envelope.
+fn projected_slice_methods(ty: &ast::TypeRef) -> Option<Vec<String>> {
+    let slice = ty.syntax().children().find(|node| {
+        node.kind() == SyntaxKind::ConstraintExpr
+            && node
+                .children_with_tokens()
+                .any(|element| element.kind() == SyntaxKind::Dot)
+    })?;
+    let expr = ast::ConstraintExpr::cast(slice)?;
+    let methods = expr
+        .constraint_atoms()
+        .filter_map(|atom| {
+            atom.qual_ident()
+                .map(|path| path.syntax().text().to_string().trim().to_string())
+        })
+        .collect::<Vec<_>>();
+    (!methods.is_empty()).then_some(methods)
 }
 
 fn summary_array_len(ty: &ast::TypeRef) -> Option<ArrayLenSummary> {
