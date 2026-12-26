@@ -1530,3 +1530,38 @@ fn rfc0017_realm_cycles_and_unknown_names_report_cleanly() {
     let (_, diagnostics) = check("export realm A = allow { NotAnEffect }\n");
     assert!(has_code(&diagnostics, DiagCode::InvalidEffectOrProperty));
 }
+
+#[test]
+fn rfc0017_projected_capability_slices_enforce_pola() {
+    let base = "export interface Store {\n    in func len(): i32\n    inout func read(x: i32): i32\n    inout func write(x: i32): i32\n}\nexport struct MemStore : Store {\n    export val: i32\n    export in func len(): i32 => 1\n    export inout func read(x: i32): i32 => this.val + x\n    export inout func write(x: i32): i32 { this.val = x\n        return x }\n}\n";
+    let (_, diagnostics) = check(&format!(
+        "{base}export func readOnly(inout s: Store.{{read}}): i32 => s.read(42)\nexport func main(): i32 {{ let m = MemStore {{ val: 0 }}\n    return readOnly(inout m) }}\n"
+    ));
+    assert!(!diagnostics.has_errors(), "{:?}", codes(&diagnostics));
+
+    let (_, diagnostics) = check(&format!(
+        "{base}export func badWrite(inout s: Store.{{read}}): i32 => s.write(1)\n"
+    ));
+    assert!(has_code(&diagnostics, DiagCode::UnsatisfiedGenericBound));
+    assert!(
+        diagnostics
+            .items()
+            .iter()
+            .any(|d| d.message.contains("write") && d.message.contains("Store.{read}")),
+        "{:?}",
+        diagnostics.items()
+    );
+
+    let (_, diagnostics) = check(&format!(
+        "{base}export func badSlice(inout s: Store.{{nope}}): i32 => s.read(42)\n"
+    ));
+    assert!(has_code(&diagnostics, DiagCode::InterfaceMethodMissing));
+    assert!(
+        diagnostics
+            .items()
+            .iter()
+            .any(|d| d.message.contains("nope") && d.message.contains("Store.{nope}")),
+        "{:?}",
+        diagnostics.items()
+    );
+}

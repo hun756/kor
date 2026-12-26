@@ -265,6 +265,53 @@ impl Checker<'_> {
         }
     }
 
+    /// RFC-0017 Phase 2: validates every `Interface.{m1, ...}` projection on
+    /// function and method parameter types against the declared interface.
+    pub(crate) fn check_projected_slices(&mut self, item_tree: &ItemTree) {
+        let mut signatures = Vec::new();
+        for function in &item_tree.functions {
+            signatures.push((function.span, function.params.as_slice()));
+        }
+        for decl in &item_tree.types {
+            for method in &decl.methods {
+                signatures.push((method.span, method.params.as_slice()));
+            }
+        }
+        for (span, params) in signatures {
+            for param in params {
+                let Some(methods) = &param.ty.projected_methods else {
+                    continue;
+                };
+                let interface_name = param.ty.name.trim();
+                let interface_sym = self.interner.intern(interface_name);
+                let Some(interface) = self.interfaces.get(&interface_sym).cloned() else {
+                    self.error(
+                        DiagCode::UndefinedSymbol,
+                        span,
+                        format!(
+                            "unknown interface `{interface_name}` in projected capability slice"
+                        ),
+                    );
+                    continue;
+                };
+                for method in methods {
+                    let method_sym = self.interner.intern(method.trim());
+                    if interface.method(method_sym).is_none() {
+                        self.error(
+                            DiagCode::InterfaceMethodMissing,
+                            span,
+                            format!(
+                                "method `{}` is not declared by interface `{interface_name}` in projected capability slice `{interface_name}.{{{}}}`",
+                                method.trim(),
+                                methods.join(", ")
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// Checks `concrete` against every interface listed in `bounds`.
     pub(crate) fn check_bounds(&mut self, concrete: &Ty, bounds: &[SymId], span: TextSpan) {
         if matches!(concrete, Ty::Error) {

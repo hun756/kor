@@ -550,7 +550,39 @@ impl Checker<'_> {
         {
             return ty;
         }
-        if let Ty::TypeParam { bounds, .. } = &receiver_ty {
+        if let Ty::TypeParam {
+            bounds,
+            allowed_methods,
+            ..
+        } = &receiver_ty
+        {
+            // RFC-0017 Phase 2 POLA: only methods named in the projected
+            // capability slice may be invoked on this parameter.
+            let denied_slice = if !allowed_methods.is_empty() && !allowed_methods.contains(&method)
+            {
+                let interface = bounds
+                    .first()
+                    .map(|bound| self.resolve(*bound))
+                    .unwrap_or_default();
+                let methods = allowed_methods
+                    .iter()
+                    .map(|name| self.resolve(*name))
+                    .collect::<Vec<_>>();
+                Some(format!("{interface}.{{{}}}", methods.join(", ")))
+            } else {
+                None
+            };
+            if let Some(slice) = denied_slice {
+                self.error(
+                    DiagCode::UnsatisfiedGenericBound,
+                    span,
+                    format!(
+                        "method `{}` is not in projected capability slice `{slice}`",
+                        self.resolve(method)
+                    ),
+                );
+                return Ty::Error;
+            }
             let bounds = bounds.clone();
             for bound in &bounds {
                 if let Some(interface) = self.interfaces.get(bound).cloned()

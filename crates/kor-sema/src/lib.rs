@@ -327,6 +327,7 @@ pub fn check_module_with_imports(
     checker.check_struct_fields();
     checker.check_forwards(item_tree);
     checker.check_conformances(item_tree);
+    checker.check_projected_slices(item_tree);
     let function_snapshot = hir
         .functions
         .iter()
@@ -864,6 +865,7 @@ impl Checker<'_> {
                             index,
                             name: *name,
                             bounds: bounds.clone(),
+                            allowed_methods: Vec::new(),
                         }),
                     );
                 }
@@ -1372,6 +1374,7 @@ fn function_info(
                         index,
                         name: param.name,
                         bounds: param.bounds.clone(),
+                        allowed_methods: Vec::new(),
                     }),
                 );
             }
@@ -1393,12 +1396,38 @@ fn function_info(
         .iter()
         .map(|param| table::ty_from_summary(ctx, Some(&param.ty), &bindings))
         .collect::<Vec<_>>();
+    // RFC-0017 Phase 2: a projected capability slice `I.{m1, m2}` behaves as
+    // an implicit type parameter bounded by `I`, so call sites specialize it
+    // monomorphically to the concrete implementor (no vtable or thunk).
+    let mut projected_index = generic_params.len();
     for (ty, param) in params.iter_mut().zip(&function.params) {
-        if param.mode == ParamMode::Inout
-            && let Ty::Slice { mutable, .. } = ty
-        {
-            *mutable = true;
-        }
+        let Some(methods) = &param.ty.projected_methods else {
+            if param.mode == ParamMode::Inout
+                && let Ty::Slice { mutable, .. } = ty
+            {
+                *mutable = true;
+            }
+            continue;
+        };
+        let index = u32::try_from(projected_index).unwrap_or(u32::MAX);
+        let interface = ctx.interner.intern(param.ty.name.trim());
+        let synthetic = format!("$capslice_{projected_index}");
+        let name = ctx.interner.intern(&synthetic);
+        let allowed_methods = methods
+            .iter()
+            .map(|method| ctx.interner.intern(method.trim()))
+            .collect::<Vec<_>>();
+        *ty = Ty::TypeParam {
+            index,
+            name,
+            bounds: vec![interface],
+            allowed_methods,
+        };
+        generic_params.push(GenericParamInfo::Type {
+            name,
+            bounds: vec![interface],
+        });
+        projected_index += 1;
     }
     FunctionInfo {
         is_raw: function.is_raw,

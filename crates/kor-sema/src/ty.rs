@@ -299,6 +299,9 @@ pub enum Ty {
         index: u32,
         name: SymId,
         bounds: Vec<InterfaceKey>,
+        /// RFC-0017 Phase 2 projected capability slice methods, empty for an
+        /// ordinary generic type parameter.
+        allowed_methods: Vec<SymId>,
     },
     GenericApp {
         base: TypeId,
