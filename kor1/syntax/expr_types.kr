@@ -102,6 +102,21 @@ export func skipTypeSpanLookahead(src: Str, toks: Token[], inout p: usize) uses 
             p = nx + 1
             continue
         }
+        let sliceBrace = nx + 1
+        skipTrivia(toks, inout sliceBrace)
+        if tokIs(src, toks, nx, ".") && sliceBrace < toks.len && tokIs(src, toks, sliceBrace, "{") {
+            let d: i32 = 1
+            p = sliceBrace + 1
+            while p < toks.len && d > 0 {
+                if tokIs(src, toks, p, "{") {
+                    d += 1
+                } else if tokIs(src, toks, p, "}") {
+                    d -= 1
+                }
+                p += 1
+            }
+            continue
+        }
         break
     }
 }
@@ -226,6 +241,59 @@ func parseFnParams(
         parseTypeRefImpl(src, toks, inout pos, inout b, hook)
         b.finishNode(pos)
     }
+}
+
+// RFC-0017 Phase 2: `Interface.{m1, m2, ...}` capability projection on a type
+// reference. Wraps the slice in the existing ConstraintExpr envelope and each
+// method name in ConstraintAtom; no grammar/AST regeneration is needed.
+func parseProjectedSliceOpt(src: Str, toks: Token[], inout pos: usize, inout b: TreeBuilder) uses { Alloc.Heap } {
+    let dot = pos
+    skipTrivia(toks, inout dot)
+    if dot >= toks.len || !tokIs(src, toks, dot, ".") {
+        return
+    }
+    let brace = dot + 1
+    skipTrivia(toks, inout brace)
+    if brace >= toks.len || !tokIs(src, toks, brace, "{") {
+        return
+    }
+    const start = dot
+    const _ce = b.startNode(NodeKind.ConstraintExpr, start)
+    pos = brace + 1
+    loop {
+        skipTrivia(toks, inout pos)
+        if pos >= toks.len || tokIs(src, toks, pos, "}") {
+            break
+        }
+        if tokIs(src, toks, pos, ",") {
+            pos += 1
+            continue
+        }
+        const atomStart = pos
+        const _ca = b.startNode(NodeKind.ConstraintAtom, atomStart)
+        if pos < toks.len && (toks[pos].kind == .Ident || toks[pos].kind == .Keyword) {
+            pos += 1
+        } else {
+            b.errorCount += 1
+        }
+        b.finishNode(pos)
+        if pos == atomStart {
+            pos += 1
+        }
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && tokIs(src, toks, pos, ",") {
+            pos += 1
+        } else if pos < toks.len && !tokIs(src, toks, pos, "}") {
+            break
+        }
+    }
+    skipTrivia(toks, inout pos)
+    if pos < toks.len && tokIs(src, toks, pos, "}") {
+        pos += 1
+    } else {
+        b.errorCount += 1
+    }
+    b.finishNode(pos)
 }
 
 export func parseTypeRefImpl(
@@ -547,6 +615,10 @@ export func parseTypeRefImpl(
         }
         b.finishNode(pos)
     }
+    // RFC-0017 Phase 2: optional `Interface.{m1, m2, ...}` projected capability
+    // slice. Reuses ConstraintExpr/ConstraintAtom CST nodes so the grammar and
+    // generated AST stay untouched, while every token stays lossless.
+    parseProjectedSliceOpt(src, toks, inout pos, inout b)
     // suffixes: [N], [], ?, ro*, *
     loop {
         let next = pos
