@@ -11,7 +11,7 @@
 // changes nothing here: every top-level function becomes a module lambda.
 module kir.lower
 
-import std.str { StrBuf }
+import std.str { StrBuf, strEq }
 import std.list { List, SmallList }
 import std.interner { Interner }
 import syntax.kind { NO_NODE }
@@ -25,7 +25,8 @@ import kir.ctx_eval {
     RS_VALUE,
     boolOf,
     cloEnvTyOf,
-    cloLambdaOf
+    cloLambdaOf,
+    scalarOf
 }
 import kir.ctx {
     LCtx,
@@ -40,10 +41,11 @@ import kir.ctx_lookup {
     setCloLambda,
     setItemPlan,
     setItemRet,
+    u8Of,
     voidOf
 }
 import kir.mono { NONE_MONO }
-import kir.emit { addLambda, addLambdaHinted, internPtr }
+import kir.emit { addLambda, addLambdaHinted, internPtr, internSlice }
 import kir.emit_inst { allocVal, endRegion }
 import kir.emit_ops { beginRegion }
 import kir.emit_flow { internFnSig, internResult }
@@ -62,7 +64,23 @@ import kir.tymap {
     valueTyKir
 }
 import kir.tymap_generics { itemTyKir }
-import kir.types { KCC_C, KirModule }
+import kir.types {
+    KCC_C,
+    KTY_BOOL,
+    KTY_F32,
+    KTY_F64,
+    KTY_I8,
+    KTY_I16,
+    KTY_I32,
+    KTY_I64,
+    KTY_ISIZE,
+    KTY_U8,
+    KTY_U16,
+    KTY_U32,
+    KTY_U64,
+    KTY_USIZE,
+    KirModule
+}
 
 export meta const PROFILE_NATIVE: u32 = 1
 
@@ -194,7 +212,7 @@ export func registerModuleSignatures(
 // The three container kinds that can own a lowerable method. An interface or enum
 // member has no receiver storage to name, and `plan.rs:37-46` resolves the owner
 // through `typed.types`, which only holds struct/class/linear class.
-func isOwnerKind(k: HirItemKind): bool => k == HirItemKind.Struct || k == HirItemKind.Class || k == HirItemKind.LinearClass || k == HirItemKind.ViewStruct || k == HirItemKind.Enum
+func isOwnerKind(k: HirItemKind): bool => k == HirItemKind.Struct || k == HirItemKind.Class || k == HirItemKind.LinearClass || k == HirItemKind.ViewStruct || k == HirItemKind.Enum || k == HirItemKind.Extend || k == HirItemKind.TypeAlias
 
 func registerItemMethod(
     inout m: KirModule,
@@ -234,7 +252,8 @@ func registerItemMethod(
         inout c,
         itemIdx,
         nameSym,
-        it.ownerItemIdx
+        it.ownerItemIdx,
+        inout interner
     )
     if li == NO_VAL {
         return
@@ -350,7 +369,7 @@ func registerItemFunction(
         NO_ITEM,
         it.nameSym
     )
-    const li = declareItemSignature(inout m, inout c, itemIdx, nameSym, NO_ITEM)
+    const li = declareItemSignature(inout m, inout c, itemIdx, nameSym, NO_ITEM, inout interner)
     if li == NO_VAL {
         return
     }
@@ -801,7 +820,8 @@ func declareItemSignature(
     inout c: LCtx,
     itemIdx: u32,
     nameSym: u32,
-    ownerItem: u32
+    ownerItem: u32,
+    inout interner: Interner
 ): u32 uses { Alloc.Heap } {
     const idx = itemIdx.toUsize()
     const it = c.module.items[idx]
@@ -847,12 +867,51 @@ func declareItemSignature(
     }
     let thisTy = NO_TY
     if ownerItem != NO_ITEM && !it.isStatic {
-        const ownerStruct = itemTyKir(inout m, inout c, ownerItem)
+        let ownerStruct = itemTyKir(inout m, inout c, ownerItem)
+        if ownerStruct == NO_TY && ownerItem.toUsize() < c.module.items.len {
+            const oit = c.module.items[ownerItem.toUsize()]
+            if oit.kind == HirItemKind.Extend {
+                const ename = interner.resolve(oit.nameSym)
+                if strEq(ename, "u64") {
+                    ownerStruct = scalarOf(c, KTY_U64)
+                } else if strEq(ename, "u32") {
+                    ownerStruct = scalarOf(c, KTY_U32)
+                } else if strEq(ename, "i32") {
+                    ownerStruct = scalarOf(c, KTY_I32)
+                } else if strEq(ename, "i64") {
+                    ownerStruct = scalarOf(c, KTY_I64)
+                } else if strEq(ename, "usize") {
+                    ownerStruct = scalarOf(c, KTY_USIZE)
+                } else if strEq(ename, "isize") {
+                    ownerStruct = scalarOf(c, KTY_ISIZE)
+                } else if strEq(ename, "u8") {
+                    ownerStruct = scalarOf(c, KTY_U8)
+                } else if strEq(ename, "u16") {
+                    ownerStruct = scalarOf(c, KTY_U16)
+                } else if strEq(ename, "i8") {
+                    ownerStruct = scalarOf(c, KTY_I8)
+                } else if strEq(ename, "i16") {
+                    ownerStruct = scalarOf(c, KTY_I16)
+                } else if strEq(ename, "bool") {
+                    ownerStruct = scalarOf(c, KTY_BOOL)
+                } else if strEq(ename, "f32") {
+                    ownerStruct = scalarOf(c, KTY_F32)
+                } else if strEq(ename, "f64") {
+                    ownerStruct = scalarOf(c, KTY_F64)
+                } else if strEq(ename, "Str") || strEq(ename, "str") {
+                    ownerStruct = internSlice(inout m, u8Of(c), false)
+                }
+            }
+        }
         if ownerStruct == NO_TY {
             return NO_VAL
         }
         // plan.rs:250-254: `in` borrows, everything else is exclusive.
-        thisTy = internPtr(inout m, ownerStruct, it.recvMode != .In)
+        let recvMut = it.recvMode != .In
+        if ownerItem.toUsize() < c.module.items.len && (c.module.items[ownerItem.toUsize()].kind == HirItemKind.Extend || c.module.items[ownerItem.toUsize()].kind == HirItemKind.TypeAlias) {
+            recvMut = it.recvMode == .Inout
+        }
+        thisTy = internPtr(inout m, ownerStruct, recvMut)
     }
     let ps = SmallList<u32, 8>.new()
     defer {

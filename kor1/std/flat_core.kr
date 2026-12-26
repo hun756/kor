@@ -1,0 +1,451 @@
+module std.flat_core
+
+import std.alloc {
+    AllocErr,
+    MemLayout,
+    ISIZE_MAX,
+    checkedLayout
+}
+import std.str { Str, strEq }
+import std.string { String }
+import core.intrinsics { memMove }
+import sys.simd { Simd }
+
+// Shared 16-lane SIMD SwissTable core shared by std.flat_map and
+// std.frozen_map. Zero duplicate probe engines live in either map.
+//
+// Control bytes layout for capacity `cap` (power of two >= 16):
+//   [0, cap)            real bucket control bytes:
+//                         0x00..0x7F  occupied (h2 fingerprint)
+//                         0x80        FLAT_EMPTY
+//                         0xFE        FLAT_DELETED (tombstone)
+//                         0xFF        FLAT_SENTINEL
+//   [cap, cap + 15)     15-byte mirror of [0, 15)
+//   [cap + 15]          trailing FLAT_SENTINEL byte
+
+export meta const FLAT_EMPTY: u8 = 0x80
+export meta const FLAT_DELETED: u8 = 0xFE
+export meta const FLAT_SENTINEL: u8 = 0xFF
+
+export meta const FLAT_GROUP: usize = 16
+export meta const FLAT_MIN_CAP: usize = 16
+export meta const CTRL_EXTRA: usize = 16
+export meta const CTRL_MIRROR: usize = 15
+export meta const CTRL_SENTINEL_OFF: usize = 15
+export meta const H2_OCCUPIED_BOUND: u8 = 0x80
+
+meta const HASH_H2_SHIFT: u64 = 57
+meta const HASH_H1_MASK: u64 = 0x00007FFFFFFFFFFF
+meta const HASH_SHARD_SHIFT: u64 = 47
+
+export meta const WY_SECRET0: u64 = 0xA0761D6478BD642F
+export meta const WY_SECRET1: u64 = 0xE7037ED1A0B428DB
+export meta const WY_SECRET2: u64 = 0x8EBC6AF09C88C6E3
+export meta const WY_SECRET3: u64 = 0x589965CC75374CC3
+export meta const DEFAULT_HASH_SEED: u64 = 0x243F6A8885A308D3
+
+// Shared static 32-byte all-empty SIMD control block (31x FLAT_EMPTY +
+// trailing FLAT_SENTINEL). Empty maps point here so lookups execute the
+// exact same 16-lane SIMD path with zero heap allocation and zero
+// `if cap == 0` branch on the probe path.
+@align(16)
+export meta const EMPTY_SIMD_GROUP: u8[32] = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0xFF]
+
+@inline(.always)
+export pure func emptySimdGroupPtr(): u8 ro* {
+    const ro: u8 ro* = EMPTY_SIMD_GROUP
+    return ro
+}
+
+export realm MapReadRealm = allow {}
+export realm MapMutRealm = allow { Alloc.Frame, Atomic, Reclaim.Local }
+
+// Newtype wrapper over a 64-bit hash digest preventing accidental
+// arithmetic on hashes.
+export struct Hash64 {
+    export bits: u64
+
+    @inline(.always)
+    export pure func h2(): u8 => (this.bits >> HASH_H2_SHIFT).toU8()
+
+    @inline(.always)
+    export pure func h1(): u64 => this.bits & HASH_H1_MASK
+
+    @inline(.always)
+    export pure func shardBits(power: u8 in 1..=10): usize {
+        const mask: u64 = (1 << power.toU64()) - 1
+        return ((this.bits >> HASH_SHARD_SHIFT) & mask).toUsize()
+    }
+}
+
+export pure func (in a: Hash64) == (in b: Hash64): bool => a.bits == b.bits
+
+@reject("Hash64 does not support addition; hashes are opaque digests")
+export pure func (in a: Hash64) + (in b: Hash64): Hash64
+
+@reject("Hash64 does not support subtraction; hashes are opaque digests")
+export pure func (in a: Hash64) - (in b: Hash64): Hash64
+
+@reject("Hash64 does not support multiplication; hashes are opaque digests")
+export pure func (in a: Hash64) * (in b: Hash64): Hash64
+
+// 128-bit multiply xor-fold (wyhash core mixer).
+@inline(.always)
+export pure func wymix(a: u64, b: u64): u64 {
+    const prod: u128 = (a as u128) * (b as u128)
+    const lo: u64 = (prod & 0xFFFFFFFFFFFFFFFF) as u64
+    const hi: u64 = (prod >> 64) as u64
+    return lo ^ hi
+}
+
+@inline(.always)
+export pure func wyhashBytes(data: u8[], seed: u64): u64 {
+    const n = data.len
+    let a: u64 = seed ^ WY_SECRET0
+    let b: u64 = (n.toU64()) ^ WY_SECRET1
+    let i: usize = 0
+    while i + 8 <= n {
+        let w: u64 = 0
+        w = w | data[i].toU64()
+        w = w | (data[i + 1].toU64() << 8)
+        w = w | (data[i + 2].toU64() << 16)
+        w = w | (data[i + 3].toU64() << 24)
+        w = w | (data[i + 4].toU64() << 32)
+        w = w | (data[i + 5].toU64() << 40)
+        w = w | (data[i + 6].toU64() << 48)
+        w = w | (data[i + 7].toU64() << 56)
+        a = wymix(a ^ w, b ^ WY_SECRET2)
+        b = wymix(b ^ a, w ^ WY_SECRET3)
+        i += 8
+    }
+    let tail: u64 = 0
+    let shift: u64 = 0
+    while i < n {
+        tail = tail | (data[i].toU64() << shift)
+        shift += 8
+        i += 1
+    }
+    return wymix(a ^ tail, b ^ (n.toU64() ^ WY_SECRET0))
+}
+
+export interface Hasher {
+    export pure func hashU64(v: u64): Hash64
+    export pure func hashBytes(data: u8[]): Hash64
+}
+
+export interface MapKey {
+    export pure func hashKey(in hasher: poly<Hasher>): Hash64
+    export pure func eqKey(in other: Self): bool
+}
+
+export interface KeyEquiv<K: MapKey> {
+    export pure func hashQuery(in hasher: poly<Hasher>): Hash64
+    export pure func eqQuery(in key: K): bool
+}
+
+export struct SeededHasher: Hasher {
+    export seed: u64
+
+    export static func default(): SeededHasher => SeededHasher { seed: DEFAULT_HASH_SEED }
+
+    export static func withSeed(seed: u64): SeededHasher => SeededHasher { seed: seed }
+
+    @inline(.always)
+    export pure func hashU64(v: u64): Hash64 {
+        const mixed = wymix(v ^ this.seed, v ^ WY_SECRET0)
+        return Hash64 { bits: wymix(mixed ^ WY_SECRET1, this.seed ^ WY_SECRET2) }
+    }
+
+    @inline(.always)
+    export pure func hashBytes(data: u8[]): Hash64 {
+        return Hash64 { bits: wyhashBytes(data, this.seed) }
+    }
+}
+
+export struct FastHasher: Hasher {
+    export static func default(): FastHasher => FastHasher {}
+
+    @inline(.always)
+    export pure func hashU64(v: u64): Hash64 {
+        return Hash64 { bits: wymix(v ^ WY_SECRET0, v ^ WY_SECRET1) }
+    }
+
+    @inline(.always)
+    export pure func hashBytes(data: u8[]): Hash64 {
+        return Hash64 { bits: wyhashBytes(data, DEFAULT_HASH_SEED) }
+    }
+}
+
+@inline(.always)
+export pure func defaultHasherOf<H>(): H {
+    if sizeOf<H>() == sizeOf<SeededHasher>() {
+        let s = SeededHasher.default()
+        return raw { ptrRead(ptrCast<H>(ptrAddrOf(inout s))) }
+    }
+    let f = FastHasher.default()
+    return raw { ptrRead(ptrCast<H>(ptrAddrOf(inout f))) }
+}
+
+@inline(.always)
+export pure func isFullCtrl(b: u8): bool => b < H2_OCCUPIED_BOUND
+
+@inline(.always)
+export pure func flatBlockAlign<K, V>(): usize {
+    let a: usize = FLAT_GROUP
+    if alignOf<K>() > a {
+        a = alignOf<K>()
+    }
+    if alignOf<V>() > a {
+        a = alignOf<V>()
+    }
+    return a
+}
+
+@inline(.always)
+export pure func alignUpPow2(v: usize, a: usize): usize {
+    return (v + (a - 1)) & (~(a - 1))
+}
+
+@inline(.always)
+export pure func flatKeysOff<K>(cap: usize): usize {
+    return alignUpPow2(cap + CTRL_EXTRA, alignOf<K>())
+}
+
+@inline(.always)
+export pure func flatValsOff<K, V>(cap: usize): usize {
+    return alignUpPow2(flatKeysOff<K>(cap) + cap * sizeOf<K>(), alignOf<V>())
+}
+
+@inline(.always)
+export pure func flatBlockBytes<K, V>(cap: usize): usize {
+    return flatValsOff<K, V>(cap) + cap * sizeOf<V>()
+}
+
+func alignUpChecked(v: usize, a: usize): usize ! AllocErr {
+    if a == 0 || (a & (a - 1)) != 0 {
+        throw AllocErr.InvalidLayout
+    }
+    if v > ISIZE_MAX - (a - 1) {
+        throw AllocErr.CapacityOverflow
+    }
+    return alignUpPow2(v, a)
+}
+
+func mulBytesChecked(cap: usize, elemSize: usize): usize ! AllocErr {
+    if elemSize == 0 {
+        return 0
+    }
+    if cap > ISIZE_MAX / elemSize {
+        throw AllocErr.CapacityOverflow
+    }
+    return cap * elemSize
+}
+
+export func flatLayoutChecked<K, V>(cap: usize): MemLayout ! AllocErr {
+    if cap > ISIZE_MAX - CTRL_EXTRA {
+        throw AllocErr.CapacityOverflow
+    }
+    const keysOff = try alignUpChecked(cap + CTRL_EXTRA, alignOf<K>())
+    const keyBytes = try mulBytesChecked(cap, sizeOf<K>())
+    if keysOff > ISIZE_MAX - keyBytes {
+        throw AllocErr.CapacityOverflow
+    }
+    const valsOff = try alignUpChecked(keysOff + keyBytes, alignOf<V>())
+    const valBytes = try mulBytesChecked(cap, sizeOf<V>())
+    if valsOff > ISIZE_MAX - valBytes {
+        throw AllocErr.CapacityOverflow
+    }
+    return try checkedLayout(valsOff + valBytes, flatBlockAlign<K, V>())
+}
+
+export pure func maxLoadFor(cap: usize, num: usize, den: usize): usize {
+    if cap == 0 || den == 0 {
+        return 0
+    }
+    return (cap / den) * num + ((cap % den) * num) / den
+}
+
+export func roundCapForItems(n: usize, num: usize, den: usize): usize ! AllocErr {
+    if num == 0 || den == 0 || num > den {
+        throw AllocErr.InvalidLayout
+    }
+    if n == 0 {
+        return FLAT_MIN_CAP
+    }
+    if n > ISIZE_MAX / den {
+        throw AllocErr.CapacityOverflow
+    }
+    const need: usize = (n * den + (num - 1)) / num
+    if need > ISIZE_MAX {
+        throw AllocErr.CapacityOverflow
+    }
+    let c: usize = FLAT_MIN_CAP
+    while c < need {
+        if c > ISIZE_MAX / 2 {
+            throw AllocErr.CapacityOverflow
+        }
+        c = c * 2
+    }
+    return c
+}
+
+@inline(.always)
+export pure func simdMatchTag(ctrl: u8*, pos: usize, tag: u8): u32 {
+    const chunk = Simd<u8, 16>.loadUnaligned(raw { ptrAdd(ctrl, pos) })
+    return chunk.cmpEq(Simd<u8, 16>.splat(tag)).bitmask()
+}
+
+@inline(.always)
+export pure func simdMatchEmptyOrDeleted(ctrl: u8*, pos: usize): u32 {
+    const chunk = Simd<u8, 16>.loadUnaligned(raw { ptrAdd(ctrl, pos) })
+    const em = chunk.cmpEq(Simd<u8, 16>.splat(FLAT_EMPTY)).bitmask()
+    const dl = chunk.cmpEq(Simd<u8, 16>.splat(FLAT_DELETED)).bitmask()
+    return em | dl
+}
+
+export func initCtrlBlock(ctrl: u8*, cap: usize) {
+    for i in 0..cap {
+        raw {
+            ptrWrite(ptrAdd(ctrl, i), FLAT_EMPTY)
+        }
+    }
+    for i in 0..CTRL_MIRROR {
+        raw {
+            ptrWrite(ptrAdd(ctrl, cap + i), FLAT_EMPTY)
+        }
+    }
+    raw {
+        ptrWrite(ptrAdd(ctrl, cap + CTRL_SENTINEL_OFF), FLAT_SENTINEL)
+    }
+}
+
+@inline(.always)
+export func setCtrlByte(ctrl: u8*, cap: usize, slot: usize, tag: u8) {
+    raw {
+        ptrWrite(ptrAdd(ctrl, slot), tag)
+    }
+    if slot < CTRL_MIRROR {
+        raw {
+            ptrWrite(ptrAdd(ctrl, cap + slot), tag)
+        }
+    }
+}
+
+// Abseil `WasNeverFull` 16-lane window proof: erasing `slot` may write
+// FLAT_EMPTY (instead of FLAT_DELETED) iff there is an empty slot within
+// the preceding 16 slots and within the following 16 slots such that the
+// gap between them is strictly smaller than FLAT_GROUP (16).
+@inline(.always)
+export pure func canEraseToEmpty(ctrl: u8*, cap: usize, slot: usize): bool {
+    const mask = cap - 1
+    const indexBefore = (slot -% FLAT_GROUP) & mask
+    const emptyBefore = simdMatchTag(ctrl, indexBefore, FLAT_EMPTY)
+    if emptyBefore == 0 {
+        return false
+    }
+    const emptyAfter = simdMatchTag(ctrl, slot, FLAT_EMPTY)
+    if emptyAfter == 0 {
+        return false
+    }
+    const beforeLZ = emptyBefore.leadingZeros() - 16
+    const afterTZ = emptyAfter.trailingZeros()
+    return afterTZ + beforeLZ < FLAT_GROUP.toU32()
+}
+
+export struct ProbeSeq {
+    export pos: usize
+    export stride: usize
+
+    @inline(.always)
+    export static func new(h1: u64, mask: usize): ProbeSeq {
+        return ProbeSeq {
+            pos: (h1 & mask.toU64()).toUsize(),
+            stride: 0
+        }
+    }
+
+    @inline(.always)
+    export inout func next(mask: usize): usize {
+        this.stride += FLAT_GROUP
+        this.pos = (this.pos + this.stride) & mask
+        return this.pos
+    }
+}
+
+@inline(.always)
+export func swapRawBytes<T>(a: T*, b: T*) {
+    const sz = sizeOf<T>()
+    if sz == 0 || a == b {
+        return
+    }
+    let tmp: u8[64] = [0; 64]
+    let off: usize = 0
+    const pa: u8* = raw { ptrCast<u8>(a) }
+    const pb: u8* = raw { ptrCast<u8>(b) }
+    while off < sz {
+        const chunk = if sz - off > 64 { 64 } else { sz - off }
+        raw {
+            const tp: u8* = ptrAddrOf(inout tmp[0])
+            memMove(tp, ptrAdd(pa, off), chunk)
+            memMove(ptrAdd(pa, off), ptrAdd(pb, off), chunk)
+            memMove(ptrAdd(pb, off), tp, chunk)
+        }
+        off += chunk
+    }
+}
+
+export func flatAssertKV<K, V>() {
+    staticAssert(!isPinned<K>(), "FlatMap keys must not be pinned")
+    staticAssert(!isLinear<K>(), "FlatMap keys must not be linear")
+    staticAssert(!isPinned<V>(), "FlatMap values must not be pinned")
+    staticAssert(!isLinear<V>(), "FlatMap values must not be linear")
+}
+
+extend u64 implements MapKey {
+    @inline(.always)
+    export pure func hashKey(in hasher: poly<Hasher>): Hash64 => hasher.hashU64(this)
+    @inline(.always)
+    export pure func eqKey(in other: u64): bool => this == other
+}
+
+extend u32 implements MapKey {
+    @inline(.always)
+    export pure func hashKey(in hasher: poly<Hasher>): Hash64 => hasher.hashU64(this.toU64())
+    @inline(.always)
+    export pure func eqKey(in other: u32): bool => this == other
+}
+
+extend i32 implements MapKey {
+    @inline(.always)
+    export pure func hashKey(in hasher: poly<Hasher>): Hash64 => hasher.hashU64(this.toU64())
+    @inline(.always)
+    export pure func eqKey(in other: i32): bool => this == other
+}
+
+extend usize implements MapKey {
+    @inline(.always)
+    export pure func hashKey(in hasher: poly<Hasher>): Hash64 => hasher.hashU64(this.toU64())
+    @inline(.always)
+    export pure func eqKey(in other: usize): bool => this == other
+}
+
+extend Str implements MapKey {
+    @inline(.always)
+    export pure func hashKey(in hasher: poly<Hasher>): Hash64 => hasher.hashBytes(this)
+    @inline(.always)
+    export pure func eqKey(in other: Str): bool => strEq(this, other)
+}
+
+extend String implements MapKey {
+    @inline(.always)
+    export pure func hashKey(in hasher: poly<Hasher>): Hash64 => hasher.hashBytes(this.asStr())
+    @inline(.always)
+    export pure func eqKey(in other: String): bool => strEq(this.asStr(), other.asStr())
+}
+
+extend Str implements KeyEquiv<String> {
+    @inline(.always)
+    export pure func hashQuery(in hasher: poly<Hasher>): Hash64 => hasher.hashBytes(this)
+    @inline(.always)
+    export pure func eqQuery(in key: String): bool => strEq(this, key.asStr())
+}

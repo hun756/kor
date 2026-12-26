@@ -1,0 +1,139 @@
+module conformance.std_flat_core_suite_ok
+
+import std.alloc { AllocErr, ArenaAlloc, HeapAlloc, ISIZE_MAX }
+import std.arena { Arena }
+import std.flat_core {
+    CTRL_EXTRA,
+    EMPTY_SIMD_GROUP,
+    FLAT_DELETED,
+    FLAT_EMPTY,
+    FLAT_GROUP,
+    FastHasher,
+    Hash64,
+    ProbeSeq,
+    SeededHasher,
+    canEraseToEmpty,
+    emptySimdGroupPtr,
+    initCtrlBlock,
+    roundCapForItems,
+    setCtrlByte,
+    simdMatchEmptyOrDeleted,
+    simdMatchTag,
+    wymix
+}
+import std.flat_map { FlatMap, InsertFail }
+import std.frozen_map { FrozenMap }
+import std.str { Str, strEq }
+import std.string { String }
+
+export func main(): i32 uses { Alloc.Heap } {
+    // 1. EMPTY_SIMD_GROUP matches 16 FLAT_EMPTY lanes.
+    const eg = emptySimdGroupPtr()
+    if raw { ptrIsNull(eg) } {
+        return 1
+    }
+    if raw { ptrRead(eg) } != FLAT_EMPTY {
+        return 2
+    }
+
+    // 2. Hash64 bit partitions and wymix stability.
+    const h = Hash64 { bits: wymix(0x12345678, 0x9ABCDEF0) }
+    if h.h2() >= 0x80 {
+        return 3
+    }
+    if h.shardBits(4) >= 16 {
+        return 4
+    }
+    if !(h == Hash64 { bits: h.bits }) {
+        return 5
+    }
+
+    // 3. roundCapForItems overflow safety for FrozenMap (%50 load).
+    let overflowed = false
+    const _bad = roundCapForItems(ISIZE_MAX, 1, 2) catch (e) => {
+        if e == AllocErr.CapacityOverflow {
+            overflowed = true
+        }
+        0
+    }
+    if !overflowed {
+        return 6
+    }
+
+    // 4. FlatMap<u64, i32> basic lifecycle + tombstone churn + rehashInPlace.
+    let m = FlatMap<u64, i32>.new()
+    for i in 0..48 {
+        const k: u64 = i.toU64() * 17 + 3
+        if !m.insert(k, i.toI32() * 5) {
+            return 10
+        }
+    }
+    if m.len() != 48 {
+        return 11
+    }
+    for i in 0..32 {
+        const k: u64 = i.toU64() * 17 + 3
+        const removed = m.remove(in k)
+        if removed == null {
+            return 12
+        }
+    }
+    m.rehashInPlace()
+    if m.len() != 16 {
+        return 13
+    }
+    for i in 32..48 {
+        const k: u64 = i.toU64() * 17 + 3
+        if !m.contains(in k) {
+            return 14
+        }
+    }
+
+    // 5. FlatMap<String, i32> heterogeneous Str lookup via KeyEquiv.
+    let sm = FlatMap<String, i32>.new()
+    const _ = sm.insert(String.fromStr("alpha"), 100)
+    const _ = sm.insert(String.fromStr("beta"), 200)
+    const q: Str = "beta"
+    if sm.findSlotQuery(in q) == null {
+        return 20
+    }
+    if !sm.containsQuery(in q) {
+        return 21
+    }
+
+    // 6. FrozenMap ownership transfer from FlatMap + read queries.
+    let fmSrc = FlatMap<u64, i32>.new()
+    const _ = fmSrc.insert(10, 111)
+    const _ = fmSrc.insert(20, 222)
+    const _ = fmSrc.insert(30, 333)
+    const frozen = FrozenMap<u64, i32>.fromFlatMap(inout fmSrc)
+    if frozen.len() != 3 {
+        return 30
+    }
+    if fmSrc.len() != 0 {
+        return 31
+    }
+    if !frozen.contains(in (20 as u64)) {
+        return 32
+    }
+    if frozen.contains(in (99 as u64)) {
+        return 33
+    }
+
+    // 7. canEraseToEmpty 16-lane window proof.
+    let ctrl: u8[32] = [FLAT_EMPTY; 32]
+    const cp: u8* = raw { ptrAddrOf(inout ctrl[0]) }
+    initCtrlBlock(cp, 16)
+    for j in 0..16 {
+        setCtrlByte(cp, 16, j.toUsize(), (j & 0x7F).toU8())
+    }
+    if canEraseToEmpty(cp, 16, 8) {
+        return 40
+    }
+    setCtrlByte(cp, 16, 0, FLAT_EMPTY)
+    if !canEraseToEmpty(cp, 16, 1) {
+        return 41
+    }
+
+    return 42
+}
