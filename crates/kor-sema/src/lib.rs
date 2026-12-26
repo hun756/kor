@@ -865,7 +865,7 @@ impl Checker<'_> {
                             index,
                             name: *name,
                             bounds: bounds.clone(),
-                            allowed_methods: Vec::new(),
+                            allowed_methods: None,
                         }),
                     );
                 }
@@ -1374,7 +1374,7 @@ fn function_info(
                         index,
                         name: param.name,
                         bounds: param.bounds.clone(),
-                        allowed_methods: Vec::new(),
+                        allowed_methods: None,
                     }),
                 );
             }
@@ -1421,7 +1421,7 @@ fn function_info(
             index,
             name,
             bounds: vec![interface],
-            allowed_methods,
+            allowed_methods: Some(allowed_methods),
         };
         generic_params.push(GenericParamInfo::Type {
             name,

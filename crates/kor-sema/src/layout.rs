@@ -331,7 +331,7 @@ pub(crate) fn generic_bindings(
                     index,
                     name: param.name,
                     bounds,
-                    allowed_methods: Vec::new(),
+                    allowed_methods: None,
                 })
             }
             HirGenericParamKind::MetaConst { ty } => GenericBinding::Const {

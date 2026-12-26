@@ -331,7 +331,7 @@ fn projected_slice_methods(ty: &ast::TypeRef) -> Option<Vec<String>> {
                 .map(|path| path.syntax().text().to_string().trim().to_string())
         })
         .collect::<Vec<_>>();
-    (!methods.is_empty()).then_some(methods)
+    Some(methods)
 }
 
 fn summary_array_len(ty: &ast::TypeRef) -> Option<ArrayLenSummary> {

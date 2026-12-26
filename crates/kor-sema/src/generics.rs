@@ -9,6 +9,21 @@ use kor_hir::{HirGenericArg, ItemTree, ReceiverMode, TypeRefSummary};
 use crate::Checker;
 use crate::ty::{ForwardMethodInfo, FunctionInfo, Ty};
 
+fn summary_has_projection(ty: &TypeRefSummary) -> bool {
+    if ty.projected_methods.is_some() {
+        return true;
+    }
+    if let Some(elements) = &ty.tuple
+        && elements.iter().any(summary_has_projection)
+    {
+        return true;
+    }
+    ty.type_args.iter().any(|arg| match arg {
+        HirGenericArg::Type(inner) => summary_has_projection(inner),
+        HirGenericArg::Int(_) | HirGenericArg::Bool(_) => false,
+    })
+}
+
 fn type_ref_mentions_self(ty: &TypeRefSummary) -> bool {
     if ty.name.trim() == "Self" {
         return true;
@@ -277,38 +292,106 @@ impl Checker<'_> {
                 signatures.push((method.span, method.params.as_slice()));
             }
         }
+        for decl in &item_tree.interfaces {
+            for method in &decl.methods {
+                signatures.push((method.span, method.params.as_slice()));
+            }
+        }
+        for func in &item_tree.extern_funcs {
+            signatures.push((func.span, func.params.as_slice()));
+        }
         for (span, params) in signatures {
             for param in params {
                 let Some(methods) = &param.ty.projected_methods else {
                     continue;
                 };
-                let interface_name = param.ty.name.trim();
-                let interface_sym = self.interner.intern(interface_name);
-                let Some(interface) = self.interfaces.get(&interface_sym).cloned() else {
-                    self.error(
-                        DiagCode::UndefinedSymbol,
-                        span,
-                        format!(
-                            "unknown interface `{interface_name}` in projected capability slice"
-                        ),
-                    );
-                    continue;
-                };
-                for method in methods {
-                    let method_sym = self.interner.intern(method.trim());
-                    if interface.method(method_sym).is_none() {
-                        self.error(
-                            DiagCode::InterfaceMethodMissing,
-                            span,
-                            format!(
-                                "method `{}` is not declared by interface `{interface_name}` in projected capability slice `{interface_name}.{{{}}}`",
-                                method.trim(),
-                                methods.join(", ")
-                            ),
-                        );
+                self.validate_projected_slice(span, &param.ty.name, methods);
+            }
+        }
+        // Projected capability slices are parameter capabilities, not storable
+        // value types; reject them in any other type position.
+        for function in &item_tree.functions {
+            self.reject_non_param_projection(function.ret_ty.as_ref(), function.span);
+            if let Some((_, dest)) = &function.dps_dest {
+                self.reject_non_param_projection(Some(dest), function.span);
+            }
+        }
+        for decl in &item_tree.types {
+            for field in &decl.fields {
+                self.reject_non_param_projection(Some(&field.ty), decl.span);
+                if let Some(forward) = &field.forward {
+                    for ty in forward {
+                        self.reject_non_param_projection(Some(ty), decl.span);
                     }
                 }
             }
+            for method in &decl.methods {
+                self.reject_non_param_projection(method.ret_ty.as_ref(), method.span);
+            }
+        }
+        for decl in &item_tree.interfaces {
+            for method in &decl.methods {
+                self.reject_non_param_projection(method.ret_ty.as_ref(), method.span);
+            }
+        }
+        for decl in &item_tree.enums {
+            self.reject_non_param_projection(decl.backing_ty.as_ref(), decl.span);
+            for field in &decl.common_fields {
+                self.reject_non_param_projection(Some(&field.ty), decl.span);
+            }
+            for variant in &decl.variants {
+                for field in &variant.fields {
+                    self.reject_non_param_projection(Some(&field.ty), decl.span);
+                }
+            }
+        }
+        for func in &item_tree.extern_funcs {
+            self.reject_non_param_projection(func.ret_ty.as_ref(), func.span);
+        }
+        for alias in &item_tree.type_aliases {
+            self.reject_non_param_projection(Some(&alias.target), alias.span);
+        }
+    }
+
+    fn validate_projected_slice(
+        &mut self,
+        span: TextSpan,
+        interface_name: &str,
+        methods: &[String],
+    ) {
+        let interface_name = interface_name.trim();
+        let interface_sym = self.interner.intern(interface_name);
+        let Some(interface) = self.interfaces.get(&interface_sym).cloned() else {
+            self.error(
+                DiagCode::UndefinedSymbol,
+                span,
+                format!("unknown interface `{interface_name}` in projected capability slice"),
+            );
+            return;
+        };
+        for method in methods {
+            let method_sym = self.interner.intern(method.trim());
+            if interface.method(method_sym).is_none() {
+                self.error(
+                    DiagCode::InterfaceMethodMissing,
+                    span,
+                    format!(
+                        "method `{}` is not declared by interface `{interface_name}` in projected capability slice `{interface_name}.{{{}}}`",
+                        method.trim(),
+                        methods.join(", ")
+                    ),
+                );
+            }
+        }
+    }
+
+    fn reject_non_param_projection(&mut self, ty: Option<&TypeRefSummary>, span: TextSpan) {
+        if ty.is_some_and(summary_has_projection) {
+            self.error(
+                DiagCode::TypeMismatch,
+                span,
+                "projected capability slices are only allowed on function parameters",
+            );
         }
     }
 

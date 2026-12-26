@@ -558,20 +558,20 @@ impl Checker<'_> {
         {
             // RFC-0017 Phase 2 POLA: only methods named in the projected
             // capability slice may be invoked on this parameter.
-            let denied_slice = if !allowed_methods.is_empty() && !allowed_methods.contains(&method)
-            {
+            let denied_slice = allowed_methods.as_ref().and_then(|allowed| {
+                if allowed.contains(&method) {
+                    return None;
+                }
                 let interface = bounds
                     .first()
                     .map(|bound| self.resolve(*bound))
                     .unwrap_or_default();
-                let methods = allowed_methods
+                let methods = allowed
                     .iter()
                     .map(|name| self.resolve(*name))
                     .collect::<Vec<_>>();
                 Some(format!("{interface}.{{{}}}", methods.join(", ")))
-            } else {
-                None
-            };
+            });
             if let Some(slice) = denied_slice {
                 self.error(
                     DiagCode::UnsatisfiedGenericBound,

@@ -1564,4 +1564,22 @@ fn rfc0017_projected_capability_slices_enforce_pola() {
         "{:?}",
         diagnostics.items()
     );
+
+    let (_, diagnostics) = check(&format!(
+        "{base}export func empty(inout s: Store.{{}}): i32 => s.read(42)\n"
+    ));
+    assert!(has_code(&diagnostics, DiagCode::UnsatisfiedGenericBound));
+    assert!(
+        diagnostics
+            .items()
+            .iter()
+            .any(|d| d.message.contains("Store.{}")),
+        "{:?}",
+        diagnostics.items()
+    );
+
+    let (_, diagnostics) = check(&format!(
+        "{base}export func badReturn(): Store.{{read}} => MemStore {{ val: 0 }}\n"
+    ));
+    assert!(has_code(&diagnostics, DiagCode::TypeMismatch));
 }
