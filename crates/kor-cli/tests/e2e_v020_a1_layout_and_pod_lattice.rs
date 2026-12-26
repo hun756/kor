@@ -612,7 +612,7 @@ fn flagship_sim_particle_verified_pod_and_hygiene_green() {
         "check_hygiene.py failed: {hygiene_text}"
     );
     assert!(
-        hygiene_text.contains("KOR1_SOURCE_HYGIENE_OK files=207 rt_externs=0"),
+        hygiene_text.contains("KOR1_SOURCE_HYGIENE_OK files=208 rt_externs=0"),
         "unexpected hygiene output: {hygiene_text}"
     );
 

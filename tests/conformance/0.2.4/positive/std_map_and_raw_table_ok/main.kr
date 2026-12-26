@@ -1,0 +1,313 @@
+// #expect_result(42)
+module conformance.std_map_and_raw_table_ok
+
+import std.map { SymMap, IntMap, StrMap }
+import std.raw_table {
+    CTRL_EMPTY,
+    CTRL_DELETED,
+    CTRL_SENTINEL,
+    GROUP_WIDTH,
+    h1,
+    shardIndex,
+    h2,
+    wyMix64,
+    swarMatchByte,
+    matchEmpty,
+    matchDeleted,
+    matchEmptyOrDeleted,
+    ProbeSeq,
+    tableCapForItems
+}
+
+class DropTracked {
+    export id: u64
+    private counter: u64*
+
+    export static func make(id: u64, counter: u64*): DropTracked {
+        return DropTracked { id: id, counter: counter }
+    }
+
+    destroy {
+        raw {
+            const cur = ptrRead(this.counter)
+            ptrWrite(this.counter, cur + 1)
+        }
+    }
+}
+
+func checkRawTable(): i32 {
+    if GROUP_WIDTH != 8 {
+        return -101
+    }
+    if CTRL_EMPTY != 0x80 || CTRL_DELETED != 0xFE || CTRL_SENTINEL != 0xFF {
+        return -102
+    }
+
+    // 3-region non-overlapping hash bit extraction
+    const h: u64 = (0x5A.toU64() << 57) | (0x2AB.toU64() << 47) | 0x123456789ABC.toU64()
+    if h2(h) != 0x5A {
+        return -103
+    }
+    if shardIndex(h) != 0x2AB {
+        return -104
+    }
+    if h1(h) != 0x123456789ABC.toU64() {
+        return -105
+    }
+    // High bit of hash must still produce h2 < 0x80
+    if h2(0xFFFFFFFFFFFFFFFF.toU64()) != 0x7F {
+        return -106
+    }
+
+    // wyMix64 avalanche / distinctness
+    const m0 = wyMix64(0)
+    const m1 = wyMix64(1)
+    if m0 == m1 || m0 == 0 || m1 == 0 {
+        return -107
+    }
+
+    // Exact zero-false-positive SWAR match test across critical byte values:
+    // lane 0: 0x00, lane 1: 0x01, lane 2: 0x7F, lane 3: 0x80,
+    // lane 4: 0xFE, lane 5: 0xFF, lane 6: 0x00, lane 7: 0x80
+    const grp: u64 = 0x00.toU64()
+        | (0x01.toU64() << 8)
+        | (0x7F.toU64() << 16)
+        | (0x80.toU64() << 24)
+        | (0xFE.toU64() << 32)
+        | (0xFF.toU64() << 40)
+        | (0x00.toU64() << 48)
+        | (0x80.toU64() << 56)
+
+    // Matching 0x00 must NOT falsely match lane 1 (0x01) or lane 7 (0x80)
+    const zMask = swarMatchByte(grp, 0x00)
+    if zMask != 0x0080000000000080.toU64() {
+        return -108
+    }
+    if swarMatchByte(grp, 0x01) != 0x0000000000008000.toU64() {
+        return -109
+    }
+    if swarMatchByte(grp, 0x7F) != 0x0000000000800000.toU64() {
+        return -110
+    }
+    if matchEmpty(grp) != 0x8000000080000000.toU64() {
+        return -111
+    }
+    if matchDeleted(grp) != 0x0000008000000000.toU64() {
+        return -112
+    }
+    if swarMatchByte(grp, CTRL_SENTINEL) != 0x0000800000000000.toU64() {
+        return -113
+    }
+    if matchEmptyOrDeleted(grp) != 0x8000008080000000.toU64() {
+        return -114
+    }
+
+    // ProbeSeq must visit all 8 groups in a 64-bucket table exactly once
+    const mask: usize = 63
+    let seen: u8 = 0
+    let seq = ProbeSeq.new(0, mask)
+    for step in 0..8 {
+        const gIdx = seq.pos / GROUP_WIDTH
+        const bit = (1.toU8()) << gIdx.toU8()
+        if (seen & bit) != 0 {
+            return -115
+        }
+        seen = seen | bit
+        const _ = seq.next(mask)
+    }
+    if seen != 0xFF {
+        return -116
+    }
+
+    // tableCapForItems rounding and overflow safety
+    if tableCapForItems(0) != 8 {
+        return -117
+    }
+    if tableCapForItems(7) != 8 {
+        return -118
+    }
+    if tableCapForItems(8) != 16 {
+        return -119
+    }
+    if tableCapForItems(14) != 16 {
+        return -120
+    }
+    if tableCapForItems(15) != 32 {
+        return -121
+    }
+    if tableCapForItems(0xFFFFFFFFFFFFFFFF.toUsize()) != 0 {
+        return -122
+    }
+    return 0
+}
+
+func checkSymMap(): i32 uses { Alloc.Heap } {
+    let m = SymMap<i32>.new()
+    for i in 0..64 {
+        if !m.insert(i.toU32(), i.toI32() * 5) {
+            return -201
+        }
+    }
+    if m.len() != 64 {
+        return -202
+    }
+    // Overwrite existing entry
+    if m.insert(17, 777) {
+        return -203
+    }
+    if const v = m.get(17) {
+        if v != 777 {
+            return -204
+        }
+    } else {
+        return -205
+    }
+    // Clone preserves all entries
+    let c = m.clone()
+    if c.len() != 64 || !c.contains(63) {
+        return -206
+    }
+    if const cv = c.get(17) {
+        if cv != 777 {
+            return -207
+        }
+    } else {
+        return -208
+    }
+    // Drop-without-free exercises SymMap.destroy
+    return 0
+}
+
+func checkIntMapRehashInPlace(): i32 uses { Alloc.Heap } {
+    let m = IntMap<i64>.new()
+    const cap0 = m.capacity()
+    // Insert & remove churn with <= 8 live keys at a time must rehash in place
+    // instead of doubling forever.
+    for round in 0..40 {
+        const base = (round * 10).toU64()
+        for k in 0..6 {
+            if !m.insert(base + k.toU64(), (base + k.toU64()).toI64()) {
+                return -301
+            }
+        }
+        for k in 0..6 {
+            if !m.remove(base + k.toU64()) {
+                return -302
+            }
+        }
+    }
+    if m.len() != 0 {
+        return -303
+    }
+    if m.capacity() != cap0 {
+        return -304
+    }
+    return 0
+}
+
+func checkStrMapCompaction(): i32 uses { Alloc.Heap } {
+    let m = StrMap<i64>.new()
+    const cap0 = m.capacity()
+    // Keep 1 live key while churning distinct removed keys so tombstones
+    // accumulate and trigger in-place rehash + arena compaction.
+    const _ = m.insert("keep_alive_key", 99)
+    const keys: str[12] = [
+        "temporary_churn_key_00_padding",
+        "temporary_churn_key_01_padding",
+        "temporary_churn_key_02_padding",
+        "temporary_churn_key_03_padding",
+        "temporary_churn_key_04_padding",
+        "temporary_churn_key_05_padding",
+        "temporary_churn_key_06_padding",
+        "temporary_churn_key_07_padding",
+        "temporary_churn_key_08_padding",
+        "temporary_churn_key_09_padding",
+        "temporary_churn_key_10_padding",
+        "temporary_churn_key_11_padding"
+    ]
+    for i in 0..10 {
+        const _ = m.insert(keys[i], i.toI64())
+    }
+    for i in 0..10 {
+        if !m.remove(keys[i]) {
+            return -401
+        }
+    }
+    // 1 live + 10 tombs = 11 used; inserting triggers rehash(cap0) + compaction.
+    const _ = m.insert(keys[10], 10)
+    const _ = m.insert(keys[11], 11)
+    if m.capacity() != cap0 {
+        return -402
+    }
+    if m.len() != 3 {
+        return -403
+    }
+    if const v = m.get("keep_alive_key") {
+        if v != 99 {
+            return -404
+        }
+    } else {
+        return -405
+    }
+    // Before compaction arena had > 350 bytes; after compaction only 3 live keys remain.
+    if m.arenaLen() > 100 {
+        return -406
+    }
+    return 0
+}
+
+func checkDropLifecycle(): i32 uses { Alloc.Heap } {
+    let drops: u64 = 0
+    const counter = raw { ptrAddrOf(inout drops) }
+    {
+        let sm = SymMap<DropTracked>.new()
+        for i in 0..20 {
+            const _ = sm.insert(i.toU32(), DropTracked.make(i.toU64(), counter))
+        }
+        // Overwrite one occupied slot -> exactly 1 extra drop
+        const _ = sm.insert(5, DropTracked.make(500, counter))
+    }
+    // 20 live + 1 overwritten = 21 drops
+    if drops != 21 {
+        return -501
+    }
+
+    let idrops: u64 = 0
+    const icounter = raw { ptrAddrOf(inout idrops) }
+    {
+        let im = IntMap<DropTracked>.new()
+        for i in 0..10 {
+            const _ = im.insert(i.toU64(), DropTracked.make(i.toU64(), icounter))
+        }
+        const _ = im.remove(3)
+        const _ = im.remove(7)
+    }
+    if idrops != 10 {
+        return -502
+    }
+    return 0
+}
+
+func main(): i32 uses { Alloc.Heap } {
+    const r0 = checkRawTable()
+    if r0 != 0 {
+        return r0
+    }
+    const r1 = checkSymMap()
+    if r1 != 0 {
+        return r1
+    }
+    const r2 = checkIntMapRehashInPlace()
+    if r2 != 0 {
+        return r2
+    }
+    const r3 = checkStrMapCompaction()
+    if r3 != 0 {
+        return r3
+    }
+    const r4 = checkDropLifecycle()
+    if r4 != 0 {
+        return r4
+    }
+    return 42
+}

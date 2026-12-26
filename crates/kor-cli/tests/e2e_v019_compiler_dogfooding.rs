@@ -632,7 +632,7 @@ fn dogfooded_gen76_preserves_effects_hygiene_and_determinism() {
         "check_hygiene.py failed: {hygiene_text}"
     );
     assert!(
-        hygiene_text.contains("KOR1_SOURCE_HYGIENE_OK files=207 rt_externs=0"),
+        hygiene_text.contains("KOR1_SOURCE_HYGIENE_OK files=208 rt_externs=0"),
         "unexpected hygiene output: {hygiene_text}"
     );
 
