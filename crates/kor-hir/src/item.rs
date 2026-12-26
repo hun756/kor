@@ -307,6 +307,8 @@ pub struct FuncSigItem {
     pub is_operator: bool,
     pub operator: Option<crate::hir::BinaryOp>,
     pub is_symmetric: bool,
+    pub is_commutative: bool,
+    pub is_verify: bool,
     pub reject_reason: Option<String>,
     pub visibility: Visibility,
     pub generic_params: Vec<GenericParamSummary>,

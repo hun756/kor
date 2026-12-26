@@ -177,6 +177,7 @@ pub(super) fn lower_expr(
             lowerer.current_function
         ))),
         HirExprKind::StringLit { text, bytes } => lower_string_lit(lowerer, text, &bytes),
+        HirExprKind::FieldLens { .. } => void(lowerer),
         HirExprKind::Missing => void(lowerer),
     }
 }

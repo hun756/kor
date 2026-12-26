@@ -391,6 +391,21 @@ impl Checker<'_> {
         if lhs_ty == Ty::Error || rhs_ty == Ty::Error {
             return Some(Ty::Error);
         }
+        let op_key = format!(
+            "{}|{:?}|{}",
+            self.operator_type_key(&lhs_ty),
+            op,
+            self.operator_type_key(&rhs_ty)
+        );
+        if let Some(reason) = self.reject_operators.get(&op_key).cloned() {
+            self.error(DiagCode::TypeMismatch, span, reason);
+            return Some(Ty::Error);
+        }
+        if let Some(func_name) = self.operator_functions.get(&op_key).cloned()
+            && let Some(info) = self.functions.get(&func_name).cloned()
+        {
+            return Some(info.ret);
+        }
         if !lhs_ty.is_integer() || !rhs_ty.is_integer() {
             self.error(
                 DiagCode::TypeMismatch,
@@ -486,6 +501,21 @@ impl Checker<'_> {
         let rhs_ty = self.check_expr(rhs, Some(lhs_ty.clone()), locals);
         if lhs_ty == Ty::Error || rhs_ty == Ty::Error {
             return Some(Ty::Error);
+        }
+        let op_key = format!(
+            "{}|{:?}|{}",
+            self.operator_type_key(&lhs_ty),
+            op,
+            self.operator_type_key(&rhs_ty)
+        );
+        if let Some(reason) = self.reject_operators.get(&op_key).cloned() {
+            self.error(DiagCode::TypeMismatch, span, reason);
+            return Some(Ty::Error);
+        }
+        if let Some(func_name) = self.operator_functions.get(&op_key).cloned()
+            && let Some(info) = self.functions.get(&func_name).cloned()
+        {
+            return Some(info.ret);
         }
         if !lhs_ty.is_integer() || !rhs_ty.is_integer() {
             self.error(

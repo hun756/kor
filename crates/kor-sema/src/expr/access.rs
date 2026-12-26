@@ -189,6 +189,140 @@ impl Checker<'_> {
         Ty::Error
     }
 
+    pub(super) fn check_field_lens(
+        &mut self,
+        base: HirExprId,
+        field: SymId,
+        span: TextSpan,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Ty {
+        let base_ty = self.resolve_lens_base_ty(base, span, locals);
+        if base_ty == Ty::Error {
+            return Ty::Error;
+        }
+        let Some(info) = self.type_info(&base_ty).cloned() else {
+            self.error(
+                DiagCode::TypeMismatch,
+                span,
+                "field lens requires an aggregate type",
+            );
+            return Ty::Error;
+        };
+        let external = matches!(&base_ty, Ty::Aggregate(id) if self.external_types.contains(id));
+        match info
+            .fields
+            .iter()
+            .find(|(field_name, _)| field_name == &field)
+        {
+            Some((_, ty)) => {
+                if external && self.external_private_fields.contains(&(info.name, field)) {
+                    self.error(
+                        DiagCode::SymbolNotExported,
+                        span,
+                        format!(
+                            "private field `{}` is not accessible outside its module",
+                            self.resolve(field)
+                        ),
+                    );
+                    return Ty::Error;
+                }
+                ty.clone()
+            }
+            None => {
+                self.error(
+                    DiagCode::UndefinedSymbol,
+                    span,
+                    format!(
+                        "unknown field `{}` on type `{}`",
+                        self.resolve(field),
+                        self.resolve(info.name)
+                    ),
+                );
+                Ty::Error
+            }
+        }
+    }
+
+    fn resolve_lens_base_ty(
+        &mut self,
+        base: HirExprId,
+        span: TextSpan,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Ty {
+        let Some(base_expr) = self.hir.exprs.get(base).cloned() else {
+            return Ty::Error;
+        };
+        match base_expr.kind {
+            HirExprKind::LocalRef(name) => {
+                if let Some(type_id) = self.type_ids.get(&name).copied() {
+                    Ty::Aggregate(type_id)
+                } else if let Some(ty) = self.type_aliases.get(&name).cloned() {
+                    ty
+                } else if matches!(
+                    self.resolve(name).as_str(),
+                    "i8" | "i16"
+                        | "i32"
+                        | "i64"
+                        | "i128"
+                        | "isize"
+                        | "u8"
+                        | "u16"
+                        | "u32"
+                        | "u64"
+                        | "u128"
+                        | "usize"
+                        | "f16"
+                        | "f32"
+                        | "f64"
+                        | "bool"
+                        | "char"
+                        | "str"
+                        | "void"
+                        | "never"
+                ) {
+                    self.error(
+                        DiagCode::TypeMismatch,
+                        base_expr.span,
+                        format!(
+                            "field lens requires an aggregate type, got `{}`",
+                            self.resolve(name)
+                        ),
+                    );
+                    Ty::Error
+                } else if locals.contains_key(&name) {
+                    self.error(
+                        DiagCode::TypeMismatch,
+                        base_expr.span,
+                        format!(
+                            "field lens base `{}` must be a type name, not a value",
+                            self.resolve(name)
+                        ),
+                    );
+                    Ty::Error
+                } else {
+                    self.error(
+                        DiagCode::UndefinedSymbol,
+                        base_expr.span,
+                        format!("unknown type `{}` in field lens", self.resolve(name)),
+                    );
+                    Ty::Error
+                }
+            }
+            HirExprKind::FieldLens {
+                base: inner_base,
+                field: inner_field,
+            } => self.check_field_lens(inner_base, inner_field, base_expr.span, locals),
+            _ => {
+                self.error(
+                    DiagCode::TypeMismatch,
+                    span,
+                    "field lens base must be a type name or another lens",
+                );
+                Ty::Error
+            }
+        }
+    }
+
     pub(super) fn check_field_access(
         &mut self,
         base: HirExprId,

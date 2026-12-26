@@ -155,6 +155,9 @@ impl Checker<'_> {
             HirExprKind::FieldAccess { base, field } => {
                 self.check_field_access(*base, *field, span, locals)
             }
+            HirExprKind::FieldLens { base, field } => {
+                self.check_field_lens(*base, *field, span, locals)
+            }
             HirExprKind::Deref(base) => self.check_deref(*base, span, locals),
             HirExprKind::IfMeta { .. } => {
                 self.error(

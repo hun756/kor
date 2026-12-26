@@ -486,6 +486,8 @@ pub struct TypedFunction {
     pub is_operator: bool,
     pub operator: Option<kor_hir::BinaryOp>,
     pub is_symmetric: bool,
+    pub is_commutative: bool,
+    pub is_verify: bool,
     pub reject_reason: Option<String>,
     /// Name of the `-> (dst: Out)` destination for DPS operators.
     pub dps_dest: Option<SymId>,
@@ -561,6 +563,7 @@ pub struct TypedModule {
     pub forward_methods: BTreeMap<(SymId, SymId), ForwardMethodInfo>,
     pub operator_functions: BTreeMap<String, SymId>,
     pub symmetric_operators: BTreeSet<String>,
+    pub commutative_operators: BTreeSet<String>,
 }
 
 impl Default for TypedModule {
@@ -591,6 +594,7 @@ impl Default for TypedModule {
             forward_methods: BTreeMap::new(),
             operator_functions: BTreeMap::new(),
             symmetric_operators: BTreeSet::new(),
+            commutative_operators: BTreeSet::new(),
         }
     }
 }
