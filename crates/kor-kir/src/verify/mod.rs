@@ -83,6 +83,18 @@ fn check_region(
     }
     for node_id in &region.nodes {
         if let Some(node) = omega.nodes.get(*node_id) {
+            if node
+                .results
+                .iter()
+                .any(|result| omega.value_type(*result).is_none())
+            {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "node result is not a known value",
+                    region_id,
+                    *node_id,
+                ));
+            }
             check_node(
                 omega,
                 region_id,

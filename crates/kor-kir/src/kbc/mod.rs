@@ -22,8 +22,8 @@ use crate::types::KirType;
 use crate::verify::{KirVerifyError, ProofCertSummary, verify_module};
 
 use codec::{
-    Reader, align8, get_u16, get_u32, get_u64, put_u16, put_u32, put_u64, read_id_list,
-    read_id_list_v3, read_idx, read_idx_v3, read_node_id_list, read_node_id_list_v3,
+    Reader, align8, checked_cap, get_u16, get_u32, get_u64, put_u16, put_u32, put_u64,
+    read_id_list, read_id_list_v3, read_idx, read_idx_v3, read_node_id_list, read_node_id_list_v3,
     read_optional_idx, write_id_list, write_id_list_v3, write_node_id_list, write_node_id_list_v3,
     write_string, write_string_v3, write_u8, write_u16, write_u32, write_u64, write_uleb32,
     write_uleb64,
@@ -293,10 +293,12 @@ pub fn decode_kbc(bytes: &[u8]) -> Result<DecodedKbc, KbcError> {
             "sections are not sorted by id".into(),
         ));
     }
-    if entries
-        .windows(2)
-        .any(|pair| pair[0].2 + pair[0].3 > pair[1].2)
-    {
+    if entries.windows(2).any(|pair| {
+        pair[0]
+            .2
+            .checked_add(pair[0].3)
+            .is_none_or(|end| end > pair[1].2)
+    }) {
         return Err(KbcError::MalformedHeader("sections overlap".into()));
     }
 
@@ -411,6 +413,19 @@ pub fn decode_kbc(bytes: &[u8]) -> Result<DecodedKbc, KbcError> {
                 "delta extension index out of range".into(),
             ));
         };
+        let delta_len = omega.deltas[delta_idx].bytes.len();
+        for (offset, lambda) in &relocs {
+            if (*offset as usize) > delta_len {
+                return Err(KbcError::MalformedHeader(
+                    "delta relocation offset out of range".into(),
+                ));
+            }
+            if (lambda.raw_u32() as usize) >= omega.lambdas.len() {
+                return Err(KbcError::MalformedHeader(
+                    "delta relocation target lambda out of range".into(),
+                ));
+            }
+        }
         omega.deltas[delta_idx].align = align.max(1);
         omega.deltas[delta_idx].relocs = relocs;
     }
@@ -536,12 +551,22 @@ fn encode_delta_extensions(omega: &Omega) -> Vec<u8> {
 
 fn decode_delta_extensions(payload: &[u8]) -> Result<Vec<DeltaExtension>, KbcError> {
     let mut reader = Reader::new(payload);
-    let count = reader.u32()? as usize;
+    let count = checked_cap(
+        reader.u32()? as usize,
+        12,
+        reader.remaining(),
+        "delta extensions",
+    )?;
     let mut patches = Vec::with_capacity(count);
     for _ in 0..count {
         let index = reader.u32()?;
         let align = reader.u32()?;
-        let reloc_count = reader.u32()? as usize;
+        let reloc_count = checked_cap(
+            reader.u32()? as usize,
+            8,
+            reader.remaining(),
+            "delta relocations",
+        )?;
         let mut relocs = Vec::with_capacity(reloc_count);
         for _ in 0..reloc_count {
             let offset = reader.u32()?;
@@ -597,7 +622,12 @@ fn encode_writable_deltas_v3(omega: &Omega) -> Option<Vec<u8>> {
 
 fn decode_writable_deltas(payload: &[u8]) -> Result<Vec<u32>, KbcError> {
     let mut reader = Reader::new(payload);
-    let count = reader.u32()? as usize;
+    let count = checked_cap(
+        reader.u32()? as usize,
+        4,
+        reader.remaining(),
+        "writable deltas",
+    )?;
     let mut indices = Vec::with_capacity(count);
     for _ in 0..count {
         indices.push(reader.u32()?);
@@ -607,7 +637,12 @@ fn decode_writable_deltas(payload: &[u8]) -> Result<Vec<u32>, KbcError> {
 
 fn decode_writable_deltas_v3(payload: &[u8]) -> Result<Vec<u32>, KbcError> {
     let mut reader = Reader::new(payload);
-    let count = reader.uleb32()? as usize;
+    let count = checked_cap(
+        reader.uleb32()? as usize,
+        1,
+        reader.remaining(),
+        "v3 writable deltas",
+    )?;
     let mut indices = Vec::with_capacity(count);
     for _ in 0..count {
         indices.push(reader.uleb32()?);
@@ -770,7 +805,7 @@ fn decode_omega(bytes: &[u8]) -> Result<Omega, KbcError> {
     let mut rec_groups = Vec::new();
     let group_count = reader.u32()? as usize;
     for _ in 0..group_count {
-        let count = reader.u32()? as usize;
+        let count = checked_cap(reader.u32()? as usize, 4, reader.remaining(), "rec group")?;
         let mut group = Vec::with_capacity(count);
         for _ in 0..count {
             group.push(read_idx(&mut reader)?);
@@ -815,21 +850,43 @@ fn validate_omega_refs(omega: &Omega) -> Result<(), KbcError> {
         }
     }
     for (_, ty) in omega.types.iter() {
+        let in_bounds = |id: &crate::types::KirTypeId| (id.raw_u32() as usize) < type_len;
         let valid = match ty {
+            KirType::Void
+            | KirType::Bool
+            | KirType::I8
+            | KirType::I16
+            | KirType::I32
+            | KirType::I64
+            | KirType::I128
+            | KirType::U8
+            | KirType::U16
+            | KirType::U32
+            | KirType::U64
+            | KirType::U128
+            | KirType::Isize
+            | KirType::Usize
+            | KirType::F32
+            | KirType::F64
+            | KirType::State(_) => true,
             KirType::Ptr { pointee, .. }
             | KirType::Linear(pointee)
-            | KirType::InteriorMut(pointee) => (pointee.raw_u32() as usize) < type_len,
-            KirType::Struct { fields, .. } => {
-                fields.iter().all(|id| (id.raw_u32() as usize) < type_len)
+            | KirType::Option(pointee)
+            | KirType::Array { elem: pointee, .. }
+            | KirType::Slice { elem: pointee, .. }
+            | KirType::Simd { elem: pointee, .. }
+            | KirType::InteriorMut(pointee) => in_bounds(pointee),
+            KirType::Struct { fields, .. } => fields.iter().all(in_bounds),
+            KirType::TaggedUnion {
+                tag_ty, variants, ..
+            } => {
+                in_bounds(tag_ty)
+                    && variants
+                        .iter()
+                        .all(|variant| variant.fields.iter().all(in_bounds))
             }
-            KirType::Result { ok, err } => {
-                (ok.raw_u32() as usize) < type_len && (err.raw_u32() as usize) < type_len
-            }
-            KirType::FnSig { params, results } => params
-                .iter()
-                .chain(results)
-                .all(|id| (id.raw_u32() as usize) < type_len),
-            _ => true,
+            KirType::Result { ok, err } => in_bounds(ok) && in_bounds(err),
+            KirType::FnSig { params, results } => params.iter().chain(results).all(in_bounds),
         };
         if !valid {
             return Err(KbcError::MalformedHeader(
@@ -891,9 +948,33 @@ fn validate_omega_refs(omega: &Omega) -> Result<(), KbcError> {
                     ));
                 }
             }
-            KirOp::Call { callee, .. } if (callee.raw_u32() as usize) >= lambda_len => {
+            KirOp::Call { callee, .. }
+            | KirOp::TailCall { callee, .. }
+            | KirOp::FuncAddr { callee }
+                if (callee.raw_u32() as usize) >= lambda_len =>
+            {
                 return Err(KbcError::MalformedHeader(
                     "call target is out of bounds".into(),
+                ));
+            }
+            KirOp::CallIndirect { sig: ty, .. }
+            | KirOp::ConstInt { ty, .. }
+            | KirOp::ConstFloat { ty, .. }
+            | KirOp::StackSlot { elem_ty: ty }
+            | KirOp::PtrNull { ptr_ty: ty }
+            | KirOp::PtrCast { dst_ptr_ty: ty, .. }
+            | KirOp::IntCast { dst_ty: ty, .. }
+            | KirOp::SimdSplat { simd_ty: ty, .. }
+            | KirOp::SimdLoad { simd_ty: ty, .. }
+            | KirOp::ResultOk { result_ty: ty, .. }
+            | KirOp::ResultErr { result_ty: ty, .. }
+            | KirOp::OptionSome { opt_ty: ty, .. }
+            | KirOp::OptionNone { opt_ty: ty }
+            | KirOp::SliceMake { slice_ty: ty, .. }
+                if (ty.raw_u32() as usize) >= type_len =>
+            {
+                return Err(KbcError::MalformedHeader(
+                    "op type reference is out of bounds".into(),
                 ));
             }
             _ => {}
@@ -991,12 +1072,22 @@ fn encode_delta_extensions_v3(omega: &Omega) -> Vec<u8> {
 
 fn decode_delta_extensions_v3(payload: &[u8]) -> Result<Vec<DeltaExtension>, KbcError> {
     let mut reader = Reader::new(payload);
-    let count = reader.uleb32()? as usize;
+    let count = checked_cap(
+        reader.uleb32()? as usize,
+        3,
+        reader.remaining(),
+        "v3 delta extensions",
+    )?;
     let mut patches = Vec::with_capacity(count);
     for _ in 0..count {
         let index = reader.uleb32()?;
         let align = reader.uleb32()?;
-        let reloc_count = reader.uleb32()? as usize;
+        let reloc_count = checked_cap(
+            reader.uleb32()? as usize,
+            2,
+            reader.remaining(),
+            "v3 delta relocations",
+        )?;
         let mut relocs = Vec::with_capacity(reloc_count);
         for _ in 0..reloc_count {
             let offset = reader.uleb32()?;
@@ -1085,18 +1176,23 @@ fn decode_omega_v3(bytes: &[u8]) -> Result<Omega, KbcError> {
         return Err(KbcError::MalformedHeader("Omega header mismatch".into()));
     }
 
-    let type_count = reader.uleb32()? as usize;
+    let type_count = checked_cap(reader.uleb32()? as usize, 1, reader.remaining(), "v3 types")?;
     let mut types = Arena::with_capacity(type_count);
     for _ in 0..type_count {
         types.alloc(read_type_v3(&mut reader)?);
     }
-    let value_count = reader.uleb32()? as usize;
+    let value_count = checked_cap(
+        reader.uleb32()? as usize,
+        1,
+        reader.remaining(),
+        "v3 values",
+    )?;
     let mut values = Arena::with_capacity(value_count);
     for _ in 0..value_count {
         let ty = read_idx_v3(&mut reader)?;
         values.alloc(KirValue { ty, producer: None });
     }
-    let node_count = reader.uleb32()? as usize;
+    let node_count = checked_cap(reader.uleb32()? as usize, 2, reader.remaining(), "v3 nodes")?;
     let mut nodes = Arena::with_capacity(node_count);
     for node_index in 0..node_count {
         let op = read_op_v3(&mut reader)?;
@@ -1118,7 +1214,12 @@ fn decode_omega_v3(bytes: &[u8]) -> Result<Omega, KbcError> {
         }
         nodes.alloc(KirNode { op, results });
     }
-    let region_count = reader.uleb32()? as usize;
+    let region_count = checked_cap(
+        reader.uleb32()? as usize,
+        3,
+        reader.remaining(),
+        "v3 regions",
+    )?;
     let mut regions = Arena::with_capacity(region_count);
     for _ in 0..region_count {
         let params = read_id_list_v3(&mut reader)?;
@@ -1130,7 +1231,12 @@ fn decode_omega_v3(bytes: &[u8]) -> Result<Omega, KbcError> {
             results,
         });
     }
-    let lambda_count = reader.uleb32()? as usize;
+    let lambda_count = checked_cap(
+        reader.uleb32()? as usize,
+        4,
+        reader.remaining(),
+        "v3 lambdas",
+    )?;
     let mut lambdas = Arena::with_capacity(lambda_count);
     for _ in 0..lambda_count {
         let name = reader.string_v3()?;
@@ -1152,7 +1258,12 @@ fn decode_omega_v3(bytes: &[u8]) -> Result<Omega, KbcError> {
             root_region,
         });
     }
-    let extern_count = reader.uleb32()? as usize;
+    let extern_count = checked_cap(
+        reader.uleb32()? as usize,
+        3,
+        reader.remaining(),
+        "v3 externs",
+    )?;
     let mut externs = Arena::with_capacity(extern_count);
     for _ in 0..extern_count {
         let name = reader.string_v3()?;
