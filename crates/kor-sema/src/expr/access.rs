@@ -18,6 +18,7 @@ impl Checker<'_> {
         span: TextSpan,
         locals: &mut BTreeMap<SymId, LocalInfo>,
     ) -> Ty {
+        self.check_released_hold_use(name, span);
         if let Some(ty) = self.meta_types.get(&name).cloned() {
             if let Some(value) = self.meta_values.get(&name).cloned() {
                 self.meta_refs.insert(expr_id, value);

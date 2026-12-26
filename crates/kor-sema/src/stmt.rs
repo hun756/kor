@@ -7,11 +7,26 @@ use kor_diag::DiagCode;
 use kor_hir::{DeferKind, HirBlock, HirExprKind, HirStmt, HirStmtKind};
 
 use crate::Checker;
+use crate::holds::HoldState;
 use crate::ownership::{LocalInfo, OwnershipState, SliceProvenance};
 use crate::ty::Ty;
 
 impl Checker<'_> {
     pub(crate) fn check_block(
+        &mut self,
+        block: &HirBlock,
+        expected: Option<Ty>,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Ty {
+        let holds_snapshot = self.holds.clone();
+        let ty = self.check_branch_block(block, expected, locals);
+        self.holds = holds_snapshot;
+        ty
+    }
+
+    /// Checks a block while leaving the active hold state at its exit for
+    /// uniform-join analysis; callers restore the parent state as needed.
+    pub(crate) fn check_branch_block(
         &mut self,
         block: &HirBlock,
         expected: Option<Ty>,
@@ -30,6 +45,14 @@ impl Checker<'_> {
         self.errdefer_consumed = errdefer_snapshot;
         self.defer_used = defer_used_snapshot;
         last
+    }
+
+    pub(crate) fn holds_at(&self) -> HoldState {
+        self.holds.clone()
+    }
+
+    pub(crate) fn set_holds(&mut self, state: HoldState) {
+        self.holds = state;
     }
 
     fn check_stmt(
@@ -138,6 +161,7 @@ impl Checker<'_> {
                 }
                 match value {
                     Some(value) => {
+                        self.check_held_escape(*value, stmt.span);
                         if let Some(path) = self.place_path(*value)
                             && self.this_projection_violation(&path)
                         {
@@ -301,6 +325,12 @@ impl Checker<'_> {
                 }
                 Ty::Void
             }
+            HirStmtKind::Hold {
+                bindings,
+                value,
+                span,
+            } => self.check_hold_stmt(bindings, *value, *span, locals),
+            HirStmtKind::Release { names, span } => self.check_release_stmt(names, *span),
             HirStmtKind::Expr { expr } => self.check_expr(*expr, expected, locals),
         }
     }
