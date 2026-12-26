@@ -429,7 +429,7 @@ fn write_func_sig(output: &mut String, function: &FuncSigItem, interner: &Intern
     }
     let _ = writeln!(
         output,
-        ") -> {} raw={} profiles={:x} recv={} op={:?}/{:?}/sym={} reject={:?} dps={:?} effects={} - {} realm={} held={}",
+        ") -> {} raw={} profiles={:x} recv={} op={:?}/{:?}/sym={}/comm={} verify={} reject={:?} dps={:?} effects={} - {} realm={} held={}",
         function
             .ret_ty
             .as_ref()
@@ -441,6 +441,8 @@ fn write_func_sig(output: &mut String, function: &FuncSigItem, interner: &Intern
         function.is_operator,
         function.operator,
         function.is_symmetric,
+        function.is_commutative,
+        function.is_verify,
         function.reject_reason,
         function.dps_dest.as_ref().map(|(name, ty)| (
             interner.resolve(*name, str::to_string),

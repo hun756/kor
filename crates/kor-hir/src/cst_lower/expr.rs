@@ -206,7 +206,16 @@ impl HirLowerer<'_> {
     fn lower_field_access(&mut self, field: &ast::FieldExpr, span: TextSpan) -> HirExprKind {
         let base = self.expr_or_missing(field.base(), span);
         let name = self.name_of(field.name());
-        HirExprKind::FieldAccess { base, field: name }
+        let is_lens = field
+            .syntax()
+            .children_with_tokens()
+            .filter_map(|element| element.into_token())
+            .any(|token| token.kind() == SyntaxKind::ColonColon);
+        if is_lens {
+            HirExprKind::FieldLens { base, field: name }
+        } else {
+            HirExprKind::FieldAccess { base, field: name }
+        }
     }
 
     fn lower_for(&mut self, for_expr: &ast::ForExpr, span: TextSpan) -> HirExprKind {

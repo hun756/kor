@@ -196,6 +196,8 @@ impl HirLowerer<'_> {
             is_operator: false,
             operator: None,
             is_symmetric: false,
+            is_commutative: false,
+            is_verify: false,
             reject_reason: None,
             generic_params: Vec::new(),
             params: Vec::new(),
@@ -298,6 +300,8 @@ impl HirLowerer<'_> {
             is_operator: false,
             operator: None,
             is_symmetric: false,
+            is_commutative: false,
+            is_verify: false,
             reject_reason: None,
             visibility: Visibility::Internal,
             generic_params,
@@ -715,6 +719,14 @@ impl HirLowerer<'_> {
                 .map(|n| n.text() == "symmetric")
                 .unwrap_or(false)
         });
+        let is_commutative = attrs.iter().any(|attr| {
+            attr.name()
+                .map(|n| n.text() == "commutative")
+                .unwrap_or(false)
+        });
+        let is_verify = attrs
+            .iter()
+            .any(|attr| attr.name().map(|n| n.text() == "verify").unwrap_or(false));
         // For reject attrs, capture the first quoted string from the attribute text.
         let reject_reason = attrs.iter().find_map(|attr| {
             if attr.name()?.text() == "reject" {
@@ -807,6 +819,8 @@ impl HirLowerer<'_> {
             is_operator,
             operator,
             is_symmetric,
+            is_commutative,
+            is_verify,
             reject_reason: reject_reason.clone(),
             visibility,
             generic_params,
@@ -828,6 +842,8 @@ impl HirLowerer<'_> {
             is_operator,
             operator,
             is_symmetric,
+            is_commutative,
+            is_verify,
             reject_reason,
             generic_params: hir_generic_params,
             params,

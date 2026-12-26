@@ -39,6 +39,14 @@ impl Parser<'_> {
                 self.builder.finish_node();
                 continue;
             }
+            if kind == SyntaxKind::ColonColon {
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::FieldExpr.into());
+                self.bump();
+                self.expect(SyntaxKind::Ident);
+                self.builder.finish_node();
+                continue;
+            }
             if kind == SyntaxKind::DotStar {
                 self.builder
                     .start_node_at(checkpoint, SyntaxKind::PostfixDerefExpr.into());

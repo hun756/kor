@@ -125,6 +125,11 @@ pub enum HirExprKind {
         base: HirExprId,
         field: SymId,
     },
+    /// First-class field lens expression `Type::field` or `Type::a::b` (RFC-0008).
+    FieldLens {
+        base: HirExprId,
+        field: SymId,
+    },
     Try(HirExprId),
     Throw(HirExprId),
     Catch {
@@ -349,6 +354,8 @@ pub struct HirFunc {
     pub is_operator: bool,
     pub operator: Option<BinaryOp>,
     pub is_symmetric: bool,
+    pub is_commutative: bool,
+    pub is_verify: bool,
     pub reject_reason: Option<String>,
     pub generic_params: Vec<HirGenericParam>,
     pub params: Vec<ParamSig>,
