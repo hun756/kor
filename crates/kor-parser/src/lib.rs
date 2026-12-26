@@ -215,6 +215,33 @@ impl Parser<'_> {
         None
     }
 
+    fn significant_index(&self, skip: usize) -> Option<usize> {
+        let mut position = self.position;
+        let mut remaining = skip;
+        while let Some(token) = self.tokens.get(position) {
+            if !token.kind.is_trivia() {
+                if remaining == 0 {
+                    return Some(position);
+                }
+                remaining -= 1;
+            }
+            position += 1;
+        }
+        None
+    }
+
+    fn next_significant_after(&self, position: usize) -> usize {
+        let mut position = position + 1;
+        while self
+            .tokens
+            .get(position)
+            .is_some_and(|token| token.kind.is_trivia())
+        {
+            position += 1;
+        }
+        position
+    }
+
     fn kind_at(&self, position: usize) -> Option<SyntaxKind> {
         self.tokens.get(position).map(|token| token.kind)
     }
