@@ -9,8 +9,14 @@ import hir.types {
     MOD_PINNED,
     HirItemKind
 }
-import sema.assoc { findInterfaceMethodDeep }
+import sema.assoc { findInterfaceMethodDeep, triviaEndAt }
 import sema.diag { DiagKind, SemaDiag }
+import sema.effects.mask {
+    EffectMask,
+    FXM_FXF_HAS_USES,
+    effectNameOfBit,
+    fxUsesEffMask
+}
 import sema.model {
     FIELD_ROLE_TAG,
     NONE_ITEM,
@@ -41,7 +47,7 @@ import std.interner { Interner }
 import std.list { List }
 import std.string { String }
 import std.str { Str, StrBuf, strEq }
-import syntax.kind { NO_NODE, NodeKind, SyntaxNode, Token }
+import syntax.kind { NO_NODE, NodeKind, SyntaxNode, Token, TokKind }
 import syntax.tree { firstChildOf, nodeEnd }
 import syntax.parser_core { tokIs }
 import sema.check_types { isPinnedDeclSubst }
@@ -1722,5 +1728,711 @@ export func checkCapSliceCalls(
         )
         (move sliceLabel).free()
         (move msg).free()
+    }
+}
+
+// ------------------------------------------------ RFC-0017 Phase 3 hold/release
+// Seed-safe standalone pass mirroring Stage-0 crates/kor-sema/src/holds.rs.
+// All state lives in local tables (no SemaProgram/SemaField layout changes).
+// Takes realmNames/realmMasks as slices so this module does not depend on
+// whether RealmEnv resides in sema.effects.gates or sema.effects.graph.
+
+meta const HOLD_BAD_MASK: u64 = 1 << 63
+meta const HOLD_ALL_MASK: u64 = 0x1FFFF
+
+export class HoldLeaseEnv {
+    export funcSyms: List<u32>
+    export realmSyms: List<u32>
+    export realmMasks: List<u64>
+    export static func new(): HoldLeaseEnv uses { Alloc.Heap } {
+        return HoldLeaseEnv {
+            funcSyms: List<u32>.new(),
+            realmSyms: List<u32>.new(),
+            realmMasks: List<u64>.new()
+        }
+    }
+}
+
+class HoldState {
+    export frameIds: List<u32>
+    export frameRealmSyms: List<u32>
+    export frameMasks: List<u64>
+    export frameHasRealm: List<u8>
+    export bindNames: List<u32>
+    export bindFrameIds: List<u32>
+    export relNames: List<u32>
+    export relPos: List<usize>
+    export nextId: u32
+    export static func new(): HoldState uses { Alloc.Heap } {
+        return HoldState {
+            frameIds: List<u32>.new(),
+            frameRealmSyms: List<u32>.new(),
+            frameMasks: List<u64>.new(),
+            frameHasRealm: List<u8>.new(),
+            bindNames: List<u32>.new(),
+            bindFrameIds: List<u32>.new(),
+            relNames: List<u32>.new(),
+            relPos: List<usize>.new(),
+            nextId: 1
+        }
+    }
+}
+
+func holdCloneState(src: HoldState): HoldState uses { Alloc.Heap } {
+    let out = HoldState.new()
+    out.frameIds.appendSlice(src.frameIds.asSlice())
+    out.frameRealmSyms.appendSlice(src.frameRealmSyms.asSlice())
+    out.frameMasks.appendSlice(src.frameMasks.asSlice())
+    out.frameHasRealm.appendSlice(src.frameHasRealm.asSlice())
+    out.bindNames.appendSlice(src.bindNames.asSlice())
+    out.bindFrameIds.appendSlice(src.bindFrameIds.asSlice())
+    out.relNames.appendSlice(src.relNames.asSlice())
+    out.relPos.appendSlice(src.relPos.asSlice())
+    out.nextId = src.nextId
+    return move out
+}
+
+func holdRestoreState(inout dst: HoldState, src: HoldState) uses { Alloc.Heap } {
+    dst.frameIds.clear()
+    dst.frameRealmSyms.clear()
+    dst.frameMasks.clear()
+    dst.frameHasRealm.clear()
+    dst.bindNames.clear()
+    dst.bindFrameIds.clear()
+    dst.relNames.clear()
+    dst.relPos.clear()
+    dst.frameIds.appendSlice(src.frameIds.asSlice())
+    dst.frameRealmSyms.appendSlice(src.frameRealmSyms.asSlice())
+    dst.frameMasks.appendSlice(src.frameMasks.asSlice())
+    dst.frameHasRealm.appendSlice(src.frameHasRealm.asSlice())
+    dst.bindNames.appendSlice(src.bindNames.asSlice())
+    dst.bindFrameIds.appendSlice(src.bindFrameIds.asSlice())
+    dst.relNames.appendSlice(src.relNames.asSlice())
+    dst.relPos.appendSlice(src.relPos.asSlice())
+    dst.nextId = src.nextId
+}
+
+func holdLookupRealm(realmNames: u32[], realmMasks: u64[], sym: u32): u64 {
+    for i in 0..realmNames.len {
+        if realmNames[i] == sym {
+            return realmMasks[i]
+        }
+    }
+    return HOLD_BAD_MASK
+}
+
+func holdLookupHeld(env: HoldLeaseEnv, funcSym: u32): i32 {
+    for i in 0..env.funcSyms.len() {
+        if env.funcSyms.asSlice()[i] == funcSym {
+            return i.toI32()
+        }
+    }
+    return -1
+}
+
+func holdEmit(
+    kind: DiagKind,
+    modSym: u32,
+    subjectSym: u32,
+    tokStart: usize,
+    tokLen: u32,
+    msg: Str,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) uses { Alloc.Heap } {
+    diags.push(SemaDiag {
+            msgSym: interner.intern(msg),
+            kind: kind,
+            modSym: modSym,
+            subjectSym: subjectSym,
+            tokStart: tokStart,
+            tokLen: tokLen
+        })
+}
+
+func holdFindFuncName(src: Str, toks: Token[], nd: SyntaxNode): u32 {
+    if nd.firstTok >= toks.len { return 0 }
+    const stop = if nd.firstTok + nd.tokCount > toks.len { toks.len } else { nd.firstTok + nd.tokCount }
+    let i = triviaEndAt(toks, nd.firstTok)
+    while i < stop {
+        if tokIs(src, toks, i, "func") {
+            let nm = triviaEndAt(toks, i + 1)
+            if nm < stop && toks[nm].kind == TokKind.Ident {
+                return toks[nm].sym
+            }
+            return 0
+        }
+        i += 1
+    }
+    return 0
+}
+
+func holdFindBaseRealm(src: Str, toks: Token[], nd: SyntaxNode): u32 {
+    if nd.firstTok >= toks.len { return 0 }
+    const stop = if nd.firstTok + nd.tokCount > toks.len { toks.len } else { nd.firstTok + nd.tokCount }
+    let i = triviaEndAt(toks, nd.firstTok)
+    if i < stop && (tokIs(src, toks, i, "export") || tokIs(src, toks, i, "private") || tokIs(src, toks, i, "internal")) {
+        i = triviaEndAt(toks, i + 1)
+    }
+    if i < stop && tokIs(src, toks, i, "realm") {
+        let r = triviaEndAt(toks, i + 1)
+        if r < stop && toks[r].kind == TokKind.Ident {
+            return toks[r].sym
+        }
+    }
+    return 0
+}
+
+export func collectHeldRealms(
+    inout env: HoldLeaseEnv,
+    src: Str,
+    toks: Token[],
+    nodes: SyntaxNode[],
+    modSym: u32,
+    realmNames: u32[],
+    realmMasks: u64[],
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) uses { Alloc.Heap } {
+    for ni in 0..nodes.len {
+        const nd = nodes[ni]
+        if nd.kind != NodeKind.FuncDecl || nd.firstTok >= toks.len { continue }
+        const funcSym = holdFindFuncName(src, toks, nd)
+        let ch = nd.firstChild
+        while ch != NO_NODE && ch.toUsize() < nodes.len {
+            const cn = nodes[ch.toUsize()]
+            if cn.kind == NodeKind.ContractClause && cn.firstTok < toks.len && tokIs(src, toks, cn.firstTok, "held") {
+                const cstop = if cn.firstTok + cn.tokCount > toks.len { toks.len } else { cn.firstTok + cn.tokCount }
+                let ti = triviaEndAt(toks, cn.firstTok + 1)
+                if ti < cstop && tokIs(src, toks, ti, "{") { ti = triviaEndAt(toks, ti + 1) }
+                if ti < cstop && tokIs(src, toks, ti, "realm") {
+                    ti = triviaEndAt(toks, ti + 1)
+                    if ti < cstop && toks[ti].kind == TokKind.Ident {
+                        const rSym = toks[ti].sym
+                        const mask = holdLookupRealm(realmNames, realmMasks, rSym)
+                        if mask == HOLD_BAD_MASK {
+                            let msg = String.new()
+                            defer { (move msg).free() }
+                            msg.appendBytes("unknown held realm `")
+                            msg.appendBytes(interner.resolve(rSym))
+                            msg.appendByte(b'`')
+                            holdEmit(.UnresolvedImport, modSym, rSym, toks[ti].start, toks[ti].len.toU32(), msg.asStr(), inout interner, inout diags)
+                        } else if funcSym != 0 {
+                            env.funcSyms.push(funcSym)
+                            env.realmSyms.push(rSym)
+                            env.realmMasks.push(mask)
+                        }
+                    }
+                }
+            }
+            ch = cn.nextSibling
+        }
+    }
+}
+
+func holdEffectiveMask(state: HoldState, baseMask: u64, inout hasNarrow: bool, inout lastSym: u32): u64 {
+    let eff = baseMask
+    hasNarrow = false
+    lastSym = 0
+    for i in 0..state.frameIds.len() {
+        if state.frameHasRealm.asSlice()[i] != 0 {
+            eff = eff & state.frameMasks.asSlice()[i]
+            hasNarrow = true
+            lastSym = state.frameRealmSyms.asSlice()[i]
+        }
+    }
+    return eff
+}
+
+func holdBindingFrame(state: HoldState, sym: u32): u32 {
+    let i = state.bindNames.len()
+    while i > 0 {
+        i -= 1
+        if state.bindNames.asSlice()[i] == sym {
+            return state.bindFrameIds.asSlice()[i]
+        }
+    }
+    return 0
+}
+
+func holdIsReleased(state: HoldState, sym: u32): bool {
+    for i in 0..state.relNames.len() {
+        if state.relNames.asSlice()[i] == sym { return true }
+    }
+    return false
+}
+
+func holdUnmarkReleased(inout state: HoldState, sym: u32) {
+    let keepN = List<u32>.new()
+    let keepP = List<usize>.new()
+    for i in 0..state.relNames.len() {
+        if state.relNames.asSlice()[i] != sym {
+            keepN.push(state.relNames.asSlice()[i])
+            keepP.push(state.relPos.asSlice()[i])
+        }
+    }
+    state.relNames.clear()
+    state.relPos.clear()
+    state.relNames.appendSlice(keepN.asSlice())
+    state.relPos.appendSlice(keepP.asSlice())
+}
+
+func holdExtractCallName(src: Str, toks: Token[], nodes: SyntaxNode[], exprId: u32): u32 {
+    if exprId == NO_NODE || exprId.toUsize() >= nodes.len { return 0 }
+    let cur = exprId
+    if nodes[cur.toUsize()].kind == NodeKind.TryExpr {
+        const inner = firstChildOf(nodes, cur)
+        if inner == NO_NODE { return 0 }
+        cur = inner
+    }
+    if nodes[cur.toUsize()].kind != NodeKind.CallExpr { return 0 }
+    const calleeId = firstChildOf(nodes, cur)
+    if calleeId == NO_NODE || calleeId.toUsize() >= nodes.len { return 0 }
+    const cn = nodes[calleeId.toUsize()]
+    if cn.firstTok >= toks.len { return 0 }
+    const stop = if cn.firstTok + cn.tokCount > toks.len { toks.len } else { cn.firstTok + cn.tokCount }
+    let lastIdent: u32 = 0
+    for ti in cn.firstTok..stop {
+        if toks[ti].kind == TokKind.Ident { lastIdent = toks[ti].sym }
+    }
+    return lastIdent
+}
+
+func holdCheckCalleeEffect(
+    prog: SemaProgram,
+    state: HoldState,
+    baseMask: u64,
+    calleeSym: u32,
+    modSym: u32,
+    tokStart: usize,
+    tokLen: u32,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) uses { Alloc.Heap } {
+    if calleeSym == 0 { return }
+    let hasNarrow = false
+    let realmSym: u32 = 0
+    const eff = holdEffectiveMask(state, baseMask, inout hasNarrow, inout realmSym)
+    if !hasNarrow { return }
+    if prog.fxInferred.len() != prog.items.len() { return }
+    for ii in 0..prog.items.len() {
+        const it = prog.items.asSlice()[ii]
+        if it.kind != HirItemKind.Func || it.nameSym != calleeSym { continue }
+        let actual = prog.fxInferred.asSlice()[ii]
+        if (it.fxFlags & FXM_FXF_HAS_USES) != 0 {
+            actual = actual | fxUsesEffMask(it.fxUses)
+        }
+        const excess = actual & ~eff
+        if excess == 0 { return }
+        let msg = String.new()
+        defer { (move msg).free() }
+        msg.appendBytes("effect(s) ")
+        let bit: u64 = 1
+        let first = true
+        for _b in 0..17 {
+            if (excess & bit) != 0 {
+                if !first { msg.appendBytes(", ") }
+                msg.appendBytes(effectNameOfBit(EffectMask.of(bit)))
+                first = false
+            }
+            bit = bit << 1
+        }
+        if first { msg.appendByte(b'?') }
+        msg.appendBytes(" forbidden by active held realm `")
+        msg.appendBytes(interner.resolve(realmSym))
+        msg.appendByte(b'`')
+        holdEmit(.EffectPropertyForbidden, modSym, calleeSym, tokStart, tokLen, msg.asStr(), inout interner, inout diags)
+        return
+    }
+}
+
+func holdScanExprRefs(
+    prog: SemaProgram,
+    env: HoldLeaseEnv,
+    state: HoldState,
+    baseMask: u64,
+    src: Str,
+    toks: Token[],
+    nodes: SyntaxNode[],
+    nodeId: u32,
+    modSym: u32,
+    isEscape: bool,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) uses { Alloc.Heap } {
+    if nodeId == NO_NODE || nodeId.toUsize() >= nodes.len { return }
+    const nd = nodes[nodeId.toUsize()]
+    if nd.kind == NodeKind.IdentExpr && nd.firstTok < toks.len && toks[nd.firstTok].kind == TokKind.Ident {
+        const sym = toks[nd.firstTok].sym
+        if holdIsReleased(state, sym) {
+            let msg = String.new()
+            defer { (move msg).free() }
+            msg.appendBytes("released held binding `")
+            msg.appendBytes(interner.resolve(sym))
+            msg.appendBytes("` cannot be used")
+            holdEmit(.RegionEscapeViolation, modSym, sym, toks[nd.firstTok].start, toks[nd.firstTok].len.toU32(), msg.asStr(), inout interner, inout diags)
+        } else if isEscape && holdBindingFrame(state, sym) != 0 {
+            let msg = String.new()
+            defer { (move msg).free() }
+            msg.appendBytes("held binding `")
+            msg.appendBytes(interner.resolve(sym))
+            msg.appendBytes("` cannot escape its lease scope")
+            holdEmit(.RegionEscapeViolation, modSym, sym, toks[nd.firstTok].start, toks[nd.firstTok].len.toU32(), msg.asStr(), inout interner, inout diags)
+        }
+        return
+    }
+    if nd.kind == NodeKind.CallExpr && nd.firstTok < toks.len {
+        const calleeSym = holdExtractCallName(src, toks, nodes, nodeId)
+        holdCheckCalleeEffect(prog, state, baseMask, calleeSym, modSym, toks[nd.firstTok].start, toks[nd.firstTok].len.toU32(), inout interner, inout diags)
+    }
+    let ch = nd.firstChild
+    while ch != NO_NODE && ch.toUsize() < nodes.len {
+        holdScanExprRefs(prog, env, state, baseMask, src, toks, nodes, ch, modSym, isEscape, inout interner, inout diags)
+        ch = nodes[ch.toUsize()].nextSibling
+    }
+}
+
+func holdStacksEqual(a: HoldState, b: HoldState): bool {
+    if a.frameIds.len() != b.frameIds.len() { return false }
+    for i in 0..a.frameIds.len() {
+        if a.frameIds.asSlice()[i] != b.frameIds.asSlice()[i] { return false }
+    }
+    return true
+}
+
+func holdMergeReleased(inout dst: HoldState, src: HoldState) uses { Alloc.Heap } {
+    for i in 0..src.relNames.len() {
+        const nm = src.relNames.asSlice()[i]
+        if !holdIsReleased(dst, nm) {
+            dst.relNames.push(nm)
+            dst.relPos.push(src.relPos.asSlice()[i])
+        }
+    }
+}
+
+func holdWalkHoldStmt(
+    prog: SemaProgram,
+    env: HoldLeaseEnv,
+    inout state: HoldState,
+    baseMask: u64,
+    src: Str,
+    toks: Token[],
+    nodes: SyntaxNode[],
+    nd: SyntaxNode,
+    modSym: u32,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) uses { Alloc.Heap } {
+    const stop = if nd.firstTok + nd.tokCount > toks.len { toks.len } else { nd.firstTok + nd.tokCount }
+    // Locate the single RHS child expression (last child of VarStmt).
+    let exprId = NO_NODE
+    let ch = nd.firstChild
+    while ch != NO_NODE && ch.toUsize() < nodes.len {
+        exprId = ch
+        ch = nodes[ch.toUsize()].nextSibling
+    }
+    const calleeSym = holdExtractCallName(src, toks, nodes, exprId)
+    if calleeSym == 0 {
+        holdEmit(.UnexpectedToken, modSym, 0, toks[nd.firstTok].start, toks[nd.firstTok].len.toU32(), "hold RHS must be a single direct yield call (optional `try`)", inout interner, inout diags)
+    }
+    if exprId != NO_NODE {
+        holdScanExprRefs(prog, env, state, baseMask, src, toks, nodes, exprId, modSym, false, inout interner, inout diags)
+    }
+    let bNames = List<u32>.new()
+    let ti = triviaEndAt(toks, nd.firstTok + 1)
+    while ti < stop && !tokIs(src, toks, ti, "=") {
+        if toks[ti].kind == TokKind.Ident && !tokIs(src, toks, ti, "in") && !tokIs(src, toks, ti, "inout") && !tokIs(src, toks, ti, "move") {
+            bNames.push(toks[ti].sym)
+        }
+        ti += 1
+    }
+    if bNames.len() == 0 { return }
+    const id = state.nextId
+    state.nextId += 1
+    let rSym: u32 = 0
+    let rMask: u64 = HOLD_ALL_MASK
+    let hasR: u8 = 0
+    if calleeSym != 0 {
+        const hi = holdLookupHeld(env, calleeSym)
+        if hi >= 0 {
+            rSym = env.realmSyms.asSlice()[hi.toUsize()]
+            rMask = env.realmMasks.asSlice()[hi.toUsize()]
+            hasR = 1
+        }
+    }
+    state.frameIds.push(id)
+    state.frameRealmSyms.push(rSym)
+    state.frameMasks.push(rMask)
+    state.frameHasRealm.push(hasR)
+    for bi in 0..bNames.len() {
+        const nm = bNames.asSlice()[bi]
+        state.bindNames.push(nm)
+        state.bindFrameIds.push(id)
+        holdUnmarkReleased(inout state, nm)
+    }
+}
+
+func holdWalkReleaseStmt(
+    inout state: HoldState,
+    src: Str,
+    toks: Token[],
+    nd: SyntaxNode,
+    modSym: u32,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) uses { Alloc.Heap } {
+    const stop = if nd.firstTok + nd.tokCount > toks.len { toks.len } else { nd.firstTok + nd.tokCount }
+    let names = List<u32>.new()
+    for ti in (nd.firstTok + 1)..stop {
+        if toks[ti].kind == TokKind.Ident {
+            names.push(toks[ti].sym)
+        }
+    }
+    if names.len() == 0 { return }
+    const topIdx = state.frameIds.len()
+    const topId: u32 = if topIdx > 0 { state.frameIds.asSlice()[topIdx - 1] } else { 0 }
+    let ok = true
+    for ni in 0..names.len() {
+        const nm = names.asSlice()[ni]
+        const fid = holdBindingFrame(state, nm)
+        if fid == 0 {
+            let msg = String.new()
+            defer { (move msg).free() }
+            if holdIsReleased(state, nm) {
+                msg.appendBytes("held binding `")
+                msg.appendBytes(interner.resolve(nm))
+                msg.appendBytes("` was already released")
+            } else {
+                msg.appendByte(b'`')
+                msg.appendBytes(interner.resolve(nm))
+                msg.appendBytes("` is not an active held binding")
+            }
+            holdEmit(.UseAfterMove, modSym, nm, toks[nd.firstTok].start, toks[nd.firstTok].len.toU32(), msg.asStr(), inout interner, inout diags)
+            ok = false
+        } else if fid != topId {
+            let msg = String.new()
+            defer { (move msg).free() }
+            msg.appendBytes("hold release must be LIFO: `")
+            msg.appendBytes(interner.resolve(nm))
+            msg.appendBytes("` is not the innermost active hold")
+            holdEmit(.ExclusivityViolation, modSym, nm, toks[nd.firstTok].start, toks[nd.firstTok].len.toU32(), msg.asStr(), inout interner, inout diags)
+            ok = false
+        }
+    }
+    if !ok || topIdx == 0 { return }
+    // Verify exact tuple pattern match in order.
+    let topNames = List<u32>.new()
+    for bi in 0..state.bindNames.len() {
+        if state.bindFrameIds.asSlice()[bi] == topId {
+            topNames.push(state.bindNames.asSlice()[bi])
+        }
+    }
+    let matchOk = topNames.len() == names.len()
+    if matchOk {
+        for k in 0..names.len() {
+            if topNames.asSlice()[k] != names.asSlice()[k] { matchOk = false }
+        }
+    }
+    if !matchOk {
+        holdEmit(.ExclusivityViolation, modSym, 0, toks[nd.firstTok].start, toks[nd.firstTok].len.toU32(), "release bindings must match the active hold pattern in order", inout interner, inout diags)
+        return
+    }
+    state.frameIds.truncate(topIdx - 1)
+    state.frameRealmSyms.truncate(topIdx - 1)
+    state.frameMasks.truncate(topIdx - 1)
+    state.frameHasRealm.truncate(topIdx - 1)
+    let keepN = List<u32>.new()
+    let keepF = List<u32>.new()
+    for bi in 0..state.bindNames.len() {
+        if state.bindFrameIds.asSlice()[bi] != topId {
+            keepN.push(state.bindNames.asSlice()[bi])
+            keepF.push(state.bindFrameIds.asSlice()[bi])
+        }
+    }
+    state.bindNames.clear()
+    state.bindFrameIds.clear()
+    state.bindNames.appendSlice(keepN.asSlice())
+    state.bindFrameIds.appendSlice(keepF.asSlice())
+    for k in 0..topNames.len() {
+        state.relNames.push(topNames.asSlice()[k])
+        state.relPos.push(toks[nd.firstTok].start)
+    }
+}
+
+func holdWalkBlock(
+    prog: SemaProgram,
+    env: HoldLeaseEnv,
+    inout state: HoldState,
+    baseMask: u64,
+    src: Str,
+    toks: Token[],
+    nodes: SyntaxNode[],
+    blockId: u32,
+    modSym: u32,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+): bool uses { Alloc.Heap } {
+    if blockId == NO_NODE || blockId.toUsize() >= nodes.len { return false }
+    let diverges = false
+    let ch = nodes[blockId.toUsize()].firstChild
+    while ch != NO_NODE && ch.toUsize() < nodes.len {
+        const d = holdWalkStmt(prog, env, inout state, baseMask, src, toks, nodes, ch, modSym, inout interner, inout diags)
+        if d { diverges = true }
+        ch = nodes[ch.toUsize()].nextSibling
+    }
+    return diverges
+}
+
+func holdWalkStmt(
+    prog: SemaProgram,
+    env: HoldLeaseEnv,
+    inout state: HoldState,
+    baseMask: u64,
+    src: Str,
+    toks: Token[],
+    nodes: SyntaxNode[],
+    stmtId: u32,
+    modSym: u32,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+): bool uses { Alloc.Heap } {
+    if stmtId == NO_NODE || stmtId.toUsize() >= nodes.len { return false }
+    const nd = nodes[stmtId.toUsize()]
+    if nd.kind == NodeKind.Block {
+        return holdWalkBlock(prog, env, inout state, baseMask, src, toks, nodes, stmtId, modSym, inout interner, inout diags)
+    }
+    if nd.kind == NodeKind.VarStmt && nd.firstTok < toks.len {
+        if tokIs(src, toks, nd.firstTok, "hold") {
+            holdWalkHoldStmt(prog, env, inout state, baseMask, src, toks, nodes, nd, modSym, inout interner, inout diags)
+            return false
+        }
+        holdScanExprRefs(prog, env, state, baseMask, src, toks, nodes, stmtId, modSym, false, inout interner, inout diags)
+        return false
+    }
+    if nd.kind == NodeKind.ExprStmt && nd.firstTok < toks.len && tokIs(src, toks, nd.firstTok, "release") {
+        holdWalkReleaseStmt(inout state, src, toks, nd, modSym, inout interner, inout diags)
+        return false
+    }
+    if nd.kind == NodeKind.ReturnStmt || nd.kind == NodeKind.ThrowStmt {
+        holdScanExprRefs(prog, env, state, baseMask, src, toks, nodes, stmtId, modSym, true, inout interner, inout diags)
+        return true
+    }
+    if nd.kind == NodeKind.IfExpr {
+        const condId = nd.firstChild
+        if condId != NO_NODE {
+            holdScanExprRefs(prog, env, state, baseMask, src, toks, nodes, condId, modSym, false, inout interner, inout diags)
+        }
+        const thenId = if condId != NO_NODE { nodes[condId.toUsize()].nextSibling } else { NO_NODE }
+        const elseId = if thenId != NO_NODE { nodes[thenId.toUsize()].nextSibling } else { NO_NODE }
+        const before = holdCloneState(state)
+        let thenState = holdCloneState(before)
+        const thenDiv = holdWalkStmt(prog, env, inout thenState, baseMask, src, toks, nodes, thenId, modSym, inout interner, inout diags)
+        let elseState = holdCloneState(before)
+        const elseDiv = if elseId != NO_NODE {
+            const ec = if nodes[elseId.toUsize()].kind == NodeKind.ElseBranch { firstChildOf(nodes, elseId) } else { elseId }
+            holdWalkStmt(prog, env, inout elseState, baseMask, src, toks, nodes, ec, modSym, inout interner, inout diags)
+        } else {
+            false
+        }
+        if thenDiv && elseDiv {
+            return true
+        }
+        if thenDiv {
+            holdRestoreState(inout state, elseState)
+            return false
+        }
+        if elseDiv {
+            holdRestoreState(inout state, thenState)
+            return false
+        }
+        if !holdStacksEqual(thenState, elseState) {
+            holdEmit(.AsymmetricLinearBranch, modSym, 0, toks[nd.firstTok].start, toks[nd.firstTok].len.toU32(), "asymmetric hold release across join", inout interner, inout diags)
+            return false
+        }
+        holdRestoreState(inout state, thenState)
+        holdMergeReleased(inout state, elseState)
+        return false
+    }
+    if nd.kind == NodeKind.SwitchExpr {
+        const scrId = nd.firstChild
+        if scrId != NO_NODE {
+            holdScanExprRefs(prog, env, state, baseMask, src, toks, nodes, scrId, modSym, false, inout interner, inout diags)
+        }
+        const before = holdCloneState(state)
+        let hasLive = false
+        let firstLive = HoldState.new()
+        let ch = if scrId != NO_NODE { nodes[scrId.toUsize()].nextSibling } else { NO_NODE }
+        while ch != NO_NODE && ch.toUsize() < nodes.len {
+            const arm = nodes[ch.toUsize()]
+            if arm.kind == NodeKind.SwitchArm {
+                let bodyId = NO_NODE
+                let ac = arm.firstChild
+                while ac != NO_NODE && ac.toUsize() < nodes.len {
+                    bodyId = ac
+                    ac = nodes[ac.toUsize()].nextSibling
+                }
+                let armState = holdCloneState(before)
+                const armDiv = holdWalkStmt(prog, env, inout armState, baseMask, src, toks, nodes, bodyId, modSym, inout interner, inout diags)
+                if !armDiv {
+                    if !hasLive {
+                        firstLive = holdCloneState(armState)
+                        hasLive = true
+                    } else if !holdStacksEqual(firstLive, armState) {
+                        holdEmit(.AsymmetricLinearBranch, modSym, 0, toks[nd.firstTok].start, toks[nd.firstTok].len.toU32(), "asymmetric hold release across switch join", inout interner, inout diags)
+                        return false
+                    } else {
+                        holdMergeReleased(inout firstLive, armState)
+                    }
+                }
+            }
+            ch = arm.nextSibling
+        }
+        if !hasLive { return true }
+        holdRestoreState(inout state, firstLive)
+        return false
+    }
+    if nd.kind == NodeKind.ExprStmt {
+        const inner = firstChildOf(nodes, stmtId)
+        if inner != NO_NODE {
+            return holdWalkStmt(prog, env, inout state, baseMask, src, toks, nodes, inner, modSym, inout interner, inout diags)
+        }
+        return false
+    }
+    holdScanExprRefs(prog, env, state, baseMask, src, toks, nodes, stmtId, modSym, false, inout interner, inout diags)
+    return false
+}
+
+export func checkHoldLeases(
+    prog: SemaProgram,
+    env: HoldLeaseEnv,
+    src: Str,
+    toks: Token[],
+    nodes: SyntaxNode[],
+    modSym: u32,
+    realmNames: u32[],
+    realmMasks: u64[],
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) uses { Alloc.Heap } {
+    for ni in 0..nodes.len {
+        const nd = nodes[ni]
+        if nd.kind != NodeKind.FuncDecl || nd.firstTok >= toks.len { continue }
+        const baseSym = holdFindBaseRealm(src, toks, nd)
+        let baseMask: u64 = HOLD_ALL_MASK
+        if baseSym != 0 {
+            const bm = holdLookupRealm(realmNames, realmMasks, baseSym)
+            if bm != HOLD_BAD_MASK { baseMask = bm }
+        }
+        let bodyId = NO_NODE
+        let ch = nd.firstChild
+        while ch != NO_NODE && ch.toUsize() < nodes.len {
+            if nodes[ch.toUsize()].kind == NodeKind.Block {
+                bodyId = ch
+            }
+            ch = nodes[ch.toUsize()].nextSibling
+        }
+        if bodyId == NO_NODE { continue }
+        let state = HoldState.new()
+        const _d = holdWalkBlock(prog, env, inout state, baseMask, src, toks, nodes, bodyId, modSym, inout interner, inout diags)
     }
 }
