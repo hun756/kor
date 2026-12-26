@@ -1866,3 +1866,82 @@ fn simd_ops_kbc_roundtrip_and_verify() {
     // Rejected: sqrt is float-only (int vector result type also mismatched).
     assert!(crate::verify::verify_module(&build("int_sqrt"), u64::MAX).is_err());
 }
+
+#[test]
+fn kbc_codec_rejects_oversized_counts_without_oom() {
+    let mut reader = super::codec::Reader::new(&[0xFF, 0xFF, 0xFF, 0xFF]);
+    assert!(super::codec::read_id_list(&mut reader).is_err());
+    let mut reader = super::codec::Reader::new(&[0xFF, 0xFF, 0xFF, 0xFF]);
+    assert!(super::codec::read_node_id_list(&mut reader).is_err());
+    // uleb32 encoding of ((16_777_217 << 1) | 1) consecutive run
+    let mut encoded = Vec::new();
+    super::codec::write_uleb32(&mut encoded, ((16 * 1024 * 1024 + 1) << 1) | 1);
+    super::codec::write_uleb32(&mut encoded, 0);
+    let mut reader = super::codec::Reader::new(&encoded);
+    assert!(super::codec::read_u32_list_v3(&mut reader).is_err());
+    // Non-consecutive v3 list claiming more elements than bytes remain
+    let mut encoded = Vec::new();
+    super::codec::write_uleb32(&mut encoded, 100 << 1);
+    let mut reader = super::codec::Reader::new(&encoded);
+    assert!(super::codec::read_u32_list_v3(&mut reader).is_err());
+}
+
+#[test]
+fn kbc_codec_rejects_offset_overflow_in_getters() {
+    let bytes = [0u8; 16];
+    assert!(super::codec::get_u16(&bytes, usize::MAX).is_err());
+    assert!(super::codec::get_u32(&bytes, usize::MAX - 2).is_err());
+    assert!(super::codec::get_u64(&bytes, usize::MAX - 4).is_err());
+}
+
+#[test]
+fn validate_omega_refs_catches_option_and_tail_call_oob() {
+    let mut builder = KirBuilder::new("oob_refs");
+    let i32_ty = builder.ty_i32();
+    let sig = builder.ty_fn_sig(vec![], vec![i32_ty]);
+    let region = builder.begin_region(vec![]).unwrap();
+    let val = builder.emit_const_int(i32_ty, 1).unwrap();
+    builder.finish_region(region, vec![val]).unwrap();
+    let main = builder.begin_lambda("main", sig, CallingConv::Kor);
+    builder.finish_lambda(main, region);
+    let mut omega = builder.finish();
+    assert!(super::validate_omega_refs(&omega).is_ok());
+
+    let bogus_ty = kor_base::Idx::from_usize(999).unwrap();
+    omega.types.alloc(KirType::Option(bogus_ty));
+    assert!(super::validate_omega_refs(&omega).is_err());
+
+    let mut omega2 = {
+        let mut b = KirBuilder::new("oob_op_ty");
+        let i32_ty = b.ty_i32();
+        let sig = b.ty_fn_sig(vec![], vec![i32_ty]);
+        let r = b.begin_region(vec![]).unwrap();
+        let v = b.emit_const_int(i32_ty, 1).unwrap();
+        b.finish_region(r, vec![v]).unwrap();
+        let m = b.begin_lambda("main", sig, CallingConv::Kor);
+        b.finish_lambda(m, r);
+        b.finish()
+    };
+    let bogus_fn = kor_base::Idx::from_usize(999).unwrap();
+    let node_id = omega2.regions[region].nodes[0];
+    omega2.nodes[node_id].op = KirOp::FuncAddr { callee: bogus_fn };
+    assert!(super::validate_omega_refs(&omega2).is_err());
+
+    let mut omega3 = {
+        let mut b = KirBuilder::new("oob_const_ty");
+        let i32_ty = b.ty_i32();
+        let sig = b.ty_fn_sig(vec![], vec![i32_ty]);
+        let r = b.begin_region(vec![]).unwrap();
+        let v = b.emit_const_int(i32_ty, 1).unwrap();
+        b.finish_region(r, vec![v]).unwrap();
+        let m = b.begin_lambda("main", sig, CallingConv::Kor);
+        b.finish_lambda(m, r);
+        b.finish()
+    };
+    let node_id3 = omega3.regions[region].nodes[0];
+    omega3.nodes[node_id3].op = KirOp::ConstInt {
+        ty: bogus_ty,
+        value: 0,
+    };
+    assert!(super::validate_omega_refs(&omega3).is_err());
+}

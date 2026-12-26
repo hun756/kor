@@ -4,7 +4,7 @@ use crate::ir::KirOp;
 
 use super::KbcError;
 use super::codec::{
-    Reader, read_const_int_v3, read_id_list, read_id_list_v3, read_idx, read_idx_v3,
+    Reader, checked_cap, read_const_int_v3, read_id_list, read_id_list_v3, read_idx, read_idx_v3,
     read_opt_id_v3, read_optional_idx, read_u32_list_v3, write_const_int_v3, write_i128,
     write_id_list, write_id_list_v3, write_opt_id_v3, write_optional_idx, write_u8, write_u16,
     write_u32, write_u32_list_v3, write_u64, write_uleb32, write_uleb64,
@@ -508,7 +508,12 @@ pub(super) fn read_op(reader: &mut Reader<'_>) -> Result<KirOp, KbcError> {
         18 => {
             let cond = read_idx(reader)?;
             let inputs = read_id_list(reader)?;
-            let count = reader.u32()? as usize;
+            let count = checked_cap(
+                reader.u32()? as usize,
+                4,
+                reader.remaining(),
+                "gamma branches",
+            )?;
             let mut branches = Vec::with_capacity(count);
             for _ in 0..count {
                 branches.push(read_idx(reader)?);

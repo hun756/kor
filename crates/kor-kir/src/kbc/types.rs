@@ -4,8 +4,8 @@ use crate::types::{KirType, KirTypeId, KirUnionVariant, StateKind};
 
 use super::KbcError;
 use super::codec::{
-    Reader, read_idx, read_idx_v3, read_u32_list_v3, write_string, write_string_v3, write_u8,
-    write_u32, write_u32_list_v3, write_u64, write_uleb32, write_uleb64,
+    Reader, checked_cap, read_idx, read_idx_v3, read_u32_list_v3, write_string, write_string_v3,
+    write_u8, write_u32, write_u32_list_v3, write_u64, write_uleb32, write_uleb64,
 };
 
 pub(super) fn write_type(output: &mut Vec<u8>, ty: &KirType) {
@@ -182,7 +182,12 @@ pub(super) fn read_type(reader: &mut Reader<'_>) -> Result<KirType, KbcError> {
             let fields = read_type_ids(reader)?;
             let size = reader.u32()?;
             let align = reader.u32()?;
-            let count = reader.u32()? as usize;
+            let count = checked_cap(
+                reader.u32()? as usize,
+                4,
+                reader.remaining(),
+                "struct offsets",
+            )?;
             let mut offsets = Vec::with_capacity(count);
             for _ in 0..count {
                 offsets.push(reader.u32()?);
@@ -209,11 +214,21 @@ pub(super) fn read_type(reader: &mut Reader<'_>) -> Result<KirType, KbcError> {
         23 => {
             let name = reader.string()?;
             let tag_ty = read_idx(reader)?;
-            let count = reader.u32()? as usize;
+            let count = checked_cap(
+                reader.u32()? as usize,
+                8,
+                reader.remaining(),
+                "union variants",
+            )?;
             let mut variants = Vec::with_capacity(count);
             for _ in 0..count {
                 let fields = read_type_ids(reader)?;
-                let offset_count = reader.u32()? as usize;
+                let offset_count = checked_cap(
+                    reader.u32()? as usize,
+                    4,
+                    reader.remaining(),
+                    "union variant offsets",
+                )?;
                 let mut field_offsets = Vec::with_capacity(offset_count);
                 for _ in 0..offset_count {
                     field_offsets.push(reader.u32()?);
@@ -245,7 +260,7 @@ pub(super) fn read_type(reader: &mut Reader<'_>) -> Result<KirType, KbcError> {
 }
 
 fn read_type_ids(reader: &mut Reader<'_>) -> Result<Vec<KirTypeId>, KbcError> {
-    let count = reader.u32()? as usize;
+    let count = checked_cap(reader.u32()? as usize, 4, reader.remaining(), "type ids")?;
     let mut values = Vec::with_capacity(count);
     for _ in 0..count {
         values.push(read_idx(reader)?);
@@ -437,7 +452,12 @@ pub(super) fn read_type_v3(reader: &mut Reader<'_>) -> Result<KirType, KbcError>
         23 => {
             let name = reader.string_v3()?;
             let tag_ty = read_idx_v3(reader)?;
-            let count = reader.uleb32()? as usize;
+            let count = checked_cap(
+                reader.uleb32()? as usize,
+                2,
+                reader.remaining(),
+                "v3 union variants",
+            )?;
             let mut variants = Vec::with_capacity(count);
             for _ in 0..count {
                 let fields = read_type_ids_v3(reader)?;

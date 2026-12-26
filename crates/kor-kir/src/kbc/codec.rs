@@ -183,8 +183,27 @@ pub(super) fn write_node_id_list(output: &mut Vec<u8>, values: &[crate::ir::KirN
     }
 }
 
+const MAX_CONSECUTIVE_LIST_LEN: usize = 16 * 1024 * 1024;
+
+pub(super) fn checked_cap(
+    count: usize,
+    min_elem_bytes: usize,
+    remaining: usize,
+    label: &str,
+) -> Result<usize, KbcError> {
+    let needed = count
+        .checked_mul(min_elem_bytes)
+        .ok_or_else(|| KbcError::MalformedHeader(format!("{label} count overflow")))?;
+    if needed > remaining {
+        return Err(KbcError::MalformedHeader(format!(
+            "{label} count exceeds remaining payload"
+        )));
+    }
+    Ok(count)
+}
+
 pub(super) fn read_id_list(reader: &mut Reader<'_>) -> Result<Vec<crate::ir::KirValId>, KbcError> {
-    let count = reader.u32()? as usize;
+    let count = checked_cap(reader.u32()? as usize, 4, reader.remaining(), "id list")?;
     let mut values = Vec::with_capacity(count);
     for _ in 0..count {
         values.push(read_idx(reader)?);
@@ -195,7 +214,12 @@ pub(super) fn read_id_list(reader: &mut Reader<'_>) -> Result<Vec<crate::ir::Kir
 pub(super) fn read_node_id_list(
     reader: &mut Reader<'_>,
 ) -> Result<Vec<crate::ir::KirNodeId>, KbcError> {
-    let count = reader.u32()? as usize;
+    let count = checked_cap(
+        reader.u32()? as usize,
+        4,
+        reader.remaining(),
+        "node id list",
+    )?;
     let mut values = Vec::with_capacity(count);
     for _ in 0..count {
         values.push(read_idx(reader)?);
@@ -216,24 +240,33 @@ pub(super) fn put_u64(bytes: &mut [u8], offset: usize, value: u64) {
 }
 
 pub(super) fn get_u16(bytes: &[u8], offset: usize) -> Result<u16, KbcError> {
+    let end = offset
+        .checked_add(2)
+        .ok_or_else(|| KbcError::MalformedHeader("u16 offset overflow".into()))?;
     bytes
-        .get(offset..offset + 2)
+        .get(offset..end)
         .and_then(|slice| slice.try_into().ok())
         .map(u16::from_le_bytes)
         .ok_or_else(|| KbcError::MalformedHeader("truncated u16".into()))
 }
 
 pub(super) fn get_u32(bytes: &[u8], offset: usize) -> Result<u32, KbcError> {
+    let end = offset
+        .checked_add(4)
+        .ok_or_else(|| KbcError::MalformedHeader("u32 offset overflow".into()))?;
     bytes
-        .get(offset..offset + 4)
+        .get(offset..end)
         .and_then(|slice| slice.try_into().ok())
         .map(u32::from_le_bytes)
         .ok_or_else(|| KbcError::MalformedHeader("truncated u32".into()))
 }
 
 pub(super) fn get_u64(bytes: &[u8], offset: usize) -> Result<u64, KbcError> {
+    let end = offset
+        .checked_add(8)
+        .ok_or_else(|| KbcError::MalformedHeader("u64 offset overflow".into()))?;
     bytes
-        .get(offset..offset + 8)
+        .get(offset..end)
         .and_then(|slice| slice.try_into().ok())
         .map(u64::from_le_bytes)
         .ok_or_else(|| KbcError::MalformedHeader("truncated u64".into()))
@@ -330,6 +363,11 @@ pub(super) fn read_u32_list_v3(reader: &mut Reader<'_>) -> Result<Vec<u32>, KbcE
     let header = reader.uleb32()?;
     let count = (header >> 1) as usize;
     if header & 1 == 1 {
+        if count > MAX_CONSECUTIVE_LIST_LEN {
+            return Err(KbcError::MalformedHeader(
+                "consecutive id list exceeds maximum length".into(),
+            ));
+        }
         let base = reader.uleb32()?;
         let mut values = Vec::with_capacity(count);
         for offset in 0..count {
@@ -340,6 +378,7 @@ pub(super) fn read_u32_list_v3(reader: &mut Reader<'_>) -> Result<Vec<u32>, KbcE
         }
         Ok(values)
     } else {
+        let count = checked_cap(count, 1, reader.remaining(), "v3 u32 list")?;
         let mut values = Vec::with_capacity(count);
         for _ in 0..count {
             values.push(reader.uleb32()?);
