@@ -291,6 +291,39 @@ impl Parser<'_> {
             && self.peek_significant(skip + 2) != Some(SyntaxKind::Eq)
     }
 
+    /// RFC-0017 Phase 3: optional `held { realm NAME }` clause on a function
+    /// signature, wrapped in a `ConstraintExpr` envelope with direct `held`,
+    /// `realm` and realm-name identifier tokens.
+    fn at_held_clause(&self) -> bool {
+        self.at_contextual(0, "held") && self.peek_significant(1) == Some(SyntaxKind::LBrace)
+    }
+
+    fn parse_held_clause_opt(&mut self) {
+        self.consume_trivia();
+        if !self.at_held_clause() {
+            return;
+        }
+        self.builder.start_node(SyntaxKind::ConstraintExpr.into());
+        self.bump(); // contextual `held`
+        self.consume_trivia();
+        self.expect(SyntaxKind::LBrace);
+        self.consume_trivia();
+        if self.at_contextual(0, "realm") {
+            self.bump();
+            self.consume_trivia();
+            self.expect(SyntaxKind::Ident);
+        } else {
+            self.error_here(
+                DiagCode::UnexpectedToken,
+                "expected `realm NAME` in held clause",
+            );
+        }
+        self.consume_trivia();
+        self.expect(SyntaxKind::RBrace);
+        self.builder.finish_node();
+        self.consume_trivia();
+    }
+
     /// Optional `realm NAME` ceiling immediately before a `func` header.
     /// Wrapped in a `ConstraintExpr` node so `FuncDecl::name()` (which reads
     /// direct `Ident` tokens) keeps resolving to the function name.
@@ -1512,9 +1545,11 @@ impl Parser<'_> {
                 self.parse_return_type();
             }
             self.consume_trivia();
+            self.parse_held_clause_opt();
             if self.looks_like_effect_clause() {
                 self.parse_effect_clause();
             }
+            self.parse_held_clause_opt();
             self.parse_where_clause_opt();
             self.parse_contract_clauses();
             self.consume_trivia();
@@ -1545,9 +1580,11 @@ impl Parser<'_> {
             self.parse_return_type();
         }
         self.consume_trivia();
+        self.parse_held_clause_opt();
         if self.looks_like_effect_clause() {
             self.parse_effect_clause();
         }
+        self.parse_held_clause_opt();
         self.parse_where_clause_opt();
         self.parse_contract_clauses();
         self.consume_trivia();
@@ -1858,6 +1895,15 @@ impl Parser<'_> {
     fn parse_return_type(&mut self) {
         self.builder.start_node(SyntaxKind::ReturnType.into());
         self.expect(SyntaxKind::Colon);
+        // RFC-0017 Phase 3: `yield inout T` declared return of a lease-giving
+        // function. Keep `yield` as a contextual identifier so the CST text is
+        // lossless and `ReturnType::ty()` still resolves the underlying `T`.
+        self.consume_trivia();
+        if self.at_contextual(0, "yield") && self.peek_significant(1) == Some(SyntaxKind::Inout) {
+            self.bump();
+            self.consume_trivia();
+            self.expect(SyntaxKind::Inout);
+        }
         self.parse_type_ref();
         self.builder.finish_node();
     }

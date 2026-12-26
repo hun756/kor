@@ -85,6 +85,12 @@ impl Checker<'_> {
         };
         let expected_ctx = expected.clone();
         let span = expr.span;
+        if matches!(
+            expr.kind,
+            HirExprKind::StructLit { .. } | HirExprKind::ArrayLit(_)
+        ) {
+            self.check_held_escape(expr_id, span);
+        }
         let ty = match &expr.kind {
             HirExprKind::IntLit(_) => aggregate::check_int_lit(&expected_ctx),
             HirExprKind::ByteLit(_) => Ty::U8,

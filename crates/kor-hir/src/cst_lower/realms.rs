@@ -56,6 +56,19 @@ pub(super) fn realm_ceiling(func: &ast::FuncDecl, interner: &Interner) -> Option
     (idents.len() >= 2).then(|| interner.intern(idents[1].text()))
 }
 
+/// Reads the optional `held { realm NAME }` lease ceiling attached to a
+/// `FuncDecl`, from its `ConstraintExpr` envelope.
+pub(super) fn held_realm(func: &ast::FuncDecl, interner: &Interner) -> Option<kor_base::SymId> {
+    let clause = func.syntax().children().find(|node| {
+        node.kind() == SyntaxKind::ConstraintExpr
+            && direct_idents(node)
+                .first()
+                .is_some_and(|token| token.text() == "held")
+    })?;
+    let idents = direct_idents(&clause);
+    (idents.len() >= 3 && idents[1].text() == "realm").then(|| interner.intern(idents[2].text()))
+}
+
 fn lower_realm_expr(node: &kor_syntax::KorNode, interner: &Interner) -> RealmExpr {
     let elements = node
         .children_with_tokens()

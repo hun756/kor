@@ -83,6 +83,19 @@ fn find_local_in_block(
                     span: statement.span,
                 });
             }
+            HirStmtKind::Hold {
+                bindings, value, ..
+            } => {
+                if let Some(binding) = bindings
+                    .iter()
+                    .find(|binding| name_of(engine, binding.name) == name)
+                {
+                    return Some(LocalHit {
+                        ty: LocalTy::Semantic(typed.expr_ty(*value).clone()),
+                        span: binding.span,
+                    });
+                }
+            }
             _ => {}
         }
         if statement.span.start <= offset
@@ -107,6 +120,8 @@ fn find_local_in_statement(
     let mut exprs = Vec::new();
     match &statement.kind {
         HirStmtKind::Binding { init, .. } => exprs.push(*init),
+        HirStmtKind::Hold { value, .. } => exprs.push(*value),
+        HirStmtKind::Release { .. } => {}
         HirStmtKind::MetaConst { value, .. } => exprs.push(*value),
         HirStmtKind::Return { value } => exprs.extend(*value),
         HirStmtKind::Defer { body, .. } => exprs.push(*body),

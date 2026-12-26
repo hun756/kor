@@ -16,6 +16,7 @@ mod const_eval;
 mod dps;
 mod expr;
 mod generics;
+mod holds;
 mod imports;
 mod ownership;
 mod realms;
@@ -164,6 +165,13 @@ pub fn check_module_with_imports(
         interner,
         realms,
         realm_mask: None,
+        holds: holds::HoldState::default(),
+        next_hold_id: 0,
+        held_realms: hir
+            .functions
+            .iter()
+            .filter_map(|(_, function)| function.held_realm.map(|realm| (function.name, realm)))
+            .collect(),
         functions: BTreeMap::new(),
         methods: BTreeMap::new(),
         units,
@@ -533,8 +541,13 @@ struct Checker<'a> {
     hir: &'a HirModule,
     interner: &'a Interner,
     realms: BTreeMap<SymId, realms::EffectMask>,
-    /// Active fail-closed realm allowance while checking a `realm R` function.
+    /// Base fail-closed realm allowance while checking a `realm R` function.
     realm_mask: Option<(SymId, realms::EffectMask)>,
+    /// RFC-0017 Phase 3 active lease stack and post-release binding state.
+    holds: holds::HoldState,
+    next_hold_id: u32,
+    /// Declared `held { realm R }` ceilings indexed by function/method name.
+    held_realms: BTreeMap<SymId, SymId>,
     functions: BTreeMap<SymId, FunctionInfo>,
     methods: BTreeMap<(SymId, SymId), FunctionInfo>,
     units: BTreeMap<String, Ty>,
@@ -834,6 +847,8 @@ impl Checker<'_> {
         self.allowed = info.allowed.clone();
         self.forbidden = info.forbidden.clone();
         self.realm_mask = None;
+        self.holds = holds::HoldState::default();
+        self.next_hold_id = 0;
         if let Some(realm) = function.realm {
             if let Some(mask) = self.realms.get(&realm).copied() {
                 self.realm_mask = Some((realm, mask));
@@ -844,6 +859,15 @@ impl Checker<'_> {
                     format!("unknown realm `{}`", self.resolve(realm)),
                 );
             }
+        }
+        if let Some(held) = function.held_realm
+            && !self.realms.contains_key(&held)
+        {
+            self.error(
+                DiagCode::UndefinedSymbol,
+                function.span,
+                format!("unknown held realm `{}`", self.resolve(held)),
+            );
         }
         let direct_effects = info
             .allowed

@@ -696,6 +696,17 @@ impl Lowerer<'_> {
                     ty,
                     init,
                 } => self.block_binding(name, init, ty)?,
+                HirStmtKind::Hold {
+                    bindings, value, ..
+                } => {
+                    if bindings.len() != 1 {
+                        return Err(LowerError::new(
+                            "tuple hold bindings are not supported by the Stage-0 runtime",
+                        ));
+                    }
+                    self.block_binding(bindings[0].name, value, None)?
+                }
+                HirStmtKind::Release { .. } => StmtStep::Next(void(self)?),
                 HirStmtKind::Return { value } => self.block_return(value)?,
                 HirStmtKind::Expr { expr } => self.block_expr(expr, stmts, index)?,
                 HirStmtKind::Defer { kind, body, .. } => {

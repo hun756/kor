@@ -397,9 +397,13 @@ impl Checker<'_> {
         let mut first_states: Option<BTreeMap<SymId, LocalInfo>> = None;
         let mut common_moves: Option<BTreeMap<SymId, BTreeSet<SymId>>> = None;
         let mut symmetry_reported = BTreeSet::new();
+        let parent_holds = self.holds_at();
+        let mut hold_branches = Vec::new();
         for (arm, plan) in arms.iter().zip(plans) {
             let mut arm_locals = plan.locals;
+            self.set_holds(parent_holds.clone());
             let arm_ty = self.check_expr(arm.body, expected.clone(), &mut arm_locals);
+            hold_branches.push((arm_ty.clone(), self.holds_at()));
             self.check_linear_payloads(&plan.bindings, &arm_locals, arm.span);
             common = Some(match common {
                 None => arm_ty.clone(),
@@ -441,6 +445,7 @@ impl Checker<'_> {
                 );
             }
         }
+        self.join_hold_branches(&hold_branches, span);
         if let Some(first) = &first_states {
             self.propagate_linear_moves(locals, first, span);
         }

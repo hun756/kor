@@ -176,20 +176,30 @@ impl Checker<'_> {
                 Self::narrow_option_pointer_local(&mut then_locals, name);
             }
         }
-        let mut then_ty = self.check_block(then_block, expected.clone(), &mut then_locals);
-        let (mut else_ty, mut else_locals) = match else_branch {
+        let parent_holds = self.holds_at();
+        self.set_holds(parent_holds.clone());
+        let mut then_ty = self.check_branch_block(then_block, expected.clone(), &mut then_locals);
+        let then_holds = self.holds_at();
+        self.set_holds(parent_holds.clone());
+        let (mut else_ty, mut else_locals, else_holds) = match else_branch {
             Some(HirElse::Block(block)) => {
                 let mut else_locals = else_locals_base;
-                let else_ty = self.check_block(block, expected.clone(), &mut else_locals);
-                (else_ty, else_locals)
+                let else_ty = self.check_branch_block(block, expected.clone(), &mut else_locals);
+                let holds = self.holds_at();
+                (else_ty, else_locals, holds)
             }
             Some(HirElse::If(if_expr)) => {
                 let mut else_locals = else_locals_base;
                 let else_ty = self.check_expr(*if_expr, expected.clone(), &mut else_locals);
-                (else_ty, else_locals)
+                let holds = self.holds_at();
+                (else_ty, else_locals, holds)
             }
-            None => (Ty::Void, else_locals_base),
+            None => (Ty::Void, else_locals_base, parent_holds.clone()),
         };
+        self.join_hold_branches(
+            &[(then_ty.clone(), then_holds), (else_ty.clone(), else_holds)],
+            span,
+        );
         if expected.is_none() && then_ty != else_ty {
             let then_literal = self.block_int_literal(then_block);
             let else_literal = match else_branch {
@@ -368,20 +378,30 @@ impl Checker<'_> {
                 moved_fields: BTreeSet::new(),
             },
         );
-        let then_ty = self.check_block(then_block, expected.clone(), &mut then_locals);
-        let (else_ty, else_locals) = match else_branch {
+        let parent_holds = self.holds_at();
+        self.set_holds(parent_holds.clone());
+        let then_ty = self.check_branch_block(then_block, expected.clone(), &mut then_locals);
+        let then_holds = self.holds_at();
+        self.set_holds(parent_holds.clone());
+        let (else_ty, else_locals, else_holds) = match else_branch {
             Some(HirElse::Block(block)) => {
                 let mut else_locals = locals.clone();
-                let else_ty = self.check_block(block, expected.clone(), &mut else_locals);
-                (else_ty, else_locals)
+                let else_ty = self.check_branch_block(block, expected.clone(), &mut else_locals);
+                let holds = self.holds_at();
+                (else_ty, else_locals, holds)
             }
             Some(HirElse::If(if_expr)) => {
                 let mut else_locals = locals.clone();
                 let else_ty = self.check_expr(*if_expr, expected.clone(), &mut else_locals);
-                (else_ty, else_locals)
+                let holds = self.holds_at();
+                (else_ty, else_locals, holds)
             }
-            None => (Ty::Void, locals.clone()),
+            None => (Ty::Void, locals.clone(), parent_holds.clone()),
         };
+        self.join_hold_branches(
+            &[(then_ty.clone(), then_holds), (else_ty.clone(), else_holds)],
+            span,
+        );
         self.merge_linear_branches(locals, &then_locals, &else_locals, span);
         self.unify_branches(then_ty, else_ty, span)
     }

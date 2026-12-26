@@ -2473,3 +2473,110 @@ fn rfc0017_projected_capability_slice_parses_losslessly() {
         .collect::<Vec<_>>();
     assert_eq!(paired_names, vec!["read".to_string(), "len".to_string()]);
 }
+
+#[test]
+fn rfc0017_held_clause_and_hold_release_round_trip_losslessly() {
+    let source = concat!(
+        "module main\n\n",
+        "export realm LockBody = allow { Alloc.Frame, Atomic }\n\n",
+        "export in func lock(): yield inout i32\n",
+        "    held { realm LockBody }\n",
+        "    ! CancelErr uses { Atomic } {\n",
+        "    return 0\n",
+        "}\n\n",
+        "export func transfer(in cond: bool): i32 uses { Fs.Write } {\n",
+        "    hold x = try lock()\n",
+        "    hold (inout src, inout dst) = (x, x)\n",
+        "    // a comment between release tokens\n",
+        "    release (src, dst)\n",
+        "    release x\n",
+        "    return 42\n",
+        "}\n",
+    );
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let items = ast::SourceFile::cast(root)
+        .unwrap()
+        .items()
+        .collect::<Vec<_>>();
+    assert_eq!(items.len(), 3);
+    let held = items[1]
+        .func_decl()
+        .unwrap()
+        .syntax()
+        .children()
+        .find(|node| {
+            node.kind() == SyntaxKind::ConstraintExpr && node.text().to_string().contains("held")
+        })
+        .unwrap();
+    assert!(held.text().to_string().contains("realm LockBody"));
+    let body = items[2].func_decl().unwrap().body().unwrap();
+    let stmts = body.stmts().collect::<Vec<_>>();
+    assert_eq!(stmts.len(), 5);
+    assert!(
+        stmts[0]
+            .let_stmt()
+            .unwrap()
+            .syntax()
+            .text()
+            .to_string()
+            .starts_with("hold x =")
+    );
+    assert!(
+        stmts[1]
+            .let_stmt()
+            .unwrap()
+            .syntax()
+            .text()
+            .to_string()
+            .starts_with("hold (inout src, inout dst) =")
+    );
+    assert!(
+        stmts[2]
+            .expr_stmt()
+            .unwrap()
+            .syntax()
+            .text()
+            .to_string()
+            .contains("release (src, dst)")
+    );
+    assert_eq!(
+        stmts[3]
+            .expr_stmt()
+            .unwrap()
+            .syntax()
+            .text()
+            .to_string()
+            .trim(),
+        "release x"
+    );
+}
+
+#[test]
+fn rfc0017_hold_and_release_do_not_capture_ordinary_expressions() {
+    let source = concat!(
+        "module main\n",
+        "export func main(): i32 {\n",
+        "    let hold = 3\n",
+        "    let release = hold + 1\n",
+        "    return release\n",
+        "}\n",
+    );
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let func = ast::SourceFile::cast(root)
+        .unwrap()
+        .items()
+        .next()
+        .unwrap()
+        .func_decl()
+        .unwrap();
+    let stmts = func.body().unwrap().stmts().collect::<Vec<_>>();
+    assert_eq!(stmts.len(), 3);
+    assert!(stmts[0].let_stmt().is_some());
+    assert!(stmts[2].return_stmt().is_some());
+}

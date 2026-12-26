@@ -320,6 +320,8 @@ pub struct FuncSigItem {
     pub where_conds: Vec<HirExprId>,
     /// RFC-0017 Phase 1 fail-closed effect realm ceiling on this function.
     pub realm: Option<SymId>,
+    /// RFC-0017 Phase 3 `held { realm R }` lease ceiling on this function.
+    pub held_realm: Option<SymId>,
     pub span: TextSpan,
 }
 
@@ -347,6 +349,7 @@ pub struct ExportFuncSummary {
     pub ret_ty: Option<TypeRefSummary>,
     pub effects: EffectRowSummary,
     pub realm: Option<SymId>,
+    pub held_realm: Option<SymId>,
     pub span: TextSpan,
 }
 

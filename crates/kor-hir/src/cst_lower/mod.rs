@@ -173,6 +173,7 @@ pub fn kri_from_item_tree(item_tree: &ItemTree, interner: &Interner) -> KriInter
             ret_ty: function.ret_ty.clone(),
             effects: function.effects.clone(),
             realm: function.realm,
+            held_realm: function.held_realm,
             span: function.span,
         })
         .collect::<Vec<_>>();

@@ -228,6 +228,8 @@ fn stmt_has_loop(lowerer: &Lowerer<'_>, stmt_id: kor_hir::HirStmtId, mixed: bool
             value, else_block, ..
         } => expr_has_loop(lowerer, *value, mixed) || block_has_loop(lowerer, else_block, mixed),
         kor_hir::HirStmtKind::Binding { init, .. } => expr_has_loop(lowerer, *init, mixed),
+        kor_hir::HirStmtKind::Hold { value, .. } => expr_has_loop(lowerer, *value, mixed),
+        kor_hir::HirStmtKind::Release { .. } => false,
         kor_hir::HirStmtKind::MetaConst { value, .. } => expr_has_loop(lowerer, *value, mixed),
         kor_hir::HirStmtKind::Defer { body, .. } => expr_has_loop(lowerer, *body, mixed),
         kor_hir::HirStmtKind::Expr { expr } => expr_has_loop(lowerer, *expr, mixed),
@@ -380,6 +382,12 @@ fn block_needs_early_return(lowerer: &Lowerer<'_>, block: &HirBlock, at_tail: bo
                     return true;
                 }
             }
+            kor_hir::HirStmtKind::Hold { value, .. } => {
+                if expr_needs_early_return(lowerer, *value, false) {
+                    return true;
+                }
+            }
+            kor_hir::HirStmtKind::Release { .. } => {}
             kor_hir::HirStmtKind::MetaConst { value, .. }
             | kor_hir::HirStmtKind::Defer { body: value, .. } => {
                 if expr_needs_early_return(lowerer, *value, false) {

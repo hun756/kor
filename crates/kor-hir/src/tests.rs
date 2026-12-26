@@ -279,3 +279,80 @@ fn rfc0017_projected_capability_slices_lower_into_type_summaries() {
     let (other, _, _) = lower("export func plain(inout s: Store): i32 => s.read(42)\n");
     assert_eq!(other.functions[0].params[0].ty.projected_methods, None);
 }
+
+#[test]
+fn rfc0017_held_realm_hold_and_release_lower_cleanly() {
+    let interner = Interner::default();
+    let source = concat!(
+        "module main\n",
+        "export realm LockBody = allow { Alloc.Frame }\n",
+        "export in func lock(): yield inout i32 held { realm LockBody } uses { Alloc.Frame } {\n",
+        "    return 0\n",
+        "}\n",
+        "export func transfer(): i32 {\n",
+        "    hold x = try lock()\n",
+        "    hold (inout src, move dst) = (x, x)\n",
+        "    release (src, dst)\n",
+        "    release x\n",
+        "    return 42\n",
+        "}\n",
+    );
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    let ast = ast::SourceFile::cast(root).unwrap();
+    let (tree, kri, module) = lower_cst_to_hir(FileId(0), &ast, &interner);
+    assert_eq!(tree.functions.len(), 2);
+    let lock_name = interner.intern("lock");
+    let lock_sig = tree
+        .functions
+        .iter()
+        .find(|func| func.name == lock_name)
+        .unwrap();
+    assert_eq!(
+        lock_sig
+            .held_realm
+            .map(|name| interner.resolve(name, str::to_string)),
+        Some("LockBody".to_string())
+    );
+    assert_eq!(
+        kri.exported_functions
+            .iter()
+            .find(|func| func.name == lock_name)
+            .and_then(|func| func.held_realm)
+            .map(|name| interner.resolve(name, str::to_string)),
+        Some("LockBody".to_string())
+    );
+    let transfer = module
+        .functions
+        .iter()
+        .find(|(_, func)| func.name == interner.intern("transfer"))
+        .map(|(_, func)| func)
+        .unwrap();
+    let kinds = transfer
+        .body
+        .stmts
+        .iter()
+        .map(|id| module.stmts.get(*id).map(|stmt| &stmt.kind))
+        .collect::<Vec<_>>();
+    let Some(HirStmtKind::Hold { bindings, .. }) = kinds[0] else {
+        panic!("expected Hold statement");
+    };
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(interner.resolve(bindings[0].name, str::to_string), "x");
+    assert_eq!(bindings[0].mode, HoldBindingMode::In);
+    let Some(HirStmtKind::Hold { bindings, .. }) = kinds[1] else {
+        panic!("expected tuple Hold statement");
+    };
+    assert_eq!(bindings.len(), 2);
+    assert_eq!(interner.resolve(bindings[0].name, str::to_string), "src");
+    assert_eq!(bindings[0].mode, HoldBindingMode::Inout);
+    assert_eq!(bindings[1].mode, HoldBindingMode::Move);
+    let Some(HirStmtKind::Release { names, .. }) = kinds[2] else {
+        panic!("expected tuple Release statement");
+    };
+    assert_eq!(names.len(), 2);
+    assert_eq!(interner.resolve(names[0], str::to_string), "src");
+    assert_eq!(interner.resolve(names[1], str::to_string), "dst");
+    assert!(matches!(kinds[3], Some(HirStmtKind::Release { names, .. }) if names.len() == 1));
+}

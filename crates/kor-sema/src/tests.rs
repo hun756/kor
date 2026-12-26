@@ -1583,3 +1583,113 @@ fn rfc0017_projected_capability_slices_enforce_pola() {
     ));
     assert!(has_code(&diagnostics, DiagCode::TypeMismatch));
 }
+
+const HOLD_BASE: &str = concat!(
+    "export realm Base = allow { Alloc.Frame, Atomic, Fs.Write }\n",
+    "export realm LockBody = allow { Alloc.Frame, Atomic }\n",
+    "func fsSync() uses { Fs.Write } {}\n",
+    "func atomicTick() uses { Atomic } {}\n",
+    "func acquire(): i32 held { realm LockBody } uses { Atomic } => 1\n",
+    "func acquirePair(): (i32, i32) held { realm LockBody } uses { Atomic } => (1, 2)\n",
+);
+
+fn hold_check(body: &str) -> DiagnosticBag {
+    check(&format!("{HOLD_BASE}{body}")).1
+}
+
+#[test]
+fn rfc0017_hold_realm_intersection_and_release_restore() {
+    let diagnostics = hold_check(
+        "export func transfer(in cond: bool): i32 uses { Fs.Write, Atomic } {\n\
+             hold x = acquire()\n\
+             atomicTick()\n\
+             if cond { release x\n                 return 0 }\n\
+             release x\n\
+             fsSync()\n\
+             return 42\n\
+         }\n",
+    );
+    assert!(!diagnostics.has_errors(), "{:?}", codes(&diagnostics));
+
+    let diagnostics = hold_check(
+        "export func tupleHold(): i32 uses { Fs.Write, Atomic } {\n\
+             hold (inout src, inout dst) = acquirePair()\n\
+             atomicTick()\n\
+             const saved = src\n\
+             release (src, dst)\n\
+             fsSync()\n\
+             return saved\n\
+         }\n",
+    );
+    assert!(!diagnostics.has_errors(), "{:?}", codes(&diagnostics));
+}
+
+#[test]
+fn rfc0017_hold_rejects_conditional_origin_and_narrowed_effect() {
+    let diagnostics = hold_check(
+        "export func conditional(in cond: bool): i32 {\n\
+             hold x = if cond { acquire() } else { acquire() }\n\
+             release x\n\
+             return 0\n\
+         }\n",
+    );
+    assert!(has_code(&diagnostics, DiagCode::UnexpectedToken));
+
+    let diagnostics = hold_check(
+        "export func narrowed(): i32 {\n\
+             hold x = acquire()\n\
+             fsSync()\n\
+             release x\n\
+             return 0\n\
+         }\n",
+    );
+    assert!(has_code(&diagnostics, DiagCode::EffectPropertyForbidden));
+    assert!(
+        diagnostics
+            .items()
+            .iter()
+            .any(|d| d.message.contains("LockBody") && d.message.contains("Fs.Write")),
+        "{:?}",
+        diagnostics.items()
+    );
+}
+
+#[test]
+fn rfc0017_hold_enforces_escape_lifo_and_uniform_join() {
+    let diagnostics = hold_check(
+        "export func escape(): i32 {\n\
+             hold x = acquire()\n\
+             return x\n\
+         }\n",
+    );
+    assert!(has_code(&diagnostics, DiagCode::RegionEscapeViolation));
+
+    let diagnostics = hold_check(
+        "export func postRelease(): i32 {\n\
+             hold x = acquire()\n\
+             release x\n\
+             return x\n\
+         }\n",
+    );
+    assert!(has_code(&diagnostics, DiagCode::RegionEscapeViolation));
+
+    let diagnostics = hold_check(
+        "export func outOfOrder(): i32 {\n\
+             hold a = acquire()\n\
+             hold b = acquire()\n\
+             release a\n\
+             release b\n\
+             return 0\n\
+         }\n",
+    );
+    assert!(has_code(&diagnostics, DiagCode::LockRankOrderViolation));
+
+    let diagnostics = hold_check(
+        "export func asymmetric(in cond: bool): i32 {\n\
+             hold x = acquire()\n\
+             if cond { release x }\n\
+             return 0\n\
+         }\n",
+    );
+    assert!(has_code(&diagnostics, DiagCode::AsymmetricLinearBranch));
+}

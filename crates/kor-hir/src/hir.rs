@@ -281,6 +281,17 @@ pub enum HirStmtKind {
         body: HirExprId,
         span: TextSpan,
     },
+    /// RFC-0017 Phase 3 `hold pat = expr` lease acquisition.
+    Hold {
+        bindings: Vec<HoldBinding>,
+        value: HirExprId,
+        span: TextSpan,
+    },
+    /// RFC-0017 Phase 3 `release ident` / `release (a, b)` lease release.
+    Release {
+        names: Vec<SymId>,
+        span: TextSpan,
+    },
     Expr {
         expr: HirExprId,
     },
@@ -290,6 +301,20 @@ pub enum HirStmtKind {
 pub enum DeferKind {
     Defer,
     Errdefer,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum HoldBindingMode {
+    In,
+    Inout,
+    Move,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoldBinding {
+    pub name: SymId,
+    pub mode: HoldBindingMode,
+    pub span: TextSpan,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -326,6 +351,8 @@ pub struct HirFunc {
     pub effects: crate::item::EffectRowSummary,
     /// RFC-0017 Phase 1 fail-closed effect realm ceiling on this function.
     pub realm: Option<SymId>,
+    /// RFC-0017 Phase 3 `held { realm R }` lease ceiling declared on this function.
+    pub held_realm: Option<SymId>,
     pub is_raw: bool,
     pub is_destroy: bool,
     pub visibility: Visibility,

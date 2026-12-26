@@ -53,6 +53,7 @@ pub(crate) struct EffectMask(u128);
 
 impl EffectMask {
     pub(crate) const EMPTY: Self = Self(0);
+    pub(crate) const ALL: Self = Self(KNOWN_ALL);
 
     /// Bit of a single effect name; unregistered names fail closed.
     pub(crate) fn bit(name: &str) -> Self {
@@ -215,13 +216,13 @@ impl RealmResolver<'_> {
 }
 
 impl Checker<'_> {
-    /// Emits `E0274` for every effect in `effects` outside the active realm's
-    /// fail-closed allow-list, naming both the offending effect and the realm.
+    /// Emits `E0274` for every effect in `effects` outside the effective
+    /// realm's fail-closed allow-list (`BaseRealm ∩ ⋂ ActiveHolds`), naming
+    /// both the offending effect and the active realm(s).
     pub(crate) fn check_realm_effects(&mut self, span: TextSpan, effects: &BTreeSet<SymId>) {
-        let Some((realm, allow)) = self.realm_mask else {
+        let Some((realm_name, allow)) = self.effective_realm() else {
             return;
         };
-        let realm_name = self.resolve(realm);
         let mut offending = effects
             .iter()
             .map(|symbol| self.resolve(*symbol))

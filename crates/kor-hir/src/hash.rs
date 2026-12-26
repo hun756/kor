@@ -100,7 +100,7 @@ pub(crate) fn interface_hash(
         }
         let _ = writeln!(
             canonical,
-            ") -> {} effects={} - {} realm={}",
+            ") -> {} effects={} - {} realm={} held={}",
             function
                 .ret_ty
                 .as_ref()
@@ -110,6 +110,10 @@ pub(crate) fn interface_hash(
             sym_set_text(interner, &function.effects.forbidden),
             function
                 .realm
+                .map(|name| interner.resolve(name, str::to_string))
+                .unwrap_or_default(),
+            function
+                .held_realm
                 .map(|name| interner.resolve(name, str::to_string))
                 .unwrap_or_default()
         );
@@ -424,7 +428,7 @@ fn write_func_sig(output: &mut String, function: &FuncSigItem, interner: &Intern
     }
     let _ = writeln!(
         output,
-        ") -> {} raw={} profiles={:x} recv={} effects={} - {} realm={}",
+        ") -> {} raw={} profiles={:x} recv={} effects={} - {} realm={} held={}",
         function
             .ret_ty
             .as_ref()
@@ -437,6 +441,10 @@ fn write_func_sig(output: &mut String, function: &FuncSigItem, interner: &Intern
         sym_set_text(interner, &function.effects.forbidden),
         function
             .realm
+            .map(|name| interner.resolve(name, str::to_string))
+            .unwrap_or_default(),
+        function
+            .held_realm
             .map(|name| interner.resolve(name, str::to_string))
             .unwrap_or_default()
     );
