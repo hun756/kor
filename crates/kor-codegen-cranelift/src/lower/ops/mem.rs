@@ -208,6 +208,10 @@ impl FunctionLowerer<'_, '_, '_> {
             }
         };
         let size = size.max(1);
+        let rounded_size = size
+            .div_ceil(16)
+            .checked_mul(16)
+            .ok_or_else(|| CodegenError::UnsupportedOp("StackSlot size exceeds u32".into()))?;
         let align_shift = u8::try_from(align.max(1).trailing_zeros()).unwrap_or(0);
         let slot = self
             .builder
@@ -223,7 +227,7 @@ impl FunctionLowerer<'_, '_, '_> {
                 // Sprint 35-38 "4176/4184-byte" corruption).
                 // Rounding the allocation up to 16 bytes keeps
                 // every slot range disjoint.
-                size.div_ceil(16) * 16,
+                rounded_size,
                 align_shift,
             ));
         let address = self.builder.ins().stack_addr(self.pointer_type, slot, 0);

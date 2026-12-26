@@ -582,7 +582,11 @@ unsafe extern "C" fn pal_realloc(
     let Some(layout) = allocation_layout(old_bytes, align) else {
         return std::ptr::null_mut();
     };
-    // SAFETY: `ptr` was allocated with the same layout and is still live.
+    if allocation_layout(new_bytes, align).is_none() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `ptr` was allocated with `layout`, is still live, and
+    // `new_bytes` rounded up to `layout.align()` does not exceed `isize::MAX`.
     unsafe { std::alloc::realloc(ptr, layout, new_bytes) }
 }
 
@@ -622,23 +626,22 @@ unsafe extern "C" fn kor_rt_trap_at(
         6 => "explicit panic",
         _ => "runtime trap",
     };
-    // SAFETY: the caller passes valid UTF-8 slices or zero lengths.
+    // SAFETY: the caller passes valid readable slices or zero lengths.
     let msg = if msg_len > 0 && !msg_ptr.is_null() {
-        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(msg_ptr, msg_len)) }
+        String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(msg_ptr, msg_len) })
     } else {
-        reason_static
+        std::borrow::Cow::Borrowed(reason_static)
     };
     // SAFETY: same contract as `msg`.
     let func = if fn_len > 0 && !fn_ptr.is_null() {
-        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(fn_ptr, fn_len)) }
+        String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(fn_ptr, fn_len) })
     } else {
-        "<unknown>"
+        std::borrow::Cow::Borrowed("<unknown>")
     };
     if file_len > 0 && !file_ptr.is_null() {
         // SAFETY: same contract as `msg`.
-        let file = unsafe {
-            std::str::from_utf8_unchecked(std::slice::from_raw_parts(file_ptr, file_len))
-        };
+        let file =
+            String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(file_ptr, file_len) });
         eprintln!("kor panic[T{code}]: {msg} at {file}:{line}:{col} in {func}");
     } else {
         eprintln!("kor panic[T{code}]: {msg} at <unknown> in {func}");
@@ -4521,5 +4524,46 @@ mod tests {
             0xe4, 0x1f, 0x32, 0x62,
         ];
         assert_eq!(digest, expected);
+    }
+
+    #[test]
+    fn pal_realloc_rejects_oversized_new_size() {
+        unsafe {
+            let ptr = super::pal_alloc(16, 8);
+            assert!(!ptr.is_null());
+            let grown = super::pal_realloc(ptr, 16, usize::MAX, 8);
+            assert!(grown.is_null());
+            super::pal_free(ptr, 16, 8);
+        }
+    }
+
+    #[test]
+    fn stack_slot_rejects_size_rounding_overflow() {
+        use kor_kir::{CallingConv, KirBuilder, KirOp};
+        let mut b = KirBuilder::new("oversized_slot");
+        let u8_ty = b.ty(kor_kir::KirType::U8);
+        let arr_ty = b.ty(kor_kir::KirType::Array {
+            elem: u8_ty,
+            len: u64::from(u32::MAX),
+            stride: 1,
+            align: 1,
+        });
+        let ptr_ty = b.ty(kor_kir::KirType::Ptr {
+            pointee: arr_ty,
+            mutable: true,
+        });
+        let bool_ty = b.ty_bool();
+        let region = b.begin_region(vec![]).unwrap();
+        let slot = b
+            .emit_op(KirOp::StackSlot { elem_ty: arr_ty }, vec![ptr_ty])
+            .unwrap()[0];
+        let is_null = b.emit_op(KirOp::PtrIsNull(slot), vec![bool_ty]).unwrap()[0];
+        b.finish_region(region, vec![is_null]).unwrap();
+        let sig = b.ty_fn_sig(vec![], vec![bool_ty]);
+        let main = b.begin_lambda("main", sig, CallingConv::Kor);
+        b.finish_lambda(main, region);
+        let omega = b.finish();
+        assert!(kor_kir::verify_module(&omega, u64::MAX).is_ok());
+        assert!(crate::emit_object(&omega).is_err());
     }
 }
