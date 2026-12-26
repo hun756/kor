@@ -6,8 +6,10 @@ import sema.effects { EFF_NONE, effectBit }
 import sema.model {
     FIELD_ROLE_PAYLOAD,
     FIELD_ROLE_TAG,
+    GENK_TYPE,
     ArenaSpan,
     FuncScan,
+    NONE_ITEM,
     NO_SPEC,
     NO_VARIANT,
     ParamMode,
@@ -27,7 +29,8 @@ import sema.scan {
     nextSig,
     tokIs,
     delimDelta,
-    matchDelim
+    matchDelim,
+    scanCapSliceInfo
 }
 import sema.scan_spec { pushTypeSpec, pushErrorSpecRange }
 import sema.scan_decl { consumeTypeHead, skipGenericArgs, findKeyword }
@@ -249,6 +252,86 @@ export func scanParams(
                 i + 1
             }
         }
+    }
+}
+
+// RFC-0017 Phase 2: each `Iface.{m1, ...}` parameter annotation becomes a
+// synthetic generic type parameter bounded by `Iface` in the owning function's
+// generic span. This lets existing generic bound resolution, effect summaries
+// and monomorphization carry sliced parameters with zero new struct fields.
+export func registerCapSliceParams(
+    src: Str,
+    toks: Token[],
+    from: usize,
+    end: usize,
+    itemIdx: u32,
+    ownerItemIdx: u32,
+    inout prog: SemaProgram,
+    inout genSpan: ArenaSpan
+) uses { Alloc.Heap } {
+    const stop = if end > toks.len {
+        toks.len
+    } else {
+        end
+    }
+    let paren: i32 = 0
+    let angle: i32 = 0
+    let i = from
+    while i < stop {
+        if tokIs(src, toks, i, "(") {
+            paren += 1
+            i += 1
+            continue
+        }
+        if tokIs(src, toks, i, ")") {
+            if paren > 0 {
+                paren -= 1
+            }
+            i += 1
+            continue
+        }
+        if tokIs(src, toks, i, "<") {
+            angle += 1
+            i += 1
+            continue
+        }
+        if tokIs(src, toks, i, ">") || tokIs(src, toks, i, ">>") {
+            if angle > 0 {
+                angle -= 1
+            }
+            i += 1
+            continue
+        }
+        if paren > 0 && angle == 0 && tokIs(src, toks, i, ":") {
+            const tyFrom = nextSig(toks, i + 1)
+            const tyTo = typeSpanEnd(src, toks, tyFrom, stop)
+            const slice = scanCapSliceInfo(src, toks, tyFrom, tyTo)
+            if slice.found {
+                let ownerCount: usize = 0
+                if ownerItemIdx != NONE_ITEM && ownerItemIdx.toUsize() < prog.items.len() {
+                    ownerCount = prog.items.asSlice()[ownerItemIdx.toUsize()].genericCount
+                }
+                if genSpan.count == 0 {
+                    genSpan.start = prog.genericParams.len()
+                }
+                prog.genericParams.push(slice.key)
+                prog.genKind.push(GENK_TYPE)
+                prog.genDefaultSpec.push(GEN_NO_DEFAULT)
+                prog.genDefaultMask.push(0)
+                prog.genDefaultTy.push(0)
+                prog.boundOwner.push(itemIdx)
+                prog.boundIndex.push((ownerCount + genSpan.count).toU32())
+                prog.boundIfaceSym.push(slice.ifaceSym)
+                genSpan.count += 1
+                i = if tyTo > i {
+                    tyTo
+                } else {
+                    i + 1
+                }
+                continue
+            }
+        }
+        i += 1
     }
 }
 

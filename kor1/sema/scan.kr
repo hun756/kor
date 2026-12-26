@@ -572,6 +572,113 @@ export func metaFindFunc(prog: SemaProgram, sym: u32): u32 {
     return NONE_ITEM
 }
 
+// RFC-0017 Phase 2: projected capability slices (`Iface.{m1, m2}`) are
+// represented as synthetic generic type parameters on the owning function.
+// Their symbol is a high-bit key derived from the interface and method symbols,
+// so it can never collide with an interned source name and needs no changes to
+// SemaProgram/SemaField/TypeRefSpec layouts (rolling seed safety).
+export meta const CAPSLICE_KEY_TAG: u32 = 0x80000000
+
+export func capSliceKey(ifaceSym: u32, methodSyms: u32[]): u32 {
+    let h: u32 = 0x811C9DC5
+    h = (h ^ ifaceSym) *% 0x01000193
+    for i in 0..methodSyms.len {
+        h = (h ^ methodSyms[i]) *% 0x01000193
+        h = (h ^ 0x9E3779B9) *% 0x01000193
+    }
+    return CAPSLICE_KEY_TAG | (h & 0x7FFFFFFF)
+}
+
+export func isCapSliceKey(sym: u32): bool => (sym & CAPSLICE_KEY_TAG) != 0
+
+// Scalar-only descriptor of one `.{m1, m2, ...}` projection in a token span.
+// Kept free of owned fields so it remains a legal value struct under the seed.
+export struct CapSliceInfo {
+    export found: bool
+    export ifaceSym: u32
+    export key: u32
+    export closeTok: usize
+    export dotTok: usize
+}
+
+export func emptyCapSliceInfo(): CapSliceInfo {
+    return CapSliceInfo {
+        found: false,
+        ifaceSym: 0,
+        key: 0,
+        closeTok: 0,
+        dotTok: 0
+    }
+}
+
+// Collects the method symbols of a `.{...}` slice into `out`, starting just
+// after `dotTok` and stopping before `closeTok`.
+export func capSliceMethods(src: Str, toks: Token[], dotTok: usize, closeTok: usize, inout out: List<u32>) {
+    let brace = dotTok + 1
+    while brace < closeTok && !tokIs(src, toks, brace, "{") {
+        brace += 1
+    }
+    let q = brace + 1
+    while q < closeTok && !tokIs(src, toks, q, "}") {
+        if toks[q].kind == .Ident || toks[q].kind == .Keyword {
+            out.push(toks[q].sym)
+        }
+        q += 1
+    }
+}
+
+// Finds the first depth-0 `.{...}` projection in `from..stop`, returning its
+// interface symbol, synthetic generic key, method count and token span.
+export func scanCapSliceInfo(src: Str, toks: Token[], from: usize, stop: usize): CapSliceInfo uses { Alloc.Heap } {
+    const limit = if stop > toks.len {
+        toks.len
+    } else {
+        stop
+    }
+    let depth: i32 = 0
+    let i = from
+    let ifaceSym: u32 = 0
+    while i < limit {
+        if depth == 0 && tokIs(src, toks, i, ".") {
+            const brace = nextSig(toks, i + 1)
+            if brace < limit && tokIs(src, toks, brace, "{") {
+                let methods = List<u32>.new()
+                capSliceMethods(src, toks, i, limit, inout methods)
+                const key = capSliceKey(ifaceSym, methods.asSlice())
+                const count = methods.len()
+                (move methods).free()
+                let closeTok = limit
+                let q = brace + 1
+                while q < limit && !tokIs(src, toks, q, "}") {
+                    q += 1
+                }
+                if q < limit {
+                    closeTok = q + 1
+                }
+                return CapSliceInfo {
+                    found: true,
+                    ifaceSym,
+                    key,
+                    methodCount: count,
+                    closeTok,
+                    dotTok: i
+                }
+            }
+        }
+        if depth == 0 && (toks[i].kind == .Ident || toks[i].kind == .Keyword) {
+            ifaceSym = toks[i].sym
+        }
+        const d = delimDelta(src, toks, i)
+        if d < 0 && depth > 0 {
+            depth += d
+        } else if d > 0 {
+            depth += d
+        }
+        i += 1
+    }
+    return emptyCapSliceInfo()
+}
+
 export func newMetaEval(): MetaEval {
     return MetaEval {
         ok: true,

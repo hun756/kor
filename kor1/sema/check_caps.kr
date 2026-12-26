@@ -6,14 +6,23 @@ import hir.types {
     LAYOUT_OPTIMAL,
     LAYOUT_PACKED,
     META_ITEM_UNION,
-    MOD_PINNED
+    MOD_PINNED,
+    HirItemKind
 }
+import sema.assoc { findInterfaceMethodDeep }
+import sema.diag { DiagKind, SemaDiag }
 import sema.model {
     FIELD_ROLE_TAG,
     NONE_ITEM,
     SemaItem,
     SemaProgram,
-    findMethodOf
+    findMethodOf,
+    findTypeItem
+}
+import sema.scan {
+    capSliceMethods,
+    isCapSliceKey,
+    scanCapSliceInfo
 }
 import sema.ty {
     ARRAY_LEN_PARAM,
@@ -30,7 +39,11 @@ import sema.ty {
 }
 import std.interner { Interner }
 import std.list { List }
+import std.string { String }
 import std.str { Str, StrBuf, strEq }
+import syntax.kind { NO_NODE, NodeKind, SyntaxNode, Token }
+import syntax.tree { firstChildOf, nodeEnd }
+import syntax.parser_core { tokIs }
 import sema.check_types { isPinnedDeclSubst }
 
 // ---------------------------------------------------------------------------
@@ -1334,4 +1347,380 @@ export func isCapabilityBoundName(name: Str): bool => switch name {
     "IAtomicUnsigned" => true
     "IAtomicInt" => true
     _ => false
+}
+
+// --------------------------------------------------- RFC-0017 Phase 2 slices
+// Projected capability slices (`Iface.{m1, m2}`) are parameter-only
+// capabilities. All state lives in this local table (mirroring RealmEnv) so
+// SemaProgram/SemaField/TypeRefSpec layouts stay unchanged under the rolling
+// seed. Keys match the synthetic generic-parameter symbols registered at
+// ingest by sema.scan_attrs.registerCapSliceParams.
+
+export class CapSliceEnv {
+    export keys: List<u32>
+    export ifaceSyms: List<u32>
+    export tokStarts: List<usize>
+    export modIdxs: List<u32>
+    export isParam: List<bool>
+    export methodStarts: List<usize>
+    export methodCounts: List<usize>
+    export methodSyms: List<u32>
+    export ready: bool
+    export static func new(): CapSliceEnv uses { Alloc.Heap } {
+        return CapSliceEnv {
+            keys: List<u32>.new(),
+            ifaceSyms: List<u32>.new(),
+            tokStarts: List<usize>.new(),
+            modIdxs: List<u32>.new(),
+            isParam: List<bool>.new(),
+            methodStarts: List<usize>.new(),
+            methodCounts: List<usize>.new(),
+            methodSyms: List<u32>.new(),
+            ready: false
+        }
+    }
+}
+
+func capSliceIsParam(nodes: SyntaxNode[], start: u32): bool {
+    let cur = start
+    let depth: u32 = 0
+    while cur != NO_NODE && cur.toUsize() < nodes.len && depth < 32 {
+        const k = nodes[cur.toUsize()].kind
+        if k == .Param || k == .ClosureParam || k == .FnParam {
+            return true
+        }
+        if k == .FuncDecl || k == .ExternFuncDecl || k == .FieldDecl || k == .TypeAliasDecl || k == .StructDecl || k == .ClassDecl || k == .EnumDecl || k == .InterfaceDecl {
+            return false
+        }
+        cur = nodes[cur.toUsize()].parent
+        depth += 1
+    }
+    return false
+}
+
+export func emptyCapSliceEnv(): CapSliceEnv uses { Alloc.Heap } => CapSliceEnv.new()
+
+export func collectCapSlices(
+    inout env: CapSliceEnv,
+    src: Str,
+    toks: Token[],
+    nodes: SyntaxNode[],
+    modIdx: u32
+) uses { Alloc.Heap } {
+    for ni in 0..nodes.len {
+        const nd = nodes[ni]
+        if nd.kind != NodeKind.TypeRef || nd.firstTok >= toks.len {
+            continue
+        }
+        const stop = if nd.firstTok + nd.tokCount > toks.len {
+            toks.len
+        } else {
+            nd.firstTok + nd.tokCount
+        }
+        const slice = scanCapSliceInfo(src, toks, nd.firstTok, stop)
+        if !slice.found {
+            continue
+        }
+        let methods = List<u32>.new()
+        capSliceMethods(src, toks, slice.dotTok, slice.closeTok, inout methods)
+        env.keys.push(slice.key)
+        env.ifaceSyms.push(slice.ifaceSym)
+        env.tokStarts.push(toks[slice.dotTok].start)
+        env.modIdxs.push(modIdx)
+        env.isParam.push(capSliceIsParam(nodes, ni.toU32()))
+        env.methodStarts.push(env.methodSyms.len())
+        env.methodCounts.push(methods.len())
+        for mi in 0..methods.len() {
+            env.methodSyms.push(methods.asSlice()[mi])
+        }
+        (move methods).free()
+    }
+}
+
+export func capSliceRowOf(env: CapSliceEnv, key: u32): i32 {
+    for i in 0..env.keys.len() {
+        if env.keys.asSlice()[i] == key {
+            return i.toI32()
+        }
+    }
+    return -1
+}
+
+export func capSliceAllows(env: CapSliceEnv, key: u32, methodSym: u32): bool {
+    const row = capSliceRowOf(env, key)
+    if row < 0 {
+        return false
+    }
+    const ri = row.toUsize()
+    const start = env.methodStarts.asSlice()[ri]
+    const count = env.methodCounts.asSlice()[ri]
+    for mi in 0..count {
+        if env.methodSyms.asSlice()[start + mi] == methodSym {
+            return true
+        }
+    }
+    return false
+}
+
+export func capSliceText(inout interner: Interner, env: CapSliceEnv, key: u32): String uses { Alloc.Heap } {
+    const row = capSliceRowOf(env, key)
+    let out = String.new()
+    if row < 0 {
+        out.appendBytes("{}")
+        return move out
+    }
+    const ri = row.toUsize()
+    out.appendBytes(interner.resolve(env.ifaceSyms.asSlice()[ri]))
+    out.appendBytes(".{")
+    const start = env.methodStarts.asSlice()[ri]
+    const count = env.methodCounts.asSlice()[ri]
+    for mi in 0..count {
+        if mi > 0 {
+            out.appendBytes(", ")
+        }
+        out.appendBytes(interner.resolve(env.methodSyms.asSlice()[start + mi]))
+    }
+    out.appendByte(b'}')
+    return move out
+}
+
+func capSliceEmitMsg(
+    kind: DiagKind,
+    modSym: u32,
+    subjectSym: u32,
+    tokStart: usize,
+    tokLen: u32,
+    msg: String,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) uses { Alloc.Heap } {
+    diags.push(SemaDiag {
+            msgSym: interner.intern(msg.asStr()),
+            kind: kind,
+            modSym: modSym,
+            subjectSym: subjectSym,
+            tokStart: tokStart,
+            tokLen: tokLen
+        })
+}
+
+export func checkCapSlices(
+    inout prog: SemaProgram,
+    inout env: CapSliceEnv,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) uses { Alloc.Heap } {
+    for i in 0..env.keys.len() {
+        const ifaceSym = env.ifaceSyms.asSlice()[i]
+        const ifaceName = interner.resolve(ifaceSym)
+        const modIdx = env.modIdxs.asSlice()[i]
+        const modSym = if modIdx.toUsize() < prog.modules.len() {
+            prog.modules.asSlice()[modIdx.toUsize()].modSym
+        } else {
+            0
+        }
+        const tokStart = env.tokStarts.asSlice()[i]
+        const ifaceItem = findTypeItem(prog, modIdx, ifaceSym)
+        let text = String.new()
+        text.appendBytes(ifaceName)
+        text.appendBytes(".{")
+        const start = env.methodStarts.asSlice()[i]
+        const count = env.methodCounts.asSlice()[i]
+        for mi in 0..count {
+            if mi > 0 {
+                text.appendBytes(", ")
+            }
+            text.appendBytes(interner.resolve(env.methodSyms.asSlice()[start + mi]))
+        }
+        text.appendByte(b'}')
+        if !env.isParam.asSlice()[i] {
+            let msg = String.new()
+            msg.appendBytes("projected capability slices are only allowed on function parameters")
+            capSliceEmitMsg(.TypeMismatch, modSym, ifaceSym, tokStart, 0, msg, inout interner, inout diags)
+            (move msg).free()
+            (move text).free()
+            continue
+        }
+        if ifaceItem == NONE_ITEM || ifaceItem.toUsize() >= prog.items.len() || prog.items.asSlice()[ifaceItem.toUsize()].kind != HirItemKind.Interface {
+            let msg = String.new()
+            msg.appendBytes("unknown interface `")
+            msg.appendBytes(ifaceName)
+            msg.appendBytes("` in projected capability slice")
+            capSliceEmitMsg(.UnresolvedImport, modSym, ifaceSym, tokStart, 0, msg, inout interner, inout diags)
+            (move msg).free()
+            (move text).free()
+            continue
+        }
+        for mi in 0..count {
+            const methodSym = env.methodSyms.asSlice()[start + mi]
+            if findInterfaceMethodDeep(prog, ifaceItem, methodSym, 0) == NONE_ITEM {
+                let msg = String.new()
+                msg.appendBytes("method `")
+                msg.appendBytes(interner.resolve(methodSym))
+                msg.appendBytes("` is not declared by interface `")
+                msg.appendBytes(ifaceName)
+                msg.appendBytes("` in projected capability slice `")
+                msg.appendBytes(text.asStr())
+                msg.appendByte(b'`')
+                capSliceEmitMsg(.InterfaceMethodMissing, modSym, methodSym, tokStart, 0, msg, inout interner, inout diags)
+                (move msg).free()
+            }
+        }
+        (move text).free()
+    }
+    env.ready = true
+}
+
+func capSliceEnclosingFunc(nodes: SyntaxNode[], nodeIdx: u32): u32 {
+    let cur = nodeIdx
+    let depth: u32 = 0
+    while cur != NO_NODE && cur.toUsize() < nodes.len && depth < 32 {
+        const k = nodes[cur.toUsize()].kind
+        if k == NodeKind.FuncDecl || k == NodeKind.ExternFuncDecl {
+            return cur
+        }
+        cur = nodes[cur.toUsize()].parent
+        depth += 1
+    }
+    return NO_NODE
+}
+
+func capSliceCallInfo(
+    src: Str,
+    toks: Token[],
+    from: usize,
+    stop: usize,
+    inout receiverSym: u32,
+    inout memberSym: u32,
+    inout memberTok: usize
+): bool {
+    let dotTok = stop
+    let i = from
+    while i < stop {
+        if tokIs(src, toks, i, ".") {
+            dotTok = i
+            break
+        }
+        i += 1
+    }
+    if dotTok >= stop {
+        return false
+    }
+    let j = from
+    while j < dotTok {
+        if toks[j].kind == .Ident || toks[j].kind == .Keyword {
+            receiverSym = toks[j].sym
+            break
+        }
+        j += 1
+    }
+    let k = dotTok + 1
+    while k < stop {
+        if toks[k].kind == .Ident || toks[k].kind == .Keyword {
+            memberSym = toks[k].sym
+            memberTok = k
+            return receiverSym != 0 && memberSym != 0
+        }
+        k += 1
+    }
+    return false
+}
+
+export func checkCapSliceCalls(
+    prog: SemaProgram,
+    env: CapSliceEnv,
+    src: Str,
+    toks: Token[],
+    nodes: SyntaxNode[],
+    modIdx: u32,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) uses { Alloc.Heap } {
+    if !env.ready || env.keys.len() == 0 {
+        return
+    }
+    const modSym = if modIdx.toUsize() < prog.modules.len() {
+        prog.modules.asSlice()[modIdx.toUsize()].modSym
+    } else {
+        0
+    }
+    for ni in 0..nodes.len {
+        const nd = nodes[ni]
+        if nd.kind != NodeKind.CallExpr || nd.firstTok >= toks.len {
+            continue
+        }
+        const calleeId = firstChildOf(nodes, ni.toU32())
+        if calleeId == NO_NODE || nodes[calleeId.toUsize()].kind != NodeKind.FieldExpr {
+            continue
+        }
+        const cn = nodes[calleeId.toUsize()]
+        const cstop = if cn.firstTok + cn.tokCount > toks.len {
+            toks.len
+        } else {
+            cn.firstTok + cn.tokCount
+        }
+        let receiverSym: u32 = 0
+        let memberSym: u32 = 0
+        let memberTok: usize = 0
+        if !capSliceCallInfo(src, toks, cn.firstTok, cstop, inout receiverSym, inout memberSym, inout memberTok) {
+            continue
+        }
+        const funcId = capSliceEnclosingFunc(nodes, ni.toU32())
+        if funcId == NO_NODE {
+            continue
+        }
+        let itemIdx = NONE_ITEM
+        for ii in 0..prog.items.len() {
+            const it = prog.items.asSlice()[ii]
+            if it.cstNodeId == funcId && it.modIdx == modIdx {
+                itemIdx = ii.toU32()
+                break
+            }
+        }
+        if itemIdx == NONE_ITEM {
+            continue
+        }
+        const it = prog.items.asSlice()[itemIdx.toUsize()]
+        const pend = if it.paramStart + it.paramCount > prog.params.len() {
+            prog.params.len()
+        } else {
+            it.paramStart + it.paramCount
+        }
+        let key: u32 = 0
+        for pi in it.paramStart..pend {
+            const prm = prog.params.asSlice()[pi]
+            if prm.nameSym != receiverSym {
+                continue
+            }
+            if prm.specIdx.toUsize() < prog.typeSpecs.len() {
+                const spec = prog.typeSpecs.asSlice()[prm.specIdx.toUsize()]
+                if isCapSliceKey(spec.baseSym) {
+                    key = spec.baseSym
+                }
+            }
+            break
+        }
+        if key == 0 || capSliceRowOf(env, key) < 0 || capSliceAllows(env, key, memberSym) {
+            continue
+        }
+        let msg = String.new()
+        msg.appendBytes("method `")
+        msg.appendBytes(interner.resolve(memberSym))
+        msg.appendBytes("` is not in projected capability slice `")
+        const sliceLabel = capSliceText(inout interner, env, key)
+        msg.appendBytes(sliceLabel.asStr())
+        msg.appendByte(b'`')
+        capSliceEmitMsg(
+            .UnsatisfiedGenericBound,
+            modSym,
+            memberSym,
+            toks[memberTok].start,
+            toks[memberTok].len.toU32(),
+            msg,
+            inout interner,
+            inout diags
+        )
+        (move sliceLabel).free()
+        (move msg).free()
+    }
 }
