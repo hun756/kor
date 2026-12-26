@@ -61,6 +61,9 @@ pub struct TypeRefSummary {
     /// `T in lo..=hi` bounds attached to this type reference, when the
     /// reference carries a range refinement.
     pub refinement: Option<TypeRefinementSummary>,
+    /// RFC-0017 Phase 2 projected capability slice `I.{m1, m2}` attached to an
+    /// interface type reference; `None` for an unprojected type.
+    pub projected_methods: Option<Vec<String>>,
 }
 
 /// Range bounds of a `T in lo..=hi` refinement on a type reference.

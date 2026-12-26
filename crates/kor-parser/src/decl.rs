@@ -2097,6 +2097,7 @@ impl Parser<'_> {
             self.parse_qual_ident();
             self.parse_type_arg_list_opt();
         }
+        self.parse_projected_slice_opt();
         loop {
             self.consume_trivia();
             match self.peek() {
@@ -2197,6 +2198,38 @@ impl Parser<'_> {
         if self.looks_like_range_refinement() {
             self.parse_range_refinement();
         }
+        self.builder.finish_node();
+    }
+
+    /// RFC-0017 Phase 2: optional `Interface.{m1, m2, ...}` capability slice on
+    /// a type reference. Reuses `ConstraintExpr` / `ConstraintAtom` CST nodes
+    /// so the generated grammar stays untouched.
+    fn parse_projected_slice_opt(&mut self) {
+        self.consume_trivia();
+        if self.peek() != SyntaxKind::Dot || self.peek_significant(1) != Some(SyntaxKind::LBrace) {
+            return;
+        }
+        self.builder.start_node(SyntaxKind::ConstraintExpr.into());
+        self.expect(SyntaxKind::Dot);
+        self.expect(SyntaxKind::LBrace);
+        loop {
+            self.consume_trivia();
+            if matches!(self.peek(), SyntaxKind::RBrace | SyntaxKind::Eof) {
+                break;
+            }
+            let before = self.position;
+            self.parse_constraint_atom();
+            self.consume_trivia();
+            if self.peek() == SyntaxKind::Comma {
+                self.bump();
+            } else if self.peek() != SyntaxKind::RBrace {
+                break;
+            }
+            if self.position == before {
+                self.bump();
+            }
+        }
+        self.expect(SyntaxKind::RBrace);
         self.builder.finish_node();
     }
 

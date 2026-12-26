@@ -535,6 +535,11 @@ fn type_summary_text(ty: &TypeRefSummary) -> String {
             text.push('*');
         }
     }
+    if let Some(methods) = &ty.projected_methods {
+        text.push_str(".{");
+        text.push_str(&methods.join(","));
+        text.push('}');
+    }
     if ty.optional {
         text.push('?');
     }
