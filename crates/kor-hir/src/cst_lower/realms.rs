@@ -116,14 +116,26 @@ fn lower_realm_expr(node: &kor_syntax::KorNode, interner: &Interner) -> RealmExp
                 _ => None,
             });
             match (operator, children.as_slice()) {
-                (Some(SyntaxKind::Amp), [lhs, rhs]) => RealmExpr::Intersect(
-                    Box::new(lower_realm_expr(lhs, interner)),
-                    Box::new(lower_realm_expr(rhs, interner)),
-                ),
-                (Some(SyntaxKind::Pipe), [lhs, rhs]) => RealmExpr::Union(
-                    Box::new(lower_realm_expr(lhs, interner)),
-                    Box::new(lower_realm_expr(rhs, interner)),
-                ),
+                (Some(SyntaxKind::Amp), [first, rest @ ..]) if !rest.is_empty() => {
+                    let mut acc = lower_realm_expr(first, interner);
+                    for child in rest {
+                        acc = RealmExpr::Intersect(
+                            Box::new(acc),
+                            Box::new(lower_realm_expr(child, interner)),
+                        );
+                    }
+                    acc
+                }
+                (Some(SyntaxKind::Pipe), [first, rest @ ..]) if !rest.is_empty() => {
+                    let mut acc = lower_realm_expr(first, interner);
+                    for child in rest {
+                        acc = RealmExpr::Union(
+                            Box::new(acc),
+                            Box::new(lower_realm_expr(child, interner)),
+                        );
+                    }
+                    acc
+                }
                 (None, [child]) => lower_realm_expr(child, interner),
                 _ => RealmExpr::Allow(BTreeSet::new()),
             }

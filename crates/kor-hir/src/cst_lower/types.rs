@@ -181,7 +181,8 @@ impl HirLowerer<'_> {
         let len = array.len()?;
         if let Some(literal) = len.literal()
             && let Some(token) = literal.int_number()
-            && let Ok(value) = token.text().parse::<u64>()
+            && let Some(value) = super::parse_int(token.text())
+            && let Ok(value) = u64::try_from(value)
         {
             return Some(ArrayLenSummary::Literal(value));
         }
@@ -370,7 +371,7 @@ fn summary_array_len(ty: &ast::TypeRef) -> Option<ArrayLenSummary> {
         .and_then(|expr| {
             let literal = expr.literal()?;
             let token = literal.int_number()?;
-            let value = token.text().parse::<u64>().ok()?;
+            let value = u64::try_from(super::parse_int(token.text())?).ok()?;
             Some(ArrayLenSummary::Literal(value))
         })
 }
@@ -406,13 +407,13 @@ pub(super) fn unit_factors(expr: &ast::UnitExpr, interner: &Interner) -> Vec<(St
                     .and_then(|token| token.text().parse::<i8>().ok())
                     .unwrap_or(1);
                 let exponent = if factor.neg().is_some() {
-                    -exponent
+                    exponent.saturating_neg()
                 } else {
                     exponent
                 };
                 factors.push((
                     unit.syntax().text().to_string().trim().to_string(),
-                    sign * exponent,
+                    sign.saturating_mul(exponent),
                 ));
             }
             _ => {}
