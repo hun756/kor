@@ -347,6 +347,109 @@ impl Checker<'_> {
         Ty::Void
     }
 
+    pub(super) fn check_meta_for(
+        &mut self,
+        binding: SymId,
+        iterable: HirExprId,
+        body: &HirBlock,
+        span: TextSpan,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Ty {
+        let Some((target_name, kind)) = self.resolve_meta_for_iterable(iterable) else {
+            self.error(
+                DiagCode::NonConstantMetaExpr,
+                span,
+                "`meta for` iterable must be `Type<T>.fields` or `Type<E>.variants`",
+            );
+            return Ty::Error;
+        };
+        let valid = match kind {
+            crate::MetaForKind::Variant => self
+                .enum_ids
+                .keys()
+                .any(|sym| self.resolve(*sym) == target_name),
+            crate::MetaForKind::Field => self
+                .type_ids
+                .keys()
+                .any(|sym| self.resolve(*sym) == target_name),
+        };
+        if !valid {
+            let message = match kind {
+                crate::MetaForKind::Variant => {
+                    format!("`meta for` `.variants` requires an enum type, found `{target_name}`")
+                }
+                crate::MetaForKind::Field => {
+                    format!(
+                        "`meta for` `.fields` requires a struct or class type, found `{target_name}`"
+                    )
+                }
+            };
+            self.error(DiagCode::NonConstantMetaExpr, span, message);
+            return Ty::Error;
+        }
+        let prev = self.meta_for_bindings.insert(binding, kind);
+        let mut body_locals = locals.clone();
+        body_locals.insert(
+            binding,
+            LocalInfo {
+                ty: Ty::Void,
+                mutable: false,
+                state: OwnershipState::Live,
+                provenance: None,
+                moved_fields: BTreeSet::new(),
+            },
+        );
+        self.check_block(body, None, &mut body_locals);
+        match prev {
+            Some(old) => {
+                self.meta_for_bindings.insert(binding, old);
+            }
+            None => {
+                self.meta_for_bindings.remove(&binding);
+            }
+        }
+        Ty::Void
+    }
+
+    fn resolve_meta_for_iterable(
+        &self,
+        iterable: HirExprId,
+    ) -> Option<(String, crate::MetaForKind)> {
+        let HirExprKind::FieldAccess { base, field } =
+            self.hir.exprs.get(iterable).map(|node| &node.kind)?
+        else {
+            return None;
+        };
+        let kind = match self.resolve(*field).as_str() {
+            "fields" => crate::MetaForKind::Field,
+            "variants" => crate::MetaForKind::Variant,
+            _ => return None,
+        };
+        let base_expr = self.hir.exprs.get(*base)?;
+        let target_name = match &base_expr.kind {
+            HirExprKind::TypeInst {
+                base: type_base,
+                type_args,
+            } => {
+                let HirExprKind::LocalRef(wrapper) =
+                    self.hir.exprs.get(*type_base).map(|node| &node.kind)?
+                else {
+                    return None;
+                };
+                if self.resolve(*wrapper) != "Type" || type_args.len() != 1 {
+                    return None;
+                }
+                match &type_args[0] {
+                    kor_hir::HirGenericArg::Type(ty_ref) => ty_ref.name.clone(),
+                    _ => return None,
+                }
+            }
+            HirExprKind::LocalRef(name) => self.resolve(*name),
+            _ => return None,
+        };
+        Some((target_name, kind))
+    }
+
     pub(super) fn check_if_const(
         &mut self,
         name: SymId,

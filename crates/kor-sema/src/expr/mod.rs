@@ -207,6 +207,12 @@ impl Checker<'_> {
                 body,
                 ..
             } => self.check_for(*binding, *iterable, body, span, locals),
+            HirExprKind::MetaFor {
+                binding,
+                iterable,
+                body,
+                ..
+            } => self.check_meta_for(*binding, *iterable, body, span, locals),
             HirExprKind::IfConst {
                 name,
                 value,

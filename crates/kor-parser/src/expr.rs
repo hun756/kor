@@ -332,6 +332,19 @@ impl Parser<'_> {
         self.builder.finish_node();
     }
 
+    pub(super) fn parse_meta_for(&mut self) {
+        self.builder.start_node(SyntaxKind::ForExpr.into());
+        self.expect(SyntaxKind::Meta);
+        self.consume_trivia();
+        self.expect(SyntaxKind::For);
+        self.expect(SyntaxKind::Ident);
+        self.expect(SyntaxKind::In);
+        self.expression(0, false);
+        self.consume_trivia();
+        self.parse_block();
+        self.builder.finish_node();
+    }
+
     fn parse_array_lit(&mut self) {
         self.builder.start_node(SyntaxKind::ArrayLitExpr.into());
         self.expect(SyntaxKind::LBracket);
