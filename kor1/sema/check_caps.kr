@@ -28,6 +28,7 @@ import sema.model {
 import sema.scan {
     capSliceMethods,
     isCapSliceKey,
+    nextSig,
     scanCapSliceInfo
 }
 import sema.ty {
@@ -1368,6 +1369,9 @@ export class CapSliceEnv {
     export tokStarts: List<usize>
     export modIdxs: List<u32>
     export isParam: List<bool>
+    export isDyn: List<bool>
+    export realmSyms: List<u32>
+    export realmTokStarts: List<usize>
     export methodStarts: List<usize>
     export methodCounts: List<usize>
     export methodSyms: List<u32>
@@ -1379,6 +1383,9 @@ export class CapSliceEnv {
             tokStarts: List<usize>.new(),
             modIdxs: List<u32>.new(),
             isParam: List<bool>.new(),
+            isDyn: List<bool>.new(),
+            realmSyms: List<u32>.new(),
+            realmTokStarts: List<usize>.new(),
             methodStarts: List<usize>.new(),
             methodCounts: List<usize>.new(),
             methodSyms: List<u32>.new(),
@@ -1429,11 +1436,40 @@ export func collectCapSlices(
         }
         let methods = List<u32>.new()
         capSliceMethods(src, toks, slice.dotTok, slice.closeTok, inout methods)
+        const firstSig = nextSig(toks, nd.firstTok)
+        const afterDyn = nextSig(toks, firstSig + 1)
+        const isDyn = firstSig < stop && tokIs(src, toks, firstSig, "dyn") && afterDyn < stop && (toks[afterDyn].kind == .Ident || toks[afterDyn].kind == .Keyword)
+        let realmSym: u32 = 0
+        let realmTokStart: usize = 0
+        if isDyn {
+            let ri = nextSig(toks, slice.closeTok)
+            let rdepth: i32 = 0
+            while ri < stop {
+                if tokIs(src, toks, ri, "<") || tokIs(src, toks, ri, "(") || tokIs(src, toks, ri, "[") || tokIs(src, toks, ri, "{") {
+                    rdepth += 1
+                } else if tokIs(src, toks, ri, ">") || tokIs(src, toks, ri, ")") || tokIs(src, toks, ri, "]") || tokIs(src, toks, ri, "}") {
+                    if rdepth > 0 {
+                        rdepth -= 1
+                    }
+                } else if rdepth == 0 && tokIs(src, toks, ri, "realm") {
+                    const rName = nextSig(toks, ri + 1)
+                    if rName < stop && (toks[rName].kind == .Ident || toks[rName].kind == .Keyword) {
+                        realmSym = toks[rName].sym
+                        realmTokStart = toks[rName].start
+                    }
+                    break
+                }
+                ri = nextSig(toks, ri + 1)
+            }
+        }
         env.keys.push(slice.key)
         env.ifaceSyms.push(slice.ifaceSym)
         env.tokStarts.push(toks[slice.dotTok].start)
         env.modIdxs.push(modIdx)
         env.isParam.push(capSliceIsParam(nodes, ni.toU32()))
+        env.isDyn.push(isDyn)
+        env.realmSyms.push(realmSym)
+        env.realmTokStarts.push(realmTokStart)
         env.methodStarts.push(env.methodSyms.len())
         env.methodCounts.push(methods.len())
         for mi in 0..methods.len() {
@@ -1539,7 +1575,8 @@ export func checkCapSlices(
             text.appendBytes(interner.resolve(env.methodSyms.asSlice()[start + mi]))
         }
         text.appendByte(b'}')
-        if !env.isParam.asSlice()[i] {
+        const isDyn = env.isDyn.asSlice()[i]
+        if !isDyn && !env.isParam.asSlice()[i] {
             let msg = String.new()
             msg.appendBytes("projected capability slices are only allowed on function parameters")
             capSliceEmitMsg(.TypeMismatch, modSym, ifaceSym, tokStart, 0, msg, inout interner, inout diags)
@@ -1551,30 +1588,100 @@ export func checkCapSlices(
             let msg = String.new()
             msg.appendBytes("unknown interface `")
             msg.appendBytes(ifaceName)
-            msg.appendBytes("` in projected capability slice")
+            if isDyn {
+                msg.appendBytes("` in `dyn` capability slice")
+            } else {
+                msg.appendBytes("` in projected capability slice")
+            }
             capSliceEmitMsg(.UnresolvedImport, modSym, ifaceSym, tokStart, 0, msg, inout interner, inout diags)
+            (move msg).free()
+            (move text).free()
+            continue
+        }
+        if isDyn && count == 0 {
+            let msg = String.new()
+            msg.appendBytes("empty `dyn` capability slice `")
+            msg.appendBytes(ifaceName)
+            msg.appendBytes(".{}` is not allowed")
+            capSliceEmitMsg(.UnsatisfiedGenericBound, modSym, ifaceSym, tokStart, 0, msg, inout interner, inout diags)
             (move msg).free()
             (move text).free()
             continue
         }
         for mi in 0..count {
             const methodSym = env.methodSyms.asSlice()[start + mi]
-            if findInterfaceMethodDeep(prog, ifaceItem, methodSym, 0) == NONE_ITEM {
+            const methodItem = findInterfaceMethodDeep(prog, ifaceItem, methodSym, 0)
+            if methodItem == NONE_ITEM {
                 let msg = String.new()
                 msg.appendBytes("method `")
                 msg.appendBytes(interner.resolve(methodSym))
                 msg.appendBytes("` is not declared by interface `")
                 msg.appendBytes(ifaceName)
-                msg.appendBytes("` in projected capability slice `")
+                if isDyn {
+                    msg.appendBytes("` in `dyn ")
+                } else {
+                    msg.appendBytes("` in projected capability slice `")
+                }
                 msg.appendBytes(text.asStr())
                 msg.appendByte(b'`')
                 capSliceEmitMsg(.InterfaceMethodMissing, modSym, methodSym, tokStart, 0, msg, inout interner, inout diags)
+                (move msg).free()
+            } else if isDyn && methodItem.toUsize() < prog.items.len() && prog.items.asSlice()[methodItem.toUsize()].genericCount > 0 {
+                // RFC-0017 §2.3 slice-level object-safety: only projected
+                // methods must be non-generic.
+                let msg = String.new()
+                msg.appendBytes("generic method `")
+                msg.appendBytes(interner.resolve(methodSym))
+                msg.appendBytes("` is not object-safe in `dyn ")
+                msg.appendBytes(text.asStr())
+                msg.appendByte(b'`')
+                capSliceEmitMsg(.UnsatisfiedGenericBound, modSym, methodSym, tokStart, 0, msg, inout interner, inout diags)
                 (move msg).free()
             }
         }
         (move text).free()
     }
     env.ready = true
+}
+
+export func checkDynRealms(
+    prog: SemaProgram,
+    env: CapSliceEnv,
+    realmNames: u32[],
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) uses { Alloc.Heap } {
+    for i in 0..env.keys.len() {
+        if !env.isDyn.asSlice()[i] {
+            continue
+        }
+        const realmSym = env.realmSyms.asSlice()[i]
+        if realmSym == 0 {
+            continue
+        }
+        let found = false
+        for ri in 0..realmNames.len {
+            if realmNames[ri] == realmSym {
+                found = true
+                break
+            }
+        }
+        if found {
+            continue
+        }
+        const modIdx = env.modIdxs.asSlice()[i]
+        const modSym = if modIdx.toUsize() < prog.modules.len() {
+            prog.modules.asSlice()[modIdx.toUsize()].modSym
+        } else {
+            0
+        }
+        let msg = String.new()
+        msg.appendBytes("unknown realm `")
+        msg.appendBytes(interner.resolve(realmSym))
+        msg.appendBytes("` in `dyn` capability slice")
+        capSliceEmitMsg(.UnresolvedImport, modSym, realmSym, env.realmTokStarts.asSlice()[i], 0, msg, inout interner, inout diags)
+        (move msg).free()
+    }
 }
 
 func capSliceEnclosingFunc(nodes: SyntaxNode[], nodeIdx: u32): u32 {
