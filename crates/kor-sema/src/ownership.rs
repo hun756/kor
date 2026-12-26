@@ -388,13 +388,15 @@ impl Checker<'_> {
     }
 
     pub(crate) fn is_move_only_ty(&self, ty: &Ty) -> bool {
-        let mut visited = BTreeSet::new();
-        self.type_flag(ty, false, &mut visited)
+        let mut visited_types = BTreeSet::new();
+        let mut visited_enums = BTreeSet::new();
+        self.type_flag(ty, false, &mut visited_types, &mut visited_enums)
     }
 
     pub(crate) fn is_linear_ty(&self, ty: &Ty) -> bool {
-        let mut visited = BTreeSet::new();
-        self.type_flag(ty, true, &mut visited)
+        let mut visited_types = BTreeSet::new();
+        let mut visited_enums = BTreeSet::new();
+        self.type_flag(ty, true, &mut visited_types, &mut visited_enums)
     }
 
     /// True for a plain value struct (`struct` / `distinct`) usable as a
@@ -416,34 +418,40 @@ impl Checker<'_> {
         !self.is_move_only_ty(ty)
     }
 
-    fn type_flag(&self, ty: &Ty, linear: bool, visited: &mut BTreeSet<TypeId>) -> bool {
+    fn type_flag(
+        &self,
+        ty: &Ty,
+        linear: bool,
+        visited: &mut BTreeSet<TypeId>,
+        visited_enums: &mut BTreeSet<crate::ty::EnumId>,
+    ) -> bool {
         match ty {
             Ty::Array { elem, .. } | Ty::Slice { elem, .. } => {
-                return self.type_flag(elem, linear, visited);
+                return self.type_flag(elem, linear, visited, visited_enums);
             }
-            Ty::Option(inner) => return self.type_flag(inner, linear, visited),
+            Ty::Option(inner) => return self.type_flag(inner, linear, visited, visited_enums),
             Ty::Tuple(elements) => {
                 return elements
                     .iter()
-                    .any(|element| self.type_flag(element, linear, visited));
+                    .any(|element| self.type_flag(element, linear, visited, visited_enums));
             }
             Ty::Unit { backing, .. } | Ty::AffineUnit { backing, .. } => {
-                return self.type_flag(backing, linear, visited);
+                return self.type_flag(backing, linear, visited, visited_enums);
             }
             Ty::Enum(id) => {
+                if !visited_enums.insert(*id) {
+                    return false;
+                }
                 let Some(info) = self.enums.get(*id) else {
                     return false;
                 };
-                return info
-                    .common_fields
-                    .iter()
-                    .any(|(_, field)| field != ty && self.type_flag(field, linear, visited))
-                    || info.variants.iter().any(|variant| {
-                        variant
-                            .fields
-                            .iter()
-                            .any(|field| field != ty && self.type_flag(field, linear, visited))
-                    });
+                return info.common_fields.iter().any(|(_, field)| {
+                    field != ty && self.type_flag(field, linear, visited, visited_enums)
+                }) || info.variants.iter().any(|variant| {
+                    variant.fields.iter().any(|field| {
+                        field != ty && self.type_flag(field, linear, visited, visited_enums)
+                    })
+                });
             }
             _ => {}
         }
@@ -467,7 +475,7 @@ impl Checker<'_> {
                 let fields = crate::ty::substitute_fields(&info.fields, args);
                 return fields
                     .iter()
-                    .any(|(_, field)| self.type_flag(field, linear, visited));
+                    .any(|(_, field)| self.type_flag(field, linear, visited, visited_enums));
             }
             return false;
         };
@@ -485,6 +493,6 @@ impl Checker<'_> {
         }
         info.fields
             .iter()
-            .any(|(_, field)| self.type_flag(field, linear, visited))
+            .any(|(_, field)| self.type_flag(field, linear, visited, visited_enums))
     }
 }

@@ -22,7 +22,8 @@ pub(crate) fn combine_dims(
 ) -> BTreeMap<String, i8> {
     let mut result = lhs.clone();
     for (unit, exponent) in rhs {
-        *result.entry(unit.clone()).or_insert(0) += exponent * sign;
+        let entry = result.entry(unit.clone()).or_insert(0);
+        *entry = entry.saturating_add(exponent.saturating_mul(sign));
     }
     normalize_dims(&mut result);
     result

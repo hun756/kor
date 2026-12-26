@@ -186,17 +186,10 @@ impl Checker<'_> {
         }
         if !info.generic_params.is_empty() {
             let concrete = self.resolve_generic_args(&info, site, locals);
-            let bounds = info
-                .generic_params
-                .iter()
-                .filter_map(|param| match param {
-                    GenericParamInfo::Type { bounds, .. } => Some(bounds.clone()),
-                    GenericParamInfo::MetaConst { .. } => None,
-                })
-                .collect::<Vec<_>>();
-            for (arg, bound) in concrete.iter().zip(bounds.iter()) {
-                if let GenericArgVal::Ty(ty) = arg {
-                    self.check_bounds(ty, bound, site.span);
+            for (arg, param) in concrete.iter().zip(info.generic_params.iter()) {
+                if let (GenericArgVal::Ty(ty), GenericParamInfo::Type { bounds, .. }) = (arg, param)
+                {
+                    self.check_bounds(ty, bounds, site.span);
                 }
             }
             self.instantiated_calls

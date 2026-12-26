@@ -1693,3 +1693,39 @@ fn rfc0017_hold_enforces_escape_lifo_and_uniform_join() {
     );
     assert!(has_code(&diagnostics, DiagCode::AsymmetricLinearBranch));
 }
+
+#[test]
+fn generic_bound_checked_when_meta_const_precedes_type_param() {
+    let source = concat!(
+        "module main\n",
+        "interface Draw { func draw(): i32 }\n",
+        "struct Plain { x: i32 }\n",
+        "func render<meta const N: usize, T: Draw>(in item: T): i32 => item.draw()\n",
+        "export func main(): i32 => render<4, Plain>(Plain { x: 1 })\n",
+    );
+    let (_, diagnostics) = check(source);
+    assert!(
+        has_code(&diagnostics, DiagCode::UnsatisfiedGenericBound),
+        "expected UnsatisfiedGenericBound, got {:?}",
+        diagnostics.items()
+    );
+}
+
+#[test]
+fn held_binding_escape_through_if_and_method_receiver_is_rejected() {
+    let diagnostics = hold_check(
+        "export func escapeIf(in cond: bool): i32 {\n\
+             hold x = acquire()\n\
+             return if cond { x } else { 0 }\n\
+         }\n",
+    );
+    assert!(has_code(&diagnostics, DiagCode::RegionEscapeViolation));
+
+    let diagnostics = hold_check(
+        "export func escapeMethod(): i32 {\n\
+             hold x = acquire()\n\
+             return x.toI32()\n\
+         }\n",
+    );
+    assert!(has_code(&diagnostics, DiagCode::RegionEscapeViolation));
+}
