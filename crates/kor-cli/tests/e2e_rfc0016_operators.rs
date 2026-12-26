@@ -269,3 +269,134 @@ export func main(): i32 {
         "missing definite-init error: {combined}"
     );
 }
+
+#[test]
+fn rfc0016_dps_partial_if_then_finish_and_no_else_preserve_state() {
+    let src = r#"module main
+
+export struct Pair {
+    export x: i32
+    export y: i32
+}
+
+export pure func (in a: Pair) + (in b: Pair) -> (dst: Pair) {
+    if a.x > b.x {
+        dst.x = a.x
+    } else {
+        dst.x = b.x
+    }
+    if a.y > b.y {
+        dst.y = a.y
+    }
+    dst.y = a.y + b.y
+}
+
+export func main(): i32 {
+    let a = Pair { x: 1, y: 2 }
+    let b = Pair { x: 3, y: 4 }
+    let c = a + b
+    return c.x + c.y
+}
+"#;
+    let path = write_temp_kr("dps_partial_if", src);
+    let out = match Command::new(kor_bin())
+        .args(["check", "--stage0"])
+        .arg(&path)
+        .output()
+    {
+        Ok(output) => output,
+        Err(err) => panic!("run kor check: {err}"),
+    };
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "expected success, got: {combined}");
+}
+
+#[test]
+fn rfc0016_dps_rejects_partial_branch_without_finish() {
+    let src = r#"module main
+
+export struct Pair {
+    export x: i32
+    export y: i32
+}
+
+export pure func (in a: Pair) + (in b: Pair) -> (dst: Pair) {
+    if a.x > b.x {
+        dst.x = a.x
+        dst.y = a.y
+    } else {
+        dst.x = b.x
+    }
+}
+
+export func main(): i32 {
+    let a = Pair { x: 1, y: 2 }
+    let b = Pair { x: 3, y: 4 }
+    let c = a + b
+    return c.x
+}
+"#;
+    let path = write_temp_kr("dps_partial_fail", src);
+    let out = match Command::new(kor_bin())
+        .args(["check", "--stage0"])
+        .arg(&path)
+        .output()
+    {
+        Ok(output) => output,
+        Err(err) => panic!("run kor check: {err}"),
+    };
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!out.status.success(), "expected failure, got: {combined}");
+    assert!(
+        combined.contains("not definitely initialized"),
+        "missing definite-init error: {combined}"
+    );
+}
+
+#[test]
+fn rfc0016_dps_block_init_is_tracked() {
+    let src = r#"module main
+
+export struct Pair {
+    export x: i32
+    export y: i32
+}
+
+export pure func (in a: Pair) + (in b: Pair) -> (dst: Pair) {
+    {
+        dst.x = a.x + b.x
+        dst.y = a.y + b.y
+    }
+}
+
+export func main(): i32 {
+    let a = Pair { x: 1, y: 2 }
+    let b = Pair { x: 3, y: 4 }
+    let c = a + b
+    return c.x + c.y
+}
+"#;
+    let path = write_temp_kr("dps_block_init", src);
+    let out = match Command::new(kor_bin())
+        .args(["check", "--stage0"])
+        .arg(&path)
+        .output()
+    {
+        Ok(output) => output,
+        Err(err) => panic!("run kor check: {err}"),
+    };
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "expected success, got: {combined}");
+}
