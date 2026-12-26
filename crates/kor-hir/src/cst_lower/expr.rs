@@ -213,11 +213,25 @@ impl HirLowerer<'_> {
         let binding = self.name_of(for_expr.binding());
         let iterable = self.expr_or_missing(for_expr.iterable(), span);
         let body = self.block_or_empty(for_expr.body(), span);
-        HirExprKind::For {
-            binding,
-            iterable,
-            body,
-            span,
+        let is_meta = for_expr
+            .syntax()
+            .children_with_tokens()
+            .filter_map(|element| element.into_token())
+            .any(|token| token.kind() == SyntaxKind::Meta);
+        if is_meta {
+            HirExprKind::MetaFor {
+                binding,
+                iterable,
+                body,
+                span,
+            }
+        } else {
+            HirExprKind::For {
+                binding,
+                iterable,
+                body,
+                span,
+            }
         }
     }
 

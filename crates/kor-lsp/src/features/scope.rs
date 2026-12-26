@@ -187,6 +187,7 @@ fn find_local_in_expr(
         HirExprKind::While { body, .. }
         | HirExprKind::Loop { body }
         | HirExprKind::For { body, .. }
+        | HirExprKind::MetaFor { body, .. }
         | HirExprKind::RawBlock(body)
         | HirExprKind::Block(body) => {
             if let Some(found) = find_local_in_block(engine, hir, typed, body, offset, name) {

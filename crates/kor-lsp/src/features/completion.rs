@@ -172,6 +172,7 @@ fn collect_expr_locals(
         HirExprKind::While { body, .. }
         | HirExprKind::Loop { body }
         | HirExprKind::For { body, .. }
+        | HirExprKind::MetaFor { body, .. }
         | HirExprKind::RawBlock(body)
         | HirExprKind::Block(body) => collect_block_locals(engine, hir, body, offset, out),
         HirExprKind::Switch { arms, .. } => {

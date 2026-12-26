@@ -244,6 +244,7 @@ fn expr_has_loop(lowerer: &Lowerer<'_>, expr_id: HirExprId, mixed: bool) -> bool
     match &expr.kind {
         kor_hir::HirExprKind::While { .. }
         | kor_hir::HirExprKind::For { .. }
+        | kor_hir::HirExprKind::MetaFor { .. }
         | kor_hir::HirExprKind::Loop { .. } => true,
         kor_hir::HirExprKind::If {
             cond,
@@ -454,7 +455,8 @@ pub(super) fn expr_needs_early_return(
                 || block_needs_early_return(lowerer, body, false)
         }
         kor_hir::HirExprKind::Loop { body } => block_needs_early_return(lowerer, body, false),
-        kor_hir::HirExprKind::For { iterable, body, .. } => {
+        kor_hir::HirExprKind::For { iterable, body, .. }
+        | kor_hir::HirExprKind::MetaFor { iterable, body, .. } => {
             expr_needs_early_return(lowerer, *iterable, false)
                 || block_needs_early_return(lowerer, body, false)
         }

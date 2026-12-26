@@ -92,6 +92,13 @@ pub enum HirExprKind {
         body: HirBlock,
         span: TextSpan,
     },
+    /// `meta for x in Type<T>.fields|variants { ... }` (RFC-0008).
+    MetaFor {
+        binding: SymId,
+        iterable: HirExprId,
+        body: HirBlock,
+        span: TextSpan,
+    },
     Coalesce {
         lhs: HirExprId,
         rhs: HirExprId,
