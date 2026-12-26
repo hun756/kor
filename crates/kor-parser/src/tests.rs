@@ -2416,3 +2416,54 @@ fn rfc0017_realm_decls_and_func_ceiling_round_trip_losslessly() {
     assert_eq!(func.name().unwrap().text(), "mixAudio");
     assert!(func.effect_clause().is_some());
 }
+
+#[test]
+fn rfc0017_projected_capability_slice_parses_losslessly() {
+    let source = "module main\n\nexport interface Store {\n    in func len(): i32\n    inout func read(x: i32): i32\n    inout func write(x: i32): i32\n}\n\nexport func readOnly(inout s: Store.{read}): i32 {\n    return s.read(42)\n}\n\nexport func paired(inout s: Store.{read, len}): i32 {\n    return s.read(s.len())\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let items = source_file.items().collect::<Vec<_>>();
+    let read_only = items[1].func_decl().unwrap();
+    let ty = read_only
+        .param_list()
+        .unwrap()
+        .params()
+        .next()
+        .unwrap()
+        .ty()
+        .unwrap();
+    let slice = ty
+        .syntax()
+        .children()
+        .find(|node| node.kind() == SyntaxKind::ConstraintExpr)
+        .unwrap();
+    let names = ast::ConstraintExpr::cast(slice)
+        .unwrap()
+        .constraint_atoms()
+        .filter_map(|atom| atom.qual_ident().map(|path| path.syntax().text().to_string()))
+        .collect::<Vec<_>>();
+    assert_eq!(names, vec!["read".to_string()]);
+    let paired = items[2].func_decl().unwrap();
+    let paired_ty = paired
+        .param_list()
+        .unwrap()
+        .params()
+        .next()
+        .unwrap()
+        .ty()
+        .unwrap();
+    let paired_slice = paired_ty
+        .syntax()
+        .children()
+        .find(|node| node.kind() == SyntaxKind::ConstraintExpr)
+        .unwrap();
+    let paired_names = ast::ConstraintExpr::cast(paired_slice)
+        .unwrap()
+        .constraint_atoms()
+        .filter_map(|atom| atom.qual_ident().map(|path| path.syntax().text().to_string()))
+        .collect::<Vec<_>>();
+    assert_eq!(paired_names, vec!["read".to_string(), "len".to_string()]);
+}
