@@ -17,17 +17,29 @@ module core.atomic
 export meta const CACHE_LINE_SIZE: usize = if meta Target.arch == .aarch64 { 128 } else { 64 }
 
 // Pads and aligns T to a cache line to avoid false sharing between adjacent
-// atomic fields. `@align` folds the CACHE_LINE_SIZE meta constant.
+// atomic fields. `@align` folds the CACHE_LINE_SIZE meta constant and rounds
+// sizeOf<CachePadded<T>>() up to a multiple of CACHE_LINE_SIZE (tail padding
+// verified by core_atomic_polish_ok).
 @align(CACHE_LINE_SIZE)
-export class CachePadded<T> {
+export class CachePadded<T>: Share {
     private inner: T
 
     @inline(.always)
     export pure static func new(move val: T): CachePadded<T> =>
     CachePadded<T> { inner: move val }
 
+    // Value accessor for Trivial T (kept for existing callers such as
+    // CachePadded<i32>). For move-only T such as Atomic<T>, use `asPtr()` or
+    // `asMut()`.
     @inline(.always)
     export pure in func asRef(): T => this.inner
+
+    // Non-copying read-only pointer view for move-only inner values (e.g.
+    // CachePadded<Atomic<usize>>).
+    @inline(.always)
+    export pure in func asPtr(): T ro* => raw {
+        ptrAddrOf(this.inner)
+    }
 
     // `inout T` return views are not a parser form yet, so the target's
     // `inout this.inner` arrow body stays the `yield inout` spelling.
@@ -70,6 +82,15 @@ export func atomicFenceOrd(ord: FenceOrd) {
         case.Release => { atomicFence(Ordering.Release) }
         case.AcqRel => { atomicFence(Ordering.AcqRel) }
         case.SeqCst => { atomicFence(Ordering.SeqCst) }
+    }
+}
+
+export func compilerFenceOrd(ord: FenceOrd) {
+    switch ord {
+        case.Acquire => { compilerFence(Ordering.Acquire) }
+        case.Release => { compilerFence(Ordering.Release) }
+        case.AcqRel => { compilerFence(Ordering.AcqRel) }
+        case.SeqCst => { compilerFence(Ordering.SeqCst) }
     }
 }
 
@@ -125,7 +146,7 @@ export struct SpinBackoff {
     export pure in func isCompleted(): bool => this.step >= SpinBackoff.MAX_STEP
 
     @inline(.always)
-    export inout func spin() {
+    export pure inout func spin() {
         const iters: u32 = (1 as u32) << this.step.toU32()
         for _ in 0..iters {
             spinLoopHint()
@@ -236,8 +257,20 @@ export class Atomic<T>: Share {
     // Weak compare-exchange (KOP_ATOMIC_CAS_WEAK, WP10 tag 99): may fail
     // spuriously, so callers retry until the returned old value matches
     // `expected`. Returns the previous value, like compareExchange.
+    // Failure ordering contract: Release weakens to Relaxed and AcqRel weakens
+    // to Acquire on failure because a failed CAS does not write memory.
     @intrinsic("atomic.cas_weak")
     export in func compareExchangeWeak(expected: T, desired: T, ord: Ordering): T
+
+    // Read-side ordering matching `ord`, used for the initial load of checked
+    // RMW loops so overflow early-exits never drop Acquire/SeqCst barriers.
+    in func loadForCas(ord: Ordering): T => switch ord {
+        case.Relaxed => this.load(Ordering.Relaxed)
+        case.Acquire => this.load(Ordering.Acquire)
+        case.Release => this.load(Ordering.Relaxed)
+        case.AcqRel => this.load(Ordering.Acquire)
+        case.SeqCst => this.load(Ordering.SeqCst)
+    }
 
     // Internal CAS dispatch: the switch keeps every intercepted
     // compareExchange call's ordering argument a literal variant.
@@ -249,6 +282,17 @@ export class Atomic<T>: Share {
         case.SeqCst => this.compareExchange(expected, desired, Ordering.SeqCst)
     }
 
+    in func casWeakOrd(expected: T, desired: T, ord: Ordering): T => switch ord {
+        case.Relaxed => this.compareExchangeWeak(expected, desired, Ordering.Relaxed)
+        case.Acquire => this.compareExchangeWeak(expected, desired, Ordering.Acquire)
+        case.Release => this.compareExchangeWeak(expected, desired, Ordering.Release)
+        case.AcqRel => this.compareExchangeWeak(expected, desired, Ordering.AcqRel)
+        case.SeqCst => this.compareExchangeWeak(expected, desired, Ordering.SeqCst)
+    }
+
+    // Canonical structured-result CAS API (matches AtomicPtr/AtomicRoPtr/
+    // AtomicTaggedPtr). Legacy `compareExchange` / `compareExchangeWeak`
+    // return the raw previous T directly.
     export in func compareExchangeResult(expected: T, desired: T, ord: Ordering): CasResult<T> {
         const old = this.casOrd(expected, desired, ord)
         if old == expected {
@@ -257,12 +301,20 @@ export class Atomic<T>: Share {
         return CasResult<T>.mismatched(old)
     }
 
+    export in func compareExchangeWeakResult(expected: T, desired: T, ord: Ordering): CasResult<T> {
+        const old = this.casWeakOrd(expected, desired, ord)
+        if old == expected {
+            return CasResult<T>.exchanged(old)
+        }
+        return CasResult<T>.mismatched(old)
+    }
+
     export in func fetchAddSat(delta: T, ord: Ordering): T {
-        let cur = this.load(Ordering.Relaxed)
+        let cur = this.loadForCas(ord)
         let backoff = SpinBackoff.new()
         loop {
             const next = cur +| delta
-            const old = this.casOrd(cur, next, ord)
+            const old = this.casWeakOrd(cur, next, ord)
             if old == cur {
                 return old
             }
@@ -272,11 +324,11 @@ export class Atomic<T>: Share {
     }
 
     export in func fetchSubSat(delta: T, ord: Ordering): T {
-        let cur = this.load(Ordering.Relaxed)
+        let cur = this.loadForCas(ord)
         let backoff = SpinBackoff.new()
         loop {
             const next = cur -| delta
-            const old = this.casOrd(cur, next, ord)
+            const old = this.casWeakOrd(cur, next, ord)
             if old == cur {
                 return old
             }
@@ -286,14 +338,16 @@ export class Atomic<T>: Share {
     }
 
     export in func fetchAddChecked(delta: T, ord: Ordering): CasResult<T> {
-        let cur = this.load(Ordering.Relaxed)
+        // Use loadForCas(ord) so returning mismatched(cur) on overflow still
+        // preserves Acquire/SeqCst barriers.
+        let cur = this.loadForCas(ord)
         let backoff = SpinBackoff.new()
         // Returning a generic aggregate directly from inside `loop` trips a
         // KIR return-copy verifier bug; materialize it into a local instead.
         let out = CasResult<T>.mismatched(cur)
         loop {
             if const next = cur +? delta {
-                const old = this.casOrd(cur, next, ord)
+                const old = this.casWeakOrd(cur, next, ord)
                 if old == cur {
                     out = CasResult<T>.exchanged(old)
                     break
@@ -309,12 +363,14 @@ export class Atomic<T>: Share {
     }
 
     export in func fetchSubChecked(delta: T, ord: Ordering): CasResult<T> {
-        let cur = this.load(Ordering.Relaxed)
+        // Use loadForCas(ord) so returning mismatched(cur) on underflow still
+        // preserves Acquire/SeqCst barriers.
+        let cur = this.loadForCas(ord)
         let backoff = SpinBackoff.new()
         let out = CasResult<T>.mismatched(cur)
         loop {
             if const next = cur -? delta {
-                const old = this.casOrd(cur, next, ord)
+                const old = this.casWeakOrd(cur, next, ord)
                 if old == cur {
                     out = CasResult<T>.exchanged(old)
                     break
@@ -329,33 +385,35 @@ export class Atomic<T>: Share {
         return out
     }
 
-    // Bit helpers target integer element types. They return whether the
-    // addressed bit was already set before the operation.
+    // Wait-free bit helpers targeting integer element types. Return whether
+    // the addressed bit was already set before the operation. Out-of-range
+    // bit indices return false without shifting past the element width.
     export in func fetchSetBit(bit: u8, ord: Ordering): bool {
-        const mask = (1 as T) << bit.toU32()
-        let cur = this.load(Ordering.Relaxed)
-        let backoff = SpinBackoff.new()
-        loop {
-            const old = this.casOrd(cur, cur | mask, ord)
-            if old == cur {
-                return (old & mask) != 0
-            }
-            cur = old
-            backoff.spin()
+        if bit.toUsize() >= sizeOf<T>() * 8 {
+            return false
+        }
+        const mask: T = (1 as T) << bit.toU32()
+        return switch ord {
+            case.Relaxed => (this.fetchOr(mask, Ordering.Relaxed) & mask) != 0
+            case.Acquire => (this.fetchOr(mask, Ordering.Acquire) & mask) != 0
+            case.Release => (this.fetchOr(mask, Ordering.Release) & mask) != 0
+            case.AcqRel => (this.fetchOr(mask, Ordering.AcqRel) & mask) != 0
+            case.SeqCst => (this.fetchOr(mask, Ordering.SeqCst) & mask) != 0
         }
     }
 
     export in func fetchClearBit(bit: u8, ord: Ordering): bool {
-        const mask = (1 as T) << bit.toU32()
-        let cur = this.load(Ordering.Relaxed)
-        let backoff = SpinBackoff.new()
-        loop {
-            const old = this.casOrd(cur, cur & ~mask, ord)
-            if old == cur {
-                return (old & mask) != 0
-            }
-            cur = old
-            backoff.spin()
+        if bit.toUsize() >= sizeOf<T>() * 8 {
+            return false
+        }
+        const mask: T = (1 as T) << bit.toU32()
+        const inv: T = ~mask
+        return switch ord {
+            case.Relaxed => (this.fetchAnd(inv, Ordering.Relaxed) & mask) != 0
+            case.Acquire => (this.fetchAnd(inv, Ordering.Acquire) & mask) != 0
+            case.Release => (this.fetchAnd(inv, Ordering.Release) & mask) != 0
+            case.AcqRel => (this.fetchAnd(inv, Ordering.AcqRel) & mask) != 0
+            case.SeqCst => (this.fetchAnd(inv, Ordering.SeqCst) & mask) != 0
         }
     }
 }
@@ -394,6 +452,8 @@ extend Atomic<bool> {
 // representation and `ptrIsNull` is the test.
 // ---------------------------------------------------------------------------
 
+// TODO: replace stack-spill ptrAddrOf+ptrRead with a `ptrToAddr` intrinsic
+// once available so strict alias/provenance analyses see a direct cast.
 func ptrAddr<T>(p: T*): usize {
     let p2 = p
     return raw {
@@ -464,11 +524,20 @@ export class AtomicPtr<T>: Share {
         return CasResult<T*>.mismatched(old)
     }
 
-    // A strong CAS is a legal implementation of a weak one (weak may fail
-    // spuriously; it never fails when the value matches).
     @inline(.always)
-    export in func compareExchangeWeak(expected: T*, desired: T*, ord: Ordering): CasResult<T*> =>
-    this.compareExchange(expected, desired, ord)
+    export in func compareExchangeWeak(expected: T*, desired: T*, ord: Ordering): CasResult<T*> {
+        const old = switch ord {
+            case.Relaxed => this.inner.compareExchangeWeak(expected, desired, Ordering.Relaxed)
+            case.Acquire => this.inner.compareExchangeWeak(expected, desired, Ordering.Acquire)
+            case.Release => this.inner.compareExchangeWeak(expected, desired, Ordering.Release)
+            case.AcqRel => this.inner.compareExchangeWeak(expected, desired, Ordering.AcqRel)
+            case.SeqCst => this.inner.compareExchangeWeak(expected, desired, Ordering.SeqCst)
+        }
+        if old == expected {
+            return CasResult<T*>.exchanged(old)
+        }
+        return CasResult<T*>.mismatched(old)
+    }
 }
 
 @interior_mut
@@ -530,10 +599,20 @@ export class AtomicRoPtr<T>: Share {
         return CasResult<T ro*>.mismatched(old)
     }
 
-    // A strong CAS is a legal implementation of a weak one.
     @inline(.always)
-    export in func compareExchangeWeak(expected: T ro*, desired: T ro*, ord: Ordering): CasResult<T ro*> =>
-    this.compareExchange(expected, desired, ord)
+    export in func compareExchangeWeak(expected: T ro*, desired: T ro*, ord: Ordering): CasResult<T ro*> {
+        const old = switch ord {
+            case.Relaxed => this.inner.compareExchangeWeak(expected, desired, Ordering.Relaxed)
+            case.Acquire => this.inner.compareExchangeWeak(expected, desired, Ordering.Acquire)
+            case.Release => this.inner.compareExchangeWeak(expected, desired, Ordering.Release)
+            case.AcqRel => this.inner.compareExchangeWeak(expected, desired, Ordering.AcqRel)
+            case.SeqCst => this.inner.compareExchangeWeak(expected, desired, Ordering.SeqCst)
+        }
+        if old == expected {
+            return CasResult<T ro*>.exchanged(old)
+        }
+        return CasResult<T ro*>.mismatched(old)
+    }
 }
 
 // Tagged pointer: the low TagBits of a T* address hold the tag, so T must be
@@ -546,6 +625,9 @@ export struct TaggedPtr<T, meta TagBits: u8> {
     @inline(.always)
     export pure static func tagMask(): usize => ((1 as usize) << (TagBits as usize)) - 1
 
+    // Note: `tag & tagMask` intentionally wraps ABA version counters. Callers
+    // must ensure `p` is aligned to at least 2^TagBits bytes so low address
+    // bits are zero.
     @inline(.always)
     export pure static func pack(p: T*, tag: usize): TaggedPtr<T, TagBits> {
         const tagMask: usize = TaggedPtr<T, TagBits>.tagMask()
@@ -571,8 +653,10 @@ export struct TaggedPtr<T, meta TagBits: u8> {
     }
 
     @inline(.always)
-    export pure in func withTag(newTag: usize): TaggedPtr<T, TagBits> =>
-    TaggedPtr<T, TagBits>.pack(this.ptr(), newTag)
+    export pure in func withTag(newTag: usize): TaggedPtr<T, TagBits> {
+        const tagMask: usize = TaggedPtr<T, TagBits>.tagMask()
+        return TaggedPtr<T, TagBits> { packed: (this.packed & ~tagMask) | (newTag & tagMask) }
+    }
 }
 
 @interior_mut
@@ -583,6 +667,10 @@ export class AtomicTaggedPtr<T, meta TagBits: u8>: Share {
     @inline(.always)
     export pure static func new(tp: TaggedPtr<T, TagBits>): AtomicTaggedPtr<T, TagBits> =>
     AtomicTaggedPtr<T, TagBits> { inner: Atomic<usize>.new(tp.packed) }
+
+    @inline(.always)
+    export pure move func intoInner(): TaggedPtr<T, TagBits> =>
+    TaggedPtr<T, TagBits> { packed: (move this.inner).intoInner() }
 
     @inline(.always)
     export in func load(ord: LoadOrd): TaggedPtr<T, TagBits> => switch ord {
@@ -631,8 +719,20 @@ export class AtomicTaggedPtr<T, meta TagBits: u8>: Share {
         return CasResult<TaggedPtr<T, TagBits>>.mismatched(TaggedPtr<T, TagBits> { packed: old })
     }
 
-    // A strong CAS is a legal implementation of a weak one.
     @inline(.always)
-    export in func compareExchangeWeak(expected: TaggedPtr<T, TagBits>, desired: TaggedPtr<T, TagBits>, ord: Ordering): CasResult<TaggedPtr<T, TagBits>> =>
-    this.compareExchange(expected, desired, ord)
+    export in func compareExchangeWeak(expected: TaggedPtr<T, TagBits>, desired: TaggedPtr<T, TagBits>, ord: Ordering): CasResult<TaggedPtr<T, TagBits>> {
+        const e = expected.packed
+        const d = desired.packed
+        const old = switch ord {
+            case.Relaxed => this.inner.compareExchangeWeak(e, d, Ordering.Relaxed)
+            case.Acquire => this.inner.compareExchangeWeak(e, d, Ordering.Acquire)
+            case.Release => this.inner.compareExchangeWeak(e, d, Ordering.Release)
+            case.AcqRel => this.inner.compareExchangeWeak(e, d, Ordering.AcqRel)
+            case.SeqCst => this.inner.compareExchangeWeak(e, d, Ordering.SeqCst)
+        }
+        if old == e {
+            return CasResult<TaggedPtr<T, TagBits>>.exchanged(TaggedPtr<T, TagBits> { packed: old })
+        }
+        return CasResult<TaggedPtr<T, TagBits>>.mismatched(TaggedPtr<T, TagBits> { packed: old })
+    }
 }
