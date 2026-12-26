@@ -61,6 +61,7 @@ import kir.emit_inst {
     castPtr,
     constInt,
     copyAggregate,
+    operandOf,
     optionIsSome,
     optionUnwrap
 }
@@ -120,6 +121,7 @@ import kir.types {
     KTY_F64,
     KTY_PTR,
     KTY_SIMD,
+    KTY_U32,
     KTY_U64,
     KirModule
 }
@@ -133,6 +135,7 @@ import hir.types { BF_BIG_ENDIAN }
 export meta const CG_AS_SLICE: u32 = 256
 
 export meta const CG_ATOMIC: u32 = 1
+export meta const CG_BITSCAN: u32 = 4096
 export meta const CG_BYTES: u32 = 2048
 export meta const CG_JSON: u32 = 16
 export meta const CG_JSON_READ: u32 = 32
@@ -904,4 +907,88 @@ export func fcmpId(op: Str): u32 uses { Alloc.Heap } => switch op {
     ">" => KOP_FCMP_GT
     ">=" => KOP_FCMP_GE
     _ => NO_OP
+}
+
+func popCount32(inout m: KirModule, inout c: LCtx, x: u32, ty: u32): u32 uses { Alloc.Heap } {
+    const m1 = constInt(inout m, inout c, ty, 0x55555555, 0)
+    const m2 = constInt(inout m, inout c, ty, 0x33333333, 0)
+    const m4 = constInt(inout m, inout c, ty, 0x0F0F0F0F, 0)
+    const mask = constInt(inout m, inout c, ty, 0x3F, 0)
+    const s1 = binOp(inout m, inout c, KOP_BIT_AND, shiftOp(inout m, inout c, KOP_SHR_EXACT, x, constInt(inout m, inout c, ty, 1, 0), ty), m1, ty)
+    let r = binOp(inout m, inout c, KOP_SUB_WRAP, x, s1, ty)
+    const rA = binOp(inout m, inout c, KOP_BIT_AND, r, m2, ty)
+    const rB = binOp(inout m, inout c, KOP_BIT_AND, shiftOp(inout m, inout c, KOP_SHR_EXACT, r, constInt(inout m, inout c, ty, 2, 0), ty), m2, ty)
+    r = binOp(inout m, inout c, KOP_ADD_WRAP, rA, rB, ty)
+    r = binOp(inout m, inout c, KOP_BIT_AND, binOp(inout m, inout c, KOP_ADD_WRAP, r, shiftOp(inout m, inout c, KOP_SHR_EXACT, r, constInt(inout m, inout c, ty, 4, 0), ty), ty), m4, ty)
+    r = binOp(inout m, inout c, KOP_ADD_WRAP, r, shiftOp(inout m, inout c, KOP_SHR_EXACT, r, constInt(inout m, inout c, ty, 8, 0), ty), ty)
+    r = binOp(inout m, inout c, KOP_ADD_WRAP, r, shiftOp(inout m, inout c, KOP_SHR_EXACT, r, constInt(inout m, inout c, ty, 16, 0), ty), ty)
+    return binOp(inout m, inout c, KOP_BIT_AND, r, mask, ty)
+}
+
+func popCount64(inout m: KirModule, inout c: LCtx, x: u32, ty: u32): u32 uses { Alloc.Heap } {
+    const m1 = constInt(inout m, inout c, ty, 0x5555555555555555, 0)
+    const m2 = constInt(inout m, inout c, ty, 0x3333333333333333, 0)
+    const m4 = constInt(inout m, inout c, ty, 0x0F0F0F0F0F0F0F0F, 0)
+    const mask = constInt(inout m, inout c, ty, 0x7F, 0)
+    const s1 = binOp(inout m, inout c, KOP_BIT_AND, shiftOp(inout m, inout c, KOP_SHR_EXACT, x, constInt(inout m, inout c, ty, 1, 0), ty), m1, ty)
+    let r = binOp(inout m, inout c, KOP_SUB_WRAP, x, s1, ty)
+    const rA = binOp(inout m, inout c, KOP_BIT_AND, r, m2, ty)
+    const rB = binOp(inout m, inout c, KOP_BIT_AND, shiftOp(inout m, inout c, KOP_SHR_EXACT, r, constInt(inout m, inout c, ty, 2, 0), ty), m2, ty)
+    r = binOp(inout m, inout c, KOP_ADD_WRAP, rA, rB, ty)
+    r = binOp(inout m, inout c, KOP_BIT_AND, binOp(inout m, inout c, KOP_ADD_WRAP, r, shiftOp(inout m, inout c, KOP_SHR_EXACT, r, constInt(inout m, inout c, ty, 4, 0), ty), ty), m4, ty)
+    r = binOp(inout m, inout c, KOP_ADD_WRAP, r, shiftOp(inout m, inout c, KOP_SHR_EXACT, r, constInt(inout m, inout c, ty, 8, 0), ty), ty)
+    r = binOp(inout m, inout c, KOP_ADD_WRAP, r, shiftOp(inout m, inout c, KOP_SHR_EXACT, r, constInt(inout m, inout c, ty, 16, 0), ty), ty)
+    r = binOp(inout m, inout c, KOP_ADD_WRAP, r, shiftOp(inout m, inout c, KOP_SHR_EXACT, r, constInt(inout m, inout c, ty, 32, 0), ty), ty)
+    return binOp(inout m, inout c, KOP_BIT_AND, r, mask, ty)
+}
+
+export func emitBitScan(
+    inout m: KirModule,
+    inout c: LCtx,
+    recv: EVal,
+    ty: u32,
+    isLeading: bool
+): u32 uses { Alloc.Heap } {
+    const tag = typeTagOf(m, ty)
+    const u32Ty = scalarOf(c, KTY_U32)
+    let x = recv.v
+    if x == NO_VAL && recv.ptr != NO_VAL {
+        x = memLoad(inout m, inout c, recv.ptr, ty)
+    }
+    x = operandOf(inout m, inout c, x, ty)
+    if tag == KTY_U64 {
+        const allOnes = constInt(inout m, inout c, ty, 0xFFFFFFFFFFFFFFFF, 0)
+        if isLeading {
+            let s = x
+            s = binOp(inout m, inout c, KOP_BIT_OR, s, shiftOp(inout m, inout c, KOP_SHR_EXACT, s, constInt(inout m, inout c, ty, 1, 0), ty), ty)
+            s = binOp(inout m, inout c, KOP_BIT_OR, s, shiftOp(inout m, inout c, KOP_SHR_EXACT, s, constInt(inout m, inout c, ty, 2, 0), ty), ty)
+            s = binOp(inout m, inout c, KOP_BIT_OR, s, shiftOp(inout m, inout c, KOP_SHR_EXACT, s, constInt(inout m, inout c, ty, 4, 0), ty), ty)
+            s = binOp(inout m, inout c, KOP_BIT_OR, s, shiftOp(inout m, inout c, KOP_SHR_EXACT, s, constInt(inout m, inout c, ty, 8, 0), ty), ty)
+            s = binOp(inout m, inout c, KOP_BIT_OR, s, shiftOp(inout m, inout c, KOP_SHR_EXACT, s, constInt(inout m, inout c, ty, 16, 0), ty), ty)
+            s = binOp(inout m, inout c, KOP_BIT_OR, s, shiftOp(inout m, inout c, KOP_SHR_EXACT, s, constInt(inout m, inout c, ty, 32, 0), ty), ty)
+            const inv = binOp(inout m, inout c, KOP_BIT_XOR, s, allOnes, ty)
+            const cnt = popCount64(inout m, inout c, inv, ty)
+            return coerce(inout m, inout c, valE(ty, cnt), u32Ty)
+        }
+        const inv = binOp(inout m, inout c, KOP_BIT_XOR, x, allOnes, ty)
+        const dec = binOp(inout m, inout c, KOP_SUB_WRAP, x, constInt(inout m, inout c, ty, 1, 0), ty)
+        const low = binOp(inout m, inout c, KOP_BIT_AND, inv, dec, ty)
+        const cnt = popCount64(inout m, inout c, low, ty)
+        return coerce(inout m, inout c, valE(ty, cnt), u32Ty)
+    }
+    const allOnes32 = constInt(inout m, inout c, u32Ty, 0xFFFFFFFF, 0)
+    if isLeading {
+        let s = x
+        s = binOp(inout m, inout c, KOP_BIT_OR, s, shiftOp(inout m, inout c, KOP_SHR_EXACT, s, constInt(inout m, inout c, u32Ty, 1, 0), u32Ty), u32Ty)
+        s = binOp(inout m, inout c, KOP_BIT_OR, s, shiftOp(inout m, inout c, KOP_SHR_EXACT, s, constInt(inout m, inout c, u32Ty, 2, 0), u32Ty), u32Ty)
+        s = binOp(inout m, inout c, KOP_BIT_OR, s, shiftOp(inout m, inout c, KOP_SHR_EXACT, s, constInt(inout m, inout c, u32Ty, 4, 0), u32Ty), u32Ty)
+        s = binOp(inout m, inout c, KOP_BIT_OR, s, shiftOp(inout m, inout c, KOP_SHR_EXACT, s, constInt(inout m, inout c, u32Ty, 8, 0), u32Ty), u32Ty)
+        s = binOp(inout m, inout c, KOP_BIT_OR, s, shiftOp(inout m, inout c, KOP_SHR_EXACT, s, constInt(inout m, inout c, u32Ty, 16, 0), u32Ty), u32Ty)
+        const inv = binOp(inout m, inout c, KOP_BIT_XOR, s, allOnes32, u32Ty)
+        return popCount32(inout m, inout c, inv, u32Ty)
+    }
+    const inv = binOp(inout m, inout c, KOP_BIT_XOR, x, allOnes32, u32Ty)
+    const dec = binOp(inout m, inout c, KOP_SUB_WRAP, x, constInt(inout m, inout c, u32Ty, 1, 0), u32Ty)
+    const low = binOp(inout m, inout c, KOP_BIT_AND, inv, dec, u32Ty)
+    return popCount32(inout m, inout c, low, u32Ty)
 }
