@@ -230,6 +230,7 @@ pub fn check_module_with_imports(
         forward_methods: BTreeMap::new(),
         operator_functions: BTreeMap::new(),
         symmetric_operators: BTreeSet::new(),
+        commutative_operators: BTreeSet::new(),
         reject_operators: BTreeMap::new(),
         meta_for_bindings: BTreeMap::new(),
         target,
@@ -345,12 +346,26 @@ pub fn check_module_with_imports(
     // Register RFC-0016 operator declarations before checking function bodies.
     for function in &item_tree.functions.clone() {
         if !function.is_operator {
+            if function.is_commutative {
+                checker.error(
+                    DiagCode::TypeMismatch,
+                    function.span,
+                    "@commutative is only valid on binary operator declarations".to_string(),
+                );
+            }
             continue;
         }
         let Some(info) = checker.functions.get(&function.name).cloned() else {
             continue;
         };
         if info.params.len() < 2 {
+            if function.is_commutative {
+                checker.error(
+                    DiagCode::TypeMismatch,
+                    function.span,
+                    "@commutative is only valid on binary operator declarations".to_string(),
+                );
+            }
             continue;
         }
         let lhs_ty = &info.params[0];
@@ -360,22 +375,7 @@ pub fn check_module_with_imports(
         let rhs_key = checker.operator_type_key(rhs_ty);
         let mut sym_valid = function.is_symmetric;
         if function.is_symmetric {
-            let allowed = matches!(
-                op,
-                kor_hir::BinaryOp::Add
-                    | kor_hir::BinaryOp::AddWrap
-                    | kor_hir::BinaryOp::AddSat
-                    | kor_hir::BinaryOp::AddChecked
-                    | kor_hir::BinaryOp::Mul
-                    | kor_hir::BinaryOp::MulWrap
-                    | kor_hir::BinaryOp::MulSat
-                    | kor_hir::BinaryOp::MulChecked
-                    | kor_hir::BinaryOp::BitAnd
-                    | kor_hir::BinaryOp::BitOr
-                    | kor_hir::BinaryOp::BitXor
-                    | kor_hir::BinaryOp::Eq
-            );
-            if !allowed {
+            if !is_algebraic_commutative_op(op) {
                 sym_valid = false;
                 checker.error(
                     DiagCode::TypeMismatch,
@@ -389,6 +389,36 @@ pub fn check_module_with_imports(
                     DiagCode::TypeMismatch,
                     function.span,
                     "@symmetric requires L != R".to_string(),
+                );
+            }
+        }
+        let mut comm_valid = function.is_commutative;
+        if function.is_commutative {
+            if function.is_symmetric {
+                comm_valid = false;
+                sym_valid = false;
+                checker.error(
+                    DiagCode::TypeMismatch,
+                    function.span,
+                    "@commutative and @symmetric cannot be combined on the same operator"
+                        .to_string(),
+                );
+            }
+            if !is_algebraic_commutative_op(op) {
+                comm_valid = false;
+                checker.error(
+                    DiagCode::TypeMismatch,
+                    function.span,
+                    "@commutative is not allowed on this operator".to_string(),
+                );
+            }
+            if lhs_key != rhs_key {
+                comm_valid = false;
+                checker.error(
+                    DiagCode::TypeMismatch,
+                    function.span,
+                    "@commutative requires homogeneous operands (L == R); use @symmetric for L != R"
+                        .to_string(),
                 );
             }
         }
@@ -436,6 +466,9 @@ pub fn check_module_with_imports(
                 .operator_functions
                 .insert(rev_key.clone(), function.name);
             checker.symmetric_operators.insert(rev_key);
+        }
+        if comm_valid {
+            checker.commutative_operators.insert(key);
         }
     }
 
@@ -491,8 +524,27 @@ pub fn check_module_with_imports(
             forward_methods: checker.forward_methods,
             operator_functions: checker.operator_functions.clone(),
             symmetric_operators: checker.symmetric_operators.clone(),
+            commutative_operators: checker.commutative_operators.clone(),
         },
         checker.diagnostics,
+    )
+}
+
+fn is_algebraic_commutative_op(op: kor_hir::BinaryOp) -> bool {
+    matches!(
+        op,
+        kor_hir::BinaryOp::Add
+            | kor_hir::BinaryOp::AddWrap
+            | kor_hir::BinaryOp::AddSat
+            | kor_hir::BinaryOp::AddChecked
+            | kor_hir::BinaryOp::Mul
+            | kor_hir::BinaryOp::MulWrap
+            | kor_hir::BinaryOp::MulSat
+            | kor_hir::BinaryOp::MulChecked
+            | kor_hir::BinaryOp::BitAnd
+            | kor_hir::BinaryOp::BitOr
+            | kor_hir::BinaryOp::BitXor
+            | kor_hir::BinaryOp::Eq
     )
 }
 
@@ -615,6 +667,7 @@ struct Checker<'a> {
     forward_methods: BTreeMap<(SymId, SymId), ty::ForwardMethodInfo>,
     operator_functions: BTreeMap<String, SymId>,
     symmetric_operators: BTreeSet<String>,
+    commutative_operators: BTreeSet<String>,
     reject_operators: BTreeMap<String, String>,
     meta_for_bindings: BTreeMap<SymId, MetaForKind>,
     /// Active compile target, exposed to meta evaluation as `Target.*`.
@@ -886,6 +939,30 @@ impl Checker<'_> {
             .copied()
             .collect::<BTreeSet<_>>();
         self.check_realm_effects(function.span, &direct_effects);
+        if function.is_verify {
+            if function.is_raw {
+                self.error(
+                    DiagCode::EffectPropertyForbidden,
+                    function.span,
+                    "@verify cannot be applied to raw functions".to_string(),
+                );
+            }
+            if !direct_effects.is_empty() {
+                let mut names = direct_effects
+                    .iter()
+                    .map(|eff| self.resolve(*eff))
+                    .collect::<Vec<_>>();
+                names.sort();
+                self.error(
+                    DiagCode::EffectPropertyForbidden,
+                    function.span,
+                    format!(
+                        "@verify requires a pure function without side effects; found uses {{ {} }}",
+                        names.join(", ")
+                    ),
+                );
+            }
+        }
         self.error_effects = info.error_effects.iter().copied().collect();
         self.profiles = info.profiles;
         self.current_generics.clear();
@@ -1074,6 +1151,8 @@ impl Checker<'_> {
             is_operator: function.is_operator,
             operator: function.operator,
             is_symmetric: function.is_symmetric,
+            is_commutative: function.is_commutative,
+            is_verify: function.is_verify,
             reject_reason: function.reject_reason.clone(),
             dps_dest: function.dps_dest.as_ref().map(|(name, _)| *name),
             visibility: function.visibility,
