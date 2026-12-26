@@ -2206,9 +2206,7 @@ impl Parser<'_> {
     /// so the generated grammar stays untouched.
     fn parse_projected_slice_opt(&mut self) {
         self.consume_trivia();
-        if self.peek() != SyntaxKind::Dot
-            || self.peek_significant(1) != Some(SyntaxKind::LBrace)
-        {
+        if self.peek() != SyntaxKind::Dot || self.peek_significant(1) != Some(SyntaxKind::LBrace) {
             return;
         }
         self.builder.start_node(SyntaxKind::ConstraintExpr.into());

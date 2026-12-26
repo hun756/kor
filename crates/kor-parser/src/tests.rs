@@ -2443,7 +2443,10 @@ fn rfc0017_projected_capability_slice_parses_losslessly() {
     let names = ast::ConstraintExpr::cast(slice)
         .unwrap()
         .constraint_atoms()
-        .filter_map(|atom| atom.qual_ident().map(|path| path.syntax().text().to_string()))
+        .filter_map(|atom| {
+            atom.qual_ident()
+                .map(|path| path.syntax().text().to_string())
+        })
         .collect::<Vec<_>>();
     assert_eq!(names, vec!["read".to_string()]);
     let paired = items[2].func_decl().unwrap();
@@ -2463,7 +2466,10 @@ fn rfc0017_projected_capability_slice_parses_losslessly() {
     let paired_names = ast::ConstraintExpr::cast(paired_slice)
         .unwrap()
         .constraint_atoms()
-        .filter_map(|atom| atom.qual_ident().map(|path| path.syntax().text().to_string()))
+        .filter_map(|atom| {
+            atom.qual_ident()
+                .map(|path| path.syntax().text().to_string())
+        })
         .collect::<Vec<_>>();
     assert_eq!(paired_names, vec!["read".to_string(), "len".to_string()]);
 }
