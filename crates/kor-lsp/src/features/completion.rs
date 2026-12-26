@@ -107,6 +107,15 @@ fn collect_block_locals(
                 out.insert(name_of(engine, *name));
                 collect_expr_locals(engine, hir, *init, offset, out);
             }
+            HirStmtKind::Hold {
+                bindings, value, ..
+            } => {
+                for binding in bindings {
+                    out.insert(name_of(engine, binding.name));
+                }
+                collect_expr_locals(engine, hir, *value, offset, out);
+            }
+            HirStmtKind::Release { .. } => {}
             HirStmtKind::GuardConst { name, value, .. } => {
                 out.insert(name_of(engine, *name));
                 collect_expr_locals(engine, hir, *value, offset, out);

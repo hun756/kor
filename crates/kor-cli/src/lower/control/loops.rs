@@ -217,6 +217,7 @@ fn lower_loop_body(lowerer: &mut Lowerer<'_>, body: &HirBlock) -> Result<(), Low
             Some(
                 kor_hir::HirStmtKind::GuardConst { .. }
                     | kor_hir::HirStmtKind::Binding { .. }
+                    | kor_hir::HirStmtKind::Hold { .. }
                     | kor_hir::HirStmtKind::Defer { .. }
             )
         );

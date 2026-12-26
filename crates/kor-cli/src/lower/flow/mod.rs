@@ -40,6 +40,17 @@ pub(super) fn lower_scope(
         HirStmtKind::Binding { name, init, ty, .. } => {
             scope_binding(lowerer, name, init, ty, stmts, next, base)
         }
+        HirStmtKind::Hold {
+            bindings, value, ..
+        } => {
+            if bindings.len() != 1 {
+                return Err(LowerError::new(
+                    "tuple hold bindings are not supported by the Stage-0 runtime",
+                ));
+            }
+            scope_binding(lowerer, bindings[0].name, value, None, stmts, next, base)
+        }
+        HirStmtKind::Release { .. } => lower_scope(lowerer, stmts, next, base),
         HirStmtKind::Return { value } => scope_return(lowerer, value, stmts, next, base),
         HirStmtKind::Guard {
             cond, else_block, ..
