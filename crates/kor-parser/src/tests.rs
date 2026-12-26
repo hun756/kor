@@ -2580,3 +2580,23 @@ fn rfc0017_hold_and_release_do_not_capture_ordinary_expressions() {
     assert!(stmts[0].let_stmt().is_some());
     assert!(stmts[2].return_stmt().is_some());
 }
+
+#[test]
+fn parses_whitespace_inside_delimiters_and_index_ranges() {
+    let source = concat!(
+        "import m { }\n",
+        "@tag( )\n",
+        "func f( ) { }\n",
+        "func g(a: i32, ) {\n",
+        "    const s = a[ ..2]\n",
+        "    const t = a[1 .. ]\n",
+        "    const u = a[.. ]\n",
+        "    const v = Foo { }\n",
+        "    foo( )\n",
+        "}\n",
+    );
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+}

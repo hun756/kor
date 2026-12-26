@@ -52,11 +52,13 @@ impl Parser<'_> {
                 self.bump();
                 let saved = self.stop_at_newline;
                 self.stop_at_newline = false;
+                self.consume_trivia();
                 let index_checkpoint = self.builder.checkpoint();
                 if matches!(self.peek(), SyntaxKind::DotDot | SyntaxKind::DotDotEq) {
                     let inclusive = self.peek() == SyntaxKind::DotDotEq;
                     self.builder.start_node(SyntaxKind::RangeExpr.into());
                     self.bump();
+                    self.consume_trivia();
                     if self.peek() != SyntaxKind::RBracket {
                         self.expression(0, false);
                     }
@@ -64,10 +66,12 @@ impl Parser<'_> {
                     let _ = inclusive;
                 } else {
                     self.expression(46, false);
+                    self.consume_trivia();
                     if matches!(self.peek(), SyntaxKind::DotDot | SyntaxKind::DotDotEq) {
                         self.builder
                             .start_node_at(index_checkpoint, SyntaxKind::RangeExpr.into());
                         self.bump();
+                        self.consume_trivia();
                         if self.peek() != SyntaxKind::RBracket {
                             self.expression(0, false);
                         }
@@ -735,6 +739,7 @@ impl Parser<'_> {
 
     fn parse_struct_lit_fields(&mut self) {
         self.expect(SyntaxKind::LBrace);
+        self.consume_trivia();
         while !matches!(self.peek(), SyntaxKind::RBrace | SyntaxKind::Eof) {
             let before = self.position;
             self.parse_field_init();
@@ -744,6 +749,7 @@ impl Parser<'_> {
             self.consume_trivia();
             if self.peek() == SyntaxKind::Comma {
                 self.bump();
+                self.consume_trivia();
             } else {
                 break;
             }
@@ -770,6 +776,7 @@ impl Parser<'_> {
         self.expect(SyntaxKind::LParen);
         let saved = self.stop_at_newline;
         self.stop_at_newline = false;
+        self.consume_trivia();
         if self.peek() != SyntaxKind::RParen {
             while !matches!(self.peek(), SyntaxKind::RParen | SyntaxKind::Eof) {
                 let before = self.position;

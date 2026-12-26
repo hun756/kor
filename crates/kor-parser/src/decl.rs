@@ -1057,6 +1057,7 @@ impl Parser<'_> {
     pub(super) fn parse_type_arg_list(&mut self) {
         self.builder.start_node(SyntaxKind::TypeArgList.into());
         self.expect(SyntaxKind::Lt);
+        self.consume_trivia();
         if self.peek() != SyntaxKind::Gt {
             loop {
                 let before = self.position;
@@ -1067,6 +1068,7 @@ impl Parser<'_> {
                 self.consume_trivia();
                 if self.peek() == SyntaxKind::Comma {
                     self.bump();
+                    self.consume_trivia();
                 } else {
                     break;
                 }
@@ -1397,6 +1399,7 @@ impl Parser<'_> {
     fn parse_attr_args(&mut self) {
         self.builder.start_node(SyntaxKind::AttrArgs.into());
         self.expect(SyntaxKind::LParen);
+        self.consume_trivia();
         if self.peek() != SyntaxKind::RParen {
             self.parse_comma_separated(SyntaxKind::RParen, true);
         }
@@ -1437,6 +1440,7 @@ impl Parser<'_> {
     fn parse_import_list(&mut self) {
         self.builder.start_node(SyntaxKind::ImportList.into());
         self.expect(SyntaxKind::LBrace);
+        self.consume_trivia();
         if self.peek() != SyntaxKind::RBrace {
             self.parse_comma_separated(SyntaxKind::RBrace, false);
         }
@@ -1856,6 +1860,7 @@ impl Parser<'_> {
     fn parse_param_list(&mut self) {
         self.builder.start_node(SyntaxKind::ParamList.into());
         self.expect(SyntaxKind::LParen);
+        self.consume_trivia();
         while !matches!(self.peek(), SyntaxKind::RParen | SyntaxKind::Eof) {
             let before = self.position;
             self.parse_param();
@@ -1865,6 +1870,7 @@ impl Parser<'_> {
             self.consume_trivia();
             if self.peek() == SyntaxKind::Comma {
                 self.bump();
+                self.consume_trivia();
             } else {
                 break;
             }
