@@ -10,7 +10,7 @@ use crate::Checker;
 use crate::ty::{ForwardMethodInfo, FunctionInfo, Ty};
 
 fn summary_has_projection(ty: &TypeRefSummary) -> bool {
-    if ty.projected_methods.is_some() {
+    if ty.projected_methods.is_some() && !ty.is_dyn {
         return true;
     }
     if let Some(elements) = &ty.tuple
@@ -305,9 +305,16 @@ impl Checker<'_> {
                 let Some(methods) = &param.ty.projected_methods else {
                     continue;
                 };
-                self.validate_projected_slice(span, &param.ty.name, methods);
+                if param.ty.is_dyn {
+                    self.validate_dyn_slice(item_tree, span, &param.ty.name, methods);
+                } else {
+                    self.validate_projected_slice(span, &param.ty.name, methods);
+                }
             }
         }
+        // Validate `dyn Iface.{...}` anywhere in storable positions (return
+        // types, struct fields, type aliases, generic args such as Own<dyn ...>).
+        self.validate_dyn_in_item_tree(item_tree);
         // Projected capability slices are parameter capabilities, not storable
         // value types; reject them in any other type position.
         for function in &item_tree.functions {
@@ -392,6 +399,134 @@ impl Checker<'_> {
                 span,
                 "projected capability slices are only allowed on function parameters",
             );
+        }
+    }
+
+    /// Computes canonical `.rodata` vtable slot indices for an interface:
+    /// every non-generic method receives a fixed declaration-order slot so
+    /// narrowing `dyn Store.{read, write}` to `dyn Store.{read}` is a 0-cost
+    /// view cast. Generic methods never occupy a vtable slot.
+    pub(crate) fn canonical_vtable_slots(
+        item_tree: &ItemTree,
+        interface_name: SymId,
+    ) -> Option<Vec<(SymId, usize)>> {
+        let iface = item_tree
+            .interfaces
+            .iter()
+            .find(|decl| decl.name == interface_name)?;
+        let mut slots = Vec::new();
+        let mut next = 0usize;
+        for method in &iface.methods {
+            if method.generic_params.is_empty() {
+                slots.push((method.name, next));
+                next += 1;
+            }
+        }
+        Some(slots)
+    }
+
+    fn validate_dyn_in_item_tree(&mut self, item_tree: &ItemTree) {
+        for function in &item_tree.functions {
+            if let Some(ret) = &function.ret_ty {
+                self.validate_dyn_in_summary(item_tree, ret, function.span);
+            }
+        }
+        for decl in &item_tree.types {
+            for field in &decl.fields {
+                self.validate_dyn_in_summary(item_tree, &field.ty, decl.span);
+            }
+            for method in &decl.methods {
+                if let Some(ret) = &method.ret_ty {
+                    self.validate_dyn_in_summary(item_tree, ret, method.span);
+                }
+            }
+        }
+        for alias in &item_tree.type_aliases {
+            self.validate_dyn_in_summary(item_tree, &alias.target, alias.span);
+        }
+    }
+
+    fn validate_dyn_in_summary(
+        &mut self,
+        item_tree: &ItemTree,
+        ty: &TypeRefSummary,
+        span: TextSpan,
+    ) {
+        if ty.is_dyn {
+            let methods = ty.projected_methods.as_deref().unwrap_or(&[]);
+            self.validate_dyn_slice(item_tree, span, &ty.name, methods);
+        }
+        if let Some(elements) = &ty.tuple {
+            for elem in elements {
+                self.validate_dyn_in_summary(item_tree, elem, span);
+            }
+        }
+        for arg in &ty.type_args {
+            if let HirGenericArg::Type(inner) = arg {
+                self.validate_dyn_in_summary(item_tree, inner, span);
+            }
+        }
+    }
+
+    /// RFC-0017 §2.3 slice-level object-safety: a `dyn Store.{read}` slice is
+    /// valid even if `Store` also declares generic methods such as `map<U>`.
+    /// Only the projected methods themselves must be non-generic.
+    fn validate_dyn_slice(
+        &mut self,
+        item_tree: &ItemTree,
+        span: TextSpan,
+        interface_name: &str,
+        methods: &[String],
+    ) {
+        let interface_name = interface_name.trim();
+        let interface_sym = self.interner.intern(interface_name);
+        let Some(interface) = item_tree
+            .interfaces
+            .iter()
+            .find(|decl| decl.name == interface_sym)
+        else {
+            self.error(
+                DiagCode::UndefinedSymbol,
+                span,
+                format!("unknown interface `{interface_name}` in `dyn` capability slice"),
+            );
+            return;
+        };
+        if methods.is_empty() {
+            self.error(
+                DiagCode::UnsatisfiedGenericBound,
+                span,
+                format!("empty `dyn` capability slice `{interface_name}.{{}}` is not allowed"),
+            );
+            return;
+        }
+        let slots = Self::canonical_vtable_slots(item_tree, interface_sym).unwrap_or_default();
+        for method in methods {
+            let method_name = method.trim();
+            let method_sym = self.interner.intern(method_name);
+            let Some(decl) = interface.methods.iter().find(|m| m.name == method_sym) else {
+                self.error(
+                    DiagCode::InterfaceMethodMissing,
+                    span,
+                    format!(
+                        "method `{method_name}` is not declared by interface `{interface_name}` in `dyn {interface_name}.{{{}}}`",
+                        methods.join(", ")
+                    ),
+                );
+                continue;
+            };
+            if !decl.generic_params.is_empty()
+                || !slots.iter().any(|(slot_name, _)| *slot_name == method_sym)
+            {
+                self.error(
+                    DiagCode::UnsatisfiedGenericBound,
+                    span,
+                    format!(
+                        "generic method `{method_name}` is not object-safe in `dyn {interface_name}.{{{}}}`",
+                        methods.join(", ")
+                    ),
+                );
+            }
         }
     }
 

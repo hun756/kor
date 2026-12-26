@@ -543,6 +543,9 @@ fn type_summary_text(ty: &TypeRefSummary) -> String {
             text.push('*');
         }
     }
+    if ty.is_dyn {
+        text.push_str("dyn ");
+    }
     if let Some(methods) = &ty.projected_methods {
         text.push_str(".{");
         text.push_str(&methods.join(","));

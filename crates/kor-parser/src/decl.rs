@@ -2101,6 +2101,33 @@ impl Parser<'_> {
             self.expect(SyntaxKind::RParen);
             self.builder.finish_node();
         } else if self.peek() == SyntaxKind::Ident
+            && self.current().text == "dyn"
+            && self.peek_significant(1) == Some(SyntaxKind::Ident)
+        {
+            // RFC-0017 §2.3: contextual `dyn Iface.{m1, m2} [! Err] [realm R]`
+            // inside the existing PolyTypeRef envelope (lossless CST).
+            self.builder.start_node(SyntaxKind::PolyTypeRef.into());
+            self.bump_as(SyntaxKind::Poly);
+            self.consume_trivia();
+            self.parse_qual_ident();
+            self.parse_type_arg_list_opt();
+            self.parse_projected_slice_opt();
+            self.consume_trivia();
+            if self.peek() == SyntaxKind::Bang {
+                self.bump();
+                self.consume_trivia();
+                self.parse_type_ref();
+                self.consume_trivia();
+            }
+            if self.peek() == SyntaxKind::Ident && self.current().text == "realm" {
+                self.bump();
+                self.consume_trivia();
+                self.expect(SyntaxKind::Ident);
+            }
+            self.builder.finish_node();
+            self.builder.finish_node();
+            return;
+        } else if self.peek() == SyntaxKind::Ident
             && matches!(self.current().text, "poly" | "thin")
             && self.peek_significant(1) == Some(SyntaxKind::Lt)
         {
