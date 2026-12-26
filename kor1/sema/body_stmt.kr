@@ -75,7 +75,13 @@ import sema.bctx_preds {
     nodeEnd,
     noteConsume
 }
-import sema.model { SemaProgram }
+import sema.derive {
+    MetaForEntry,
+    MetaForHeader,
+    collectMetaEntries,
+    parseMetaForHeader
+}
+import sema.model { SemaProgram, findTypeItem }
 import sema.ty {
     TY_BOOL,
     TY_NONE,
@@ -344,6 +350,68 @@ export func walkForNode(
         resTy = TY_UNKNOWN
     }
     return SRes { ty: resTy, diverges: false }
+}
+
+// RFC-0008 Phase 2: static field/variant reflection loop in a function body.
+// Validates the target type and type-checks the unrolled body once with the
+// loop binding marked so `.name`/`.index`/`.isExport` resolve as meta values.
+export func walkMetaForNode(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    stmtId: u32,
+    inout hook: poly<ExprWalkHook>): SRes uses { Alloc.Heap } {
+    const node = c.nodes[stmtId.toUsize()]
+    const stop = node.firstTok + node.tokCount
+    const h = parseMetaForHeader(c.src, c.toks, node.firstTok, stop)
+    if !h.ok || h.hasLen || h.bodyOpen >= stop {
+        emitTok(inout c, .NonConstantMetaExpr, 0, node.firstTok)
+        return noDiv()
+    }
+    const itemIdx = findTypeItem(prog, c.modIdx, h.typeNameSym)
+    let entries = List<MetaForEntry>.new()
+    defer {
+        (move entries).free()
+    }
+    if itemIdx == NO_ITEM || !collectMetaEntries(c.items, c.fields, itemIdx, h.isVariants, inout entries) {
+        emitTok(inout c, .NonConstantMetaExpr, 0, node.firstTok)
+        return noDiv()
+    }
+    let bodyId: u32 = NO_NODE
+    let ch = firstChildOf(c.nodes, stmtId)
+    while ch != NO_NODE {
+        if c.nodes[ch.toUsize()].kind == NodeKind.Block {
+            bodyId = ch
+            break
+        }
+        ch = nextSiblingOf(c.nodes, ch)
+    }
+    if bodyId == NO_NODE {
+        emitTok(inout c, .NonConstantMetaExpr, 0, node.firstTok)
+        return noDiv()
+    }
+    let nameTok = node.firstTok
+    while nameTok < h.bodyOpen {
+        if c.toks[nameTok].kind == TokKind.Ident && c.toks[nameTok].sym == h.loopSym {
+            break
+        }
+        nameTok += 1
+    }
+    const outerTop = c.localTop
+    c.metaForSyms.push(h.loopSym)
+    c.metaForVariants.push(if h.isVariants {
+            1
+        } else {
+            0
+        })
+    if h.loopSym != 0 && nameTok < h.bodyOpen {
+        bindLocal(inout c, h.loopSym, TY_UNKNOWN, false, .Global, c.toks[nameTok].start)
+    }
+    const r = walkBlockNode(inout prog, inout interner, inout c, bodyId, hook)
+    c.localTop = outerTop
+    c.metaForSyms.truncate(c.metaForSyms.len() - 1)
+    c.metaForVariants.truncate(c.metaForVariants.len() - 1)
+    return SRes { ty: TY_NONE, diverges: r.diverges }
 }
 
 export func walkGuardNode(
@@ -753,6 +821,9 @@ export func walkStmtNode(
     if kind == NodeKind.ForStmt {
         const r = walkForNode(inout prog, inout interner, inout c, stmtId, hook)
         return SRes { ty: TY_NONE, diverges: r.diverges }
+    }
+    if kind == NodeKind.MetaForStmt {
+        return walkMetaForNode(inout prog, inout interner, inout c, stmtId, hook)
     }
     if kind == NodeKind.WhileStmt {
         const r = walkWhileNode(inout prog, inout interner, inout c, stmtId, hook)
