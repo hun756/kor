@@ -287,6 +287,12 @@ impl HirLowerer<'_> {
             Some(where_clause) => vec![self.lower_where_clause(&where_clause, name, None)],
             None => Vec::new(),
         };
+        let (generic_params, _) = self.generic_params(
+            method
+                .syntax()
+                .children()
+                .find_map(ast::GenericParamList::cast),
+        );
         let summary = FuncSigItem {
             name,
             is_operator: false,
@@ -294,7 +300,7 @@ impl HirLowerer<'_> {
             is_symmetric: false,
             reject_reason: None,
             visibility: Visibility::Internal,
-            generic_params: Vec::new(),
+            generic_params,
             params: params.clone(),
             ret_ty: ret_ty.clone(),
             dps_dest: None,

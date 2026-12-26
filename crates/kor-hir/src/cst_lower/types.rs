@@ -123,17 +123,20 @@ impl HirLowerer<'_> {
                 .map(|inner| self.type_ref(Some(&inner)))
                 .collect::<Vec<_>>()
         });
+        let dyn_iface = dyn_type_ref_name(ty);
+        let is_dyn = dyn_iface.is_some();
         let poly = ty.poly_type_ref().is_some() || ty.thin_type_ref().is_some();
-        let name = ty
-            .qual_ident()
-            .map(|path| path.syntax().text().to_string())
-            .unwrap_or_else(|| {
-                if tuple.is_some() || poly {
-                    String::new()
-                } else {
-                    "i32".into()
-                }
-            });
+        let name = dyn_iface.unwrap_or_else(|| {
+            ty.qual_ident()
+                .map(|path| path.syntax().text().to_string())
+                .unwrap_or_else(|| {
+                    if tuple.is_some() || poly {
+                        String::new()
+                    } else {
+                        "i32".into()
+                    }
+                })
+        });
         let type_args = ty
             .type_arg_list()
             .map(|list| self.generic_args(&list))
@@ -167,6 +170,7 @@ impl HirLowerer<'_> {
             array_len,
             tuple,
             projected_methods: projected_slice_methods(ty),
+            is_dyn,
         }
     }
 
@@ -254,6 +258,7 @@ pub(super) fn type_ref_summary(ty: Option<&ast::TypeRef>) -> TypeRefSummary {
             tuple: None,
             refinement: None,
             projected_methods: None,
+            is_dyn: false,
         };
     };
     let has_tuple = ty.tuple_type().is_some();
@@ -311,13 +316,37 @@ pub(super) fn type_ref_summary(ty: Option<&ast::TypeRef>) -> TypeRefSummary {
                 .collect()
         }),
         projected_methods: projected_slice_methods(ty),
+        is_dyn: dyn_type_ref_name(ty).is_some(),
     }
 }
 
+/// Returns the interface name when `ty` is an RFC-0017 `dyn Iface.{...}` box
+/// stored inside a `PolyTypeRef` envelope.
+fn dyn_type_ref_name(ty: &ast::TypeRef) -> Option<String> {
+    let poly = ty.poly_type_ref()?;
+    let first = poly
+        .syntax()
+        .children_with_tokens()
+        .find(|el| el.kind() == SyntaxKind::Poly)?;
+    if first.as_token()?.text() != "dyn" {
+        return None;
+    }
+    let qual = poly
+        .syntax()
+        .children()
+        .find(|node| node.kind() == SyntaxKind::QualIdent)?;
+    Some(qual.text().to_string().trim().to_string())
+}
+
 /// Reads the optional RFC-0017 `Interface.{m1, m2}` projection from a type
-/// reference's `ConstraintExpr` CST envelope.
+/// reference's `ConstraintExpr` CST envelope (or inside a `dyn` `PolyTypeRef`).
 fn projected_slice_methods(ty: &ast::TypeRef) -> Option<Vec<String>> {
-    let slice = ty.syntax().children().find(|node| {
+    let parent = ty
+        .poly_type_ref()
+        .filter(|_| dyn_type_ref_name(ty).is_some())
+        .map(|p| p.syntax().clone())
+        .unwrap_or_else(|| ty.syntax().clone());
+    let slice = parent.children().find(|node| {
         node.kind() == SyntaxKind::ConstraintExpr
             && node
                 .children_with_tokens()

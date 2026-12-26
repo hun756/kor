@@ -64,6 +64,9 @@ pub struct TypeRefSummary {
     /// RFC-0017 Phase 2 projected capability slice `I.{m1, m2}` attached to an
     /// interface type reference; `None` for an unprojected type.
     pub projected_methods: Option<Vec<String>>,
+    /// RFC-0017 §2.3 explicit dynamic dispatch box `dyn I.{m1, m2}` (canonical
+    /// `.rodata` vtable slicing; storable in value/owner positions).
+    pub is_dyn: bool,
 }
 
 /// Range bounds of a `T in lo..=hi` refinement on a type reference.
