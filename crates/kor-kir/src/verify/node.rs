@@ -33,7 +33,7 @@ pub(super) fn check_node(
         | KirOp::SubSat(a, b)
         | KirOp::MulSat(a, b)
         | KirOp::DivExact(a, b)
-        | KirOp::RemExact(a, b) => ops_arith::int_binary(&mut ctx, a, b),
+        | KirOp::RemExact(a, b) => ops_arith::same_binary(&mut ctx, a, b),
         KirOp::BitAnd(a, b) | KirOp::BitOr(a, b) | KirOp::BitXor(a, b) => {
             ops_arith::bitwise_binary(&mut ctx, a, b)
         }

@@ -24,7 +24,7 @@ pub(super) fn const_float(ctx: &mut NodeCheckCtx<'_>, ty: KirTypeId) {
     }
 }
 
-pub(super) fn int_binary(ctx: &mut NodeCheckCtx<'_>, lhs: KirValId, rhs: KirValId) {
+pub(super) fn same_binary(ctx: &mut NodeCheckCtx<'_>, lhs: KirValId, rhs: KirValId) {
     let omega = ctx.omega;
     let Some(lhs_ty) = omega.value_type(lhs) else {
         ctx.fail("unknown arithmetic operand");
@@ -34,11 +34,8 @@ pub(super) fn int_binary(ctx: &mut NodeCheckCtx<'_>, lhs: KirValId, rhs: KirValI
         ctx.fail("unknown arithmetic operand");
         return;
     };
-    if !is_integer(omega, lhs_ty)
-        || !same_type(omega, lhs_ty, rhs_ty)
-        || !ctx.result_matches(&[lhs_ty])
-    {
-        ctx.fail("arithmetic operands must be matching integer types");
+    if !same_type(omega, lhs_ty, rhs_ty) || !ctx.result_matches(&[lhs_ty]) {
+        ctx.fail("arithmetic operand or result type mismatch");
     }
 }
 

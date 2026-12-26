@@ -1089,7 +1089,7 @@ fn rejects_int_arithmetic_on_non_integer_types() {
     let b = builder.alloc_value(bool_ty);
     let region = builder.begin_region(vec![a, b]).unwrap();
     let out = builder
-        .emit_op(KirOp::AddExact(a, b), vec![bool_ty])
+        .emit_op(KirOp::ShlExact(a, b), vec![bool_ty])
         .unwrap()[0];
     builder.finish_region(region, vec![out]).unwrap();
     let sig = builder.ty_fn_sig(vec![bool_ty, bool_ty], vec![bool_ty]);
