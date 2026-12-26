@@ -2,11 +2,20 @@
 //! guards and defer rows.
 
 use kor_base::TextSpan;
-use kor_syntax::{AstNode, SyntaxKind, ast};
+use kor_syntax::{AstNode, KorNode, SyntaxKind, ast};
 
-use crate::hir::{DeferKind, HirBlock, HirStmt, HirStmtId, HirStmtKind};
+use crate::hir::{
+    DeferKind, HirBlock, HirStmt, HirStmtId, HirStmtKind, HoldBinding, HoldBindingMode,
+};
 
 use super::{HirLowerer, span_of};
+
+fn direct_tokens(node: &KorNode) -> Vec<kor_syntax::KorToken> {
+    node.children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .filter(|token| !token.kind().is_trivia())
+        .collect()
+}
 
 impl HirLowerer<'_> {
     pub(super) fn lower_block(&mut self, block: &ast::Block) -> HirBlock {
@@ -26,11 +35,15 @@ impl HirLowerer<'_> {
         }
         let span = span_of(stmt.syntax());
         let kind = if let Some(binding) = stmt.let_stmt() {
-            HirStmtKind::Binding {
-                is_mut: true,
-                name: self.name_of(binding.name()),
-                ty: binding.ty().as_ref().map(|ty| self.type_ref(Some(ty))),
-                init: self.expr_or_missing(binding.value(), span),
+            if is_contextual_keyword(binding.syntax(), "hold") {
+                self.lower_hold(binding.syntax(), span)
+            } else {
+                HirStmtKind::Binding {
+                    is_mut: true,
+                    name: self.name_of(binding.name()),
+                    ty: binding.ty().as_ref().map(|ty| self.type_ref(Some(ty))),
+                    init: self.expr_or_missing(binding.value(), span),
+                }
             }
         } else if let Some(binding) = stmt.const_stmt() {
             HirStmtKind::Binding {
@@ -69,11 +82,59 @@ impl HirLowerer<'_> {
             }
         } else {
             let expr_stmt = stmt.expr_stmt()?;
-            HirStmtKind::Expr {
-                expr: self.expr_or_missing(expr_stmt.expr(), span),
+            if is_contextual_keyword(expr_stmt.syntax(), "release") {
+                let tokens = direct_tokens(expr_stmt.syntax());
+                let names = tokens
+                    .iter()
+                    .skip(1)
+                    .filter(|token| token.kind() == SyntaxKind::Ident)
+                    .map(|token| self.interner.intern(token.text()))
+                    .collect();
+                HirStmtKind::Release { names, span }
+            } else {
+                HirStmtKind::Expr {
+                    expr: self.expr_or_missing(expr_stmt.expr(), span),
+                }
             }
         };
         Some(self.module.stmts.alloc(HirStmt { span, kind }))
+    }
+
+    /// Lowers `hold (in|inout|move)? name = expr` and tuple-pattern variants
+    /// from the direct tokens of the `LetStmt` envelope.
+    fn lower_hold(&mut self, node: &KorNode, span: TextSpan) -> HirStmtKind {
+        let tokens = direct_tokens(node);
+        let mut bindings = Vec::new();
+        let mut mode = HoldBindingMode::In;
+        let mut value = None;
+        for (index, token) in tokens.iter().enumerate() {
+            if index == 0 {
+                continue; // contextual `hold`
+            }
+            match token.kind() {
+                SyntaxKind::In => mode = HoldBindingMode::In,
+                SyntaxKind::Inout => mode = HoldBindingMode::Inout,
+                SyntaxKind::Move => mode = HoldBindingMode::Move,
+                SyntaxKind::Ident => {
+                    bindings.push(HoldBinding {
+                        name: self.interner.intern(token.text()),
+                        mode,
+                        span: span_of_token(token),
+                    });
+                    mode = HoldBindingMode::In;
+                }
+                SyntaxKind::Eq => {
+                    value = node.children().find_map(ast::Expr::cast);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        HirStmtKind::Hold {
+            bindings,
+            value: self.expr_or_missing(value, span),
+            span,
+        }
     }
 
     /// A `guard` statement is either a compile-time const binding or a plain
@@ -93,4 +154,15 @@ impl HirLowerer<'_> {
             span,
         }
     }
+}
+
+fn is_contextual_keyword(node: &KorNode, word: &str) -> bool {
+    direct_tokens(node)
+        .first()
+        .is_some_and(|token| token.kind() == SyntaxKind::Ident && token.text() == word)
+}
+
+fn span_of_token(token: &kor_syntax::KorToken) -> TextSpan {
+    let range = token.text_range();
+    TextSpan::new(u32::from(range.start()), u32::from(range.end()))
 }

@@ -203,6 +203,7 @@ impl HirLowerer<'_> {
             dps_dest: None,
             effects: crate::item::EffectRowSummary::default(),
             realm: None,
+            held_realm: None,
             is_raw: false,
             is_destroy: true,
             visibility: Visibility::Private,
@@ -299,6 +300,7 @@ impl HirLowerer<'_> {
             dps_dest: None,
             effects: effects.clone(),
             realm: None,
+            held_realm: None,
             is_raw: method.raws().next().is_some(),
             profiles: ProfileSet::default(),
             owner_type: None,
@@ -770,6 +772,7 @@ impl HirLowerer<'_> {
             .map(|clause| effect_row(&clause, self.interner))
             .unwrap_or_default();
         let realm = realms::realm_ceiling(func, self.interner);
+        let held_realm = realms::held_realm(func, self.interner);
         let where_conds = match func.where_clause() {
             Some(where_clause) => vec![self.lower_where_clause(&where_clause, name, owner_type)],
             None => Vec::new(),
@@ -811,6 +814,7 @@ impl HirLowerer<'_> {
             receiver_mode: receiver_mode.clone(),
             where_conds,
             realm,
+            held_realm,
             span,
         };
         let hir = HirFunc {
@@ -832,6 +836,7 @@ impl HirLowerer<'_> {
             receiver_mode,
             body,
             realm,
+            held_realm,
             span,
         };
         (summary, hir)
