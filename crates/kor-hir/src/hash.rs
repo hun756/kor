@@ -89,10 +89,11 @@ pub(crate) fn interface_hash(
     for (_, realm) in sorted_realms {
         write_realm_sig(&mut canonical, realm, interner);
     }
-    let mut sorted = BTreeMap::new();
-    for function in functions {
-        sorted.insert(interner.resolve(function.name, str::to_string), function);
-    }
+    let mut sorted = functions
+        .iter()
+        .map(|function| (interner.resolve(function.name, str::to_string), function))
+        .collect::<Vec<_>>();
+    sorted.sort_by(|(a, _), (b, _)| a.cmp(b));
     for (name, function) in sorted {
         let _ = write!(canonical, "export {name}(");
         for param in &function.params {
@@ -428,7 +429,7 @@ fn write_func_sig(output: &mut String, function: &FuncSigItem, interner: &Intern
     }
     let _ = writeln!(
         output,
-        ") -> {} raw={} profiles={:x} recv={} effects={} - {} realm={} held={}",
+        ") -> {} raw={} profiles={:x} recv={} op={:?}/{:?}/sym={} reject={:?} dps={:?} effects={} - {} realm={} held={}",
         function
             .ret_ty
             .as_ref()
@@ -437,6 +438,14 @@ fn write_func_sig(output: &mut String, function: &FuncSigItem, interner: &Intern
         function.is_raw,
         function.profiles.0,
         receiver_text(&function.receiver_mode, interner),
+        function.is_operator,
+        function.operator,
+        function.is_symmetric,
+        function.reject_reason,
+        function.dps_dest.as_ref().map(|(name, ty)| (
+            interner.resolve(*name, str::to_string),
+            type_summary_text(ty)
+        )),
         sym_set_text(interner, &function.effects.allowed),
         sym_set_text(interner, &function.effects.forbidden),
         function
@@ -550,6 +559,12 @@ fn type_summary_text(ty: &TypeRefSummary) -> String {
         text.push_str(".{");
         text.push_str(&methods.join(","));
         text.push('}');
+    }
+    if let Some(refinement) = &ty.refinement {
+        text.push_str(&format!(
+            " refine({:?},{:?},{})",
+            refinement.lo, refinement.hi, refinement.inclusive
+        ));
     }
     if ty.optional {
         text.push('?');

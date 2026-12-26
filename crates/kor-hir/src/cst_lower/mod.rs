@@ -594,6 +594,7 @@ pub(super) fn binary_op(kind: Option<SyntaxKind>) -> BinaryOp {
 
 pub(super) fn parse_int(text: &str) -> Option<i128> {
     let text = text.replace('_', "");
+    let text = strip_int_suffix(&text);
     if let Some(rest) = text.strip_prefix("0x") {
         i128::from_str_radix(rest, 16).ok()
     } else if let Some(rest) = text.strip_prefix("0b") {
@@ -603,6 +604,32 @@ pub(super) fn parse_int(text: &str) -> Option<i128> {
     } else {
         text.parse().ok()
     }
+}
+
+fn strip_int_suffix(text: &str) -> &str {
+    for suffix in [
+        "isize", "usize", "i128", "u128", "i64", "u64", "i32", "u32", "i16", "u16", "i8", "u8",
+    ] {
+        if let Some(stripped) = text.strip_suffix(suffix) {
+            return stripped;
+        }
+    }
+    text
+}
+
+pub(super) fn parse_float(text: &str) -> Option<f64> {
+    let text = text.replace('_', "");
+    let text = strip_float_suffix(&text);
+    text.parse().ok()
+}
+
+fn strip_float_suffix(text: &str) -> &str {
+    for suffix in ["bf16", "f16", "f32", "f64"] {
+        if let Some(stripped) = text.strip_suffix(suffix) {
+            return stripped;
+        }
+    }
+    text
 }
 
 pub(super) fn parse_byte_literal(text: &str) -> u8 {

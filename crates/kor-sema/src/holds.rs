@@ -275,11 +275,21 @@ impl Checker<'_> {
                 self.collect_held_refs(*lhs, out);
                 self.collect_held_refs(*rhs, out);
             }
-            HirExprKind::Call { args, .. } | HirExprKind::MethodCall { args, .. } => {
+            HirExprKind::Call { args, .. } => {
                 for arg in args {
                     self.collect_held_refs(*arg, out);
                 }
             }
+            HirExprKind::MethodCall { receiver, args, .. } => {
+                self.collect_held_refs(*receiver, out);
+                for arg in args {
+                    self.collect_held_refs(*arg, out);
+                }
+            }
+            HirExprKind::SubSlice { base, .. }
+            | HirExprKind::TypeInst { base, .. }
+            | HirExprKind::FieldAccess { base, .. }
+            | HirExprKind::TupleField { base, .. } => self.collect_held_refs(*base, out),
             HirExprKind::Tuple(elems) | HirExprKind::ArrayLit(elems) => {
                 for elem in elems {
                     self.collect_held_refs(*elem, out);
@@ -290,8 +300,48 @@ impl Checker<'_> {
                     self.collect_held_refs(*field, out);
                 }
             }
-            HirExprKind::FieldAccess { base, .. } | HirExprKind::TupleField { base, .. } => {
-                self.collect_held_refs(*base, out)
+            HirExprKind::Block(block) | HirExprKind::RawBlock(block) => {
+                if let Some(stmt) = block.stmts.last().and_then(|id| self.hir.stmts.get(*id))
+                    && let kor_hir::HirStmtKind::Expr { expr } = stmt.kind
+                {
+                    self.collect_held_refs(expr, out);
+                }
+            }
+            HirExprKind::If {
+                then_block,
+                else_branch,
+                ..
+            }
+            | HirExprKind::IfConst {
+                then_block,
+                else_branch,
+                ..
+            } => {
+                if let Some(stmt) = then_block
+                    .stmts
+                    .last()
+                    .and_then(|id| self.hir.stmts.get(*id))
+                    && let kor_hir::HirStmtKind::Expr { expr } = stmt.kind
+                {
+                    self.collect_held_refs(expr, out);
+                }
+                match else_branch {
+                    Some(kor_hir::HirElse::Block(block)) => {
+                        if let Some(stmt) =
+                            block.stmts.last().and_then(|id| self.hir.stmts.get(*id))
+                            && let kor_hir::HirStmtKind::Expr { expr } = stmt.kind
+                        {
+                            self.collect_held_refs(expr, out);
+                        }
+                    }
+                    Some(kor_hir::HirElse::If(expr)) => self.collect_held_refs(*expr, out),
+                    None => {}
+                }
+            }
+            HirExprKind::Switch { arms, .. } => {
+                for arm in arms {
+                    self.collect_held_refs(arm.body, out);
+                }
             }
             _ => {}
         }

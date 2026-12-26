@@ -250,6 +250,8 @@ fn consume_string(
                             let mut scan = brace_position + 1;
                             let mut closed = false;
                             let mut digits = false;
+                            let mut hex_digits = String::new();
+                            let mut reported_invalid = false;
                             while scan < text.len() {
                                 let Some(digit) = char_at(text, scan) else {
                                     break;
@@ -259,22 +261,34 @@ fn consume_string(
                                     closed = true;
                                     break;
                                 }
-                                if !(digit.is_ascii_hexdigit() || digit == '_') {
-                                    valid = false;
-                                    diagnostics.error(
-                                        DiagCode::InvalidToken,
-                                        file,
-                                        offset_u32(start + position),
-                                        offset_u32(start + scan + digit.len_utf8()),
-                                        "invalid Unicode escape",
-                                    );
-                                    scan += digit.len_utf8();
+                                if digit == '"' {
                                     break;
                                 }
-                                digits = true;
+                                if digit.is_ascii_hexdigit() {
+                                    digits = true;
+                                    if hex_digits.len() < 8 {
+                                        hex_digits.push(digit);
+                                    }
+                                    scan += digit.len_utf8();
+                                    continue;
+                                }
+                                if digit == '_' {
+                                    scan += digit.len_utf8();
+                                    continue;
+                                }
+                                valid = false;
+                                reported_invalid = true;
+                                diagnostics.error(
+                                    DiagCode::InvalidToken,
+                                    file,
+                                    offset_u32(start + position),
+                                    offset_u32(start + scan + digit.len_utf8()),
+                                    "invalid Unicode escape",
+                                );
                                 scan += digit.len_utf8();
+                                break;
                             }
-                            if !closed || !digits {
+                            if !reported_invalid && (!closed || !digits) {
                                 valid = false;
                                 diagnostics.error(
                                     DiagCode::InvalidToken,
@@ -283,6 +297,22 @@ fn consume_string(
                                     offset_u32(start + scan),
                                     "invalid Unicode escape",
                                 );
+                            } else if !reported_invalid && closed && digits {
+                                let scalar_ok = hex_digits.len() <= 6
+                                    && u32::from_str_radix(&hex_digits, 16)
+                                        .ok()
+                                        .and_then(char::from_u32)
+                                        .is_some();
+                                if !scalar_ok {
+                                    valid = false;
+                                    diagnostics.error(
+                                        DiagCode::InvalidToken,
+                                        file,
+                                        offset_u32(start + position),
+                                        offset_u32(start + scan),
+                                        "invalid Unicode scalar value in escape",
+                                    );
+                                }
                             }
                             position = scan;
                         }
@@ -332,22 +362,28 @@ fn consume_byte(
                     }
                     Some('x') => {
                         let first = escape_position + 1;
-                        let second = first + 1;
-                        let digits = char_at(text, first).zip(char_at(text, second));
-                        if digits.is_some_and(|(hi, lo)| {
+                        let first_char = char_at(text, first);
+                        let second = first_char
+                            .map(|character| first + character.len_utf8())
+                            .unwrap_or(first);
+                        let second_char = char_at(text, second);
+                        let end = second_char
+                            .map(|character| second + character.len_utf8())
+                            .unwrap_or(second);
+                        if first_char.zip(second_char).is_some_and(|(hi, lo)| {
                             hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit()
                         }) {
-                            position = second + 1;
+                            position = end;
                         } else {
                             valid = false;
                             diagnostics.error(
                                 DiagCode::InvalidToken,
                                 file,
                                 offset_u32(start + unit_start),
-                                offset_u32(start + second.min(text.len())),
+                                offset_u32(start + end.min(text.len())),
                                 "invalid byte literal escape",
                             );
-                            position = second.min(text.len());
+                            position = end.min(text.len());
                         }
                     }
                     Some(other) => {
@@ -835,5 +871,43 @@ mod tests {
             .find(|token| token.kind == SyntaxKind::Plus)
             .unwrap();
         assert!(plus.newline_before);
+    }
+
+    #[test]
+    fn multibyte_utf8_in_hex_byte_escape_does_not_panic() {
+        for source in ["b'\\xé'", "b'\\x4é'", "b'\\x😀'"] {
+            let mut diagnostics = DiagnosticBag::default();
+            let tokens = lex(source, FileId(0), &mut diagnostics);
+            let rebuilt: String = tokens.iter().map(|token| token.text).collect();
+            assert_eq!(rebuilt, source);
+            assert_eq!(tokens[0].kind, SyntaxKind::ErrorToken);
+            assert!(diagnostics.has_errors());
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_unicode_escapes_and_scalar_values() {
+        for source in [
+            "\"\\u{_}\"",
+            "\"\\u{D800}\"",
+            "\"\\u{110000}\"",
+            "\"\\u{FFFFFFFF}\"",
+            "\"\\u{0000041}\"",
+        ] {
+            let mut diagnostics = DiagnosticBag::default();
+            let tokens = lex(source, FileId(0), &mut diagnostics);
+            let rebuilt: String = tokens.iter().map(|token| token.text).collect();
+            assert_eq!(rebuilt, source);
+            assert_eq!(
+                tokens[0].kind,
+                SyntaxKind::ErrorToken,
+                "expected ErrorToken for {source}"
+            );
+            assert!(diagnostics.has_errors(), "expected error for {source}");
+        }
+        let mut diagnostics = DiagnosticBag::default();
+        let tokens = lex("\"\\u{1_F600}\"", FileId(0), &mut diagnostics);
+        assert_eq!(tokens[0].kind, SyntaxKind::String);
+        assert!(!diagnostics.has_errors());
     }
 }

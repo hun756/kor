@@ -356,3 +356,47 @@ fn rfc0017_held_realm_hold_and_release_lower_cleanly() {
     assert_eq!(interner.resolve(names[1], str::to_string), "dst");
     assert!(matches!(kinds[3], Some(HirStmtKind::Release { names, .. }) if names.len() == 1));
 }
+
+#[test]
+fn multi_operand_realm_algebra_preserves_all_terms() {
+    let (tree, _, _) = lower(
+        "realm A = allow { Alloc.Frame }\nrealm B = allow { Atomic }\nrealm C = allow { Clock }\nrealm All = A | B | C\nrealm Common = A & B & C\n",
+    );
+    assert_eq!(tree.realms.len(), 5);
+    assert!(matches!(tree.realms[3].expr, RealmExpr::Union(_, _)));
+    assert!(matches!(tree.realms[4].expr, RealmExpr::Intersect(_, _)));
+}
+
+#[test]
+fn typed_numeric_literals_and_array_len_separators_preserve_values() {
+    let (tree, _, module) = lower(
+        "type Big = u8[1_000]\nfunc vals() {\n  const a = 42i64\n  const b = 0xFFu8\n  const c = 2.5f32\n}\n",
+    );
+    assert_eq!(
+        tree.type_aliases[0].target.array_len,
+        Some(ArrayLenSummary::Literal(1000))
+    );
+    let func = module.functions.iter().next().unwrap().1;
+    let inits = func
+        .body
+        .stmts
+        .iter()
+        .filter_map(|id| match module.stmts[*id].kind {
+            HirStmtKind::Binding { init, .. } => Some(&module.exprs[init].kind),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(inits[0], &HirExprKind::IntLit(42));
+    assert_eq!(inits[1], &HirExprKind::IntLit(255));
+    assert_eq!(inits[2], &HirExprKind::FloatLit(2.5));
+}
+
+#[test]
+fn operator_metadata_and_refinements_affect_item_tree_hash() {
+    let add = lower("struct V { x: i32 }\nfunc (in a: V) + (in b: V): V => a\n");
+    let sub = lower("struct V { x: i32 }\nfunc (in a: V) - (in b: V): V => a\n");
+    assert_ne!(add.0.hash, sub.0.hash);
+    let r_incl = lower("type R = i32 in 0..=10\n");
+    let r_excl = lower("type R = i32 in 0..10\n");
+    assert_ne!(r_incl.0.hash, r_excl.0.hash);
+}
