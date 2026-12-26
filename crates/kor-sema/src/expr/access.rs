@@ -198,6 +198,28 @@ impl Checker<'_> {
     ) -> Ty {
         if let Some(base_expr) = self.hir.exprs.get(base)
             && let HirExprKind::LocalRef(name) = base_expr.kind
+            && let Some(meta_kind) = self.meta_for_bindings.get(&name).copied()
+        {
+            let field_name = self.resolve(field);
+            return match (meta_kind, field_name.as_str()) {
+                (crate::MetaForKind::Field | crate::MetaForKind::Variant, "name") => Ty::Slice {
+                    elem: Box::new(Ty::U8),
+                    mutable: false,
+                },
+                (crate::MetaForKind::Field | crate::MetaForKind::Variant, "index") => Ty::I32,
+                (crate::MetaForKind::Field, "isExport") => Ty::Bool,
+                _ => {
+                    self.error(
+                        DiagCode::UndefinedSymbol,
+                        span,
+                        format!("unknown meta reflection field `{field_name}`"),
+                    );
+                    Ty::Error
+                }
+            };
+        }
+        if let Some(base_expr) = self.hir.exprs.get(base)
+            && let HirExprKind::LocalRef(name) = base_expr.kind
             && let Some(enum_id) = self.enum_ids.get(&name).copied()
         {
             let has_variant = self

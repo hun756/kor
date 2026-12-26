@@ -71,10 +71,11 @@ pub(super) fn check_definite_init(checker: &mut Checker<'_>, function: &HirFunc,
 }
 
 fn required_fields(checker: &Checker<'_>, ty: &Ty) -> Option<Option<BTreeSet<SymId>>> {
-    let Ty::Aggregate(id) = ty else {
-        return Some(None);
+    let id = match ty {
+        Ty::Aggregate(id) | Ty::GenericApp { base: id, .. } => *id,
+        _ => return Some(None),
     };
-    let info = checker.types.get(*id)?;
+    let info = checker.types.get(id)?;
     if matches!(
         info.kind,
         kor_hir::TypeDeclKind::Struct | kor_hir::TypeDeclKind::Distinct
@@ -144,20 +145,11 @@ fn note_assignment(
                 Some(kor_hir::HirElse::If(else_expr)) => {
                     note_assignment(checker, *else_expr, dst, required, state)
                 }
-                None => InitState::default(),
+                None => state,
             };
-            if !then_state.is_complete(required) || !else_state.is_complete(required) {
-                checker.error(
-                    DiagCode::TypeMismatch,
-                    node.span,
-                    format!(
-                        "DPS destination `{}` is not definitely initialized on all exit paths",
-                        checker.resolve(dst)
-                    ),
-                );
-            }
             then_state.intersect(else_state, required)
         }
+        HirExprKind::Block(block) => walk_stmts(checker, &block.stmts, dst, required, state),
         _ => state,
     }
 }

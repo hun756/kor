@@ -231,6 +231,7 @@ pub fn check_module_with_imports(
         operator_functions: BTreeMap::new(),
         symmetric_operators: BTreeSet::new(),
         reject_operators: BTreeMap::new(),
+        meta_for_bindings: BTreeMap::new(),
         target,
     };
     checker.merge_imports(imports);
@@ -357,6 +358,7 @@ pub fn check_module_with_imports(
         let op = function.operator.unwrap_or(kor_hir::BinaryOp::Other);
         let lhs_key = checker.operator_type_key(lhs_ty);
         let rhs_key = checker.operator_type_key(rhs_ty);
+        let mut sym_valid = function.is_symmetric;
         if function.is_symmetric {
             let allowed = matches!(
                 op,
@@ -374,6 +376,7 @@ pub fn check_module_with_imports(
                     | kor_hir::BinaryOp::Eq
             );
             if !allowed {
+                sym_valid = false;
                 checker.error(
                     DiagCode::TypeMismatch,
                     function.span,
@@ -381,6 +384,7 @@ pub fn check_module_with_imports(
                 );
             }
             if lhs_key == rhs_key {
+                sym_valid = false;
                 checker.error(
                     DiagCode::TypeMismatch,
                     function.span,
@@ -426,7 +430,7 @@ pub fn check_module_with_imports(
         checker
             .operator_functions
             .insert(key.clone(), function.name);
-        if function.is_symmetric {
+        if sym_valid {
             let rev_key = format!("{}|{:?}|{}", rhs_key, op, lhs_key);
             checker
                 .operator_functions
@@ -612,8 +616,15 @@ struct Checker<'a> {
     operator_functions: BTreeMap<String, SymId>,
     symmetric_operators: BTreeSet<String>,
     reject_operators: BTreeMap<String, String>,
+    meta_for_bindings: BTreeMap<SymId, MetaForKind>,
     /// Active compile target, exposed to meta evaluation as `Target.*`.
     target: crate::const_eval::TargetDesc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MetaForKind {
+    Field,
+    Variant,
 }
 
 impl Checker<'_> {
