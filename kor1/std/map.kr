@@ -1,5 +1,6 @@
 module std.map
 
+import core.intrinsics { memMove }
 import std.list { List, dropRange }
 import std.alloc { AllocErr, ISIZE_MAX, trapAllocErr }
 import std.str { strEq }
@@ -72,9 +73,10 @@ func zeroKeys(cap: usize): List<u32> uses { Alloc.Heap } {
     return move keys
 }
 
-// Open-addressed u32 -> V map with linear probing and 2x growth at 70% load.
-// states: 0 = Empty, 1 = Occupied. vals is seeded on first insert so the
-// generic V never needs a default constructor.
+// Open-addressed u32 -> V map with linear probing and 2x growth at 75% load.
+// states: 0 = Empty, 1 = Occupied. `vals` keeps its List len at 0 and
+// stores live values strictly at SLOT_OCCUPIED indices via raw ptrRead/ptrWrite,
+// so empty slots never require a placeholder copy and drop runs only on live V.
 export class SymMap<V> {
     private keys: List<u32>
     private states: List<u8>
@@ -91,7 +93,30 @@ export class SymMap<V> {
         }
     }
     export func len(): usize => this.count
+    export func capacity(): usize => this.cap
+    func dropOccupied() {
+        if needsDrop<V>() && this.cap > 0 {
+            const states = this.states.asSlice()
+            for i in 0..this.cap {
+                if states[i] == SLOT_OCCUPIED {
+                    dropRange<V>(raw { ptrAdd(this.vals.bufPtr(), i) }, 1)
+                }
+            }
+        }
+    }
     export move func free() {
+        this.dropOccupied()
+        this.count = 0
+        this.cap = 0
+        (move this.keys).free()
+        (move this.states).free()
+        (move this.vals).free()
+        consume(move this)
+    }
+    destroy {
+        this.dropOccupied()
+        this.count = 0
+        this.cap = 0
         (move this.keys).free()
         (move this.states).free()
         (move this.vals).free()
@@ -103,7 +128,15 @@ export class SymMap<V> {
         let states = List<u8>.withCapacity(this.cap)
         states.appendSlice(this.states.asSlice())
         let vals = List<V>.withCapacity(this.cap)
-        vals.appendSlice(this.vals.asSlice())
+        if this.count > 0 && sizeOf<V>() > 0 {
+            const statesView = this.states.asSlice()
+            for i in 0..this.cap {
+                if statesView[i] == SLOT_OCCUPIED {
+                    const v: V = raw { ptrRead(ptrAdd(this.vals.bufPtr(), i)) }
+                    raw { ptrWrite(ptrAdd(vals.bufPtr(), i), v) }
+                }
+            }
+        }
         return SymMap<V> {
             keys: move keys,
             states: move states,
@@ -113,26 +146,28 @@ export class SymMap<V> {
         }
     }
     export inout func clear() uses { Alloc.Heap } {
-        if needsDrop<V>() {
-            for i in 0..this.cap {
-                if this.states.asSlice()[i] == SLOT_OCCUPIED {
-                    dropRange<V>(raw { ptrAdd(this.vals.bufPtr(), i) }, 1)
-                }
-            }
-        }
+        this.dropOccupied()
         // Sprint 56 perf: bulk memset of the state bytes.
         this.states.fillBytes(this.cap, SLOT_EMPTY)
         this.count = 0
     }
     func slotOf(key: u32, cap: usize): usize {
-        const mixed = key *% HASH_MULT_32
-        return (mixed & (cap.toU32() - 1)).toUsize()
+        if cap <= 1 {
+            return 0
+        }
+        let shift: u32 = 32
+        let c: usize = cap
+        while c > 1 && shift > 0 {
+            c = c >> 1
+            shift -= 1
+        }
+        return ((key *% HASH_MULT_32) >> shift).toUsize()
     }
     export func contains(key: u32): bool {
         const cap = this.cap
         const states = this.states.asSlice()
         const keys = this.keys.asSlice()
-        let slot = ((key *% HASH_MULT_32) & (cap.toU32() - 1)).toUsize()
+        let slot = this.slotOf(key, cap)
         let probes: usize = 0
         while probes < cap {
             if states[slot] == SLOT_EMPTY {
@@ -147,19 +182,17 @@ export class SymMap<V> {
         return false
     }
     export func get(key: u32): V? {
-        // Sprint 56 perf: inline probe (was get -> findSlot -> slotOf +
-        // repeated asSlice calls on every identifier/symbol lookup).
         const cap = this.cap
         const states = this.states.asSlice()
         const keys = this.keys.asSlice()
-        let slot = ((key *% HASH_MULT_32) & (cap.toU32() - 1)).toUsize()
+        let slot = this.slotOf(key, cap)
         let probes: usize = 0
         while probes < cap {
             if states[slot] == SLOT_EMPTY {
                 return null
             }
-            if keys[slot] == key {
-                const found = this.vals.asSlice()[slot]
+            if states[slot] == SLOT_OCCUPIED && keys[slot] == key {
+                const found: V = raw { ptrRead(ptrAdd(this.vals.bufPtr(), slot)) }
                 return found
             }
             slot = (slot + 1) & (cap - 1)
@@ -169,12 +202,12 @@ export class SymMap<V> {
     }
     export inout func insert(key: u32, val: V): bool uses { Alloc.Heap } {
         if (this.count + 1) * LOAD_DEN >= this.cap * LOAD_NUM {
-            this.grow(val)
+            this.grow()
         }
         const cap = this.cap
         const states = this.states.asSlice()
         const keys = this.keys.asSlice()
-        let slot = ((key *% HASH_MULT_32) & (cap.toU32() - 1)).toUsize()
+        let slot = this.slotOf(key, cap)
         let probes: usize = 0
         while probes < cap {
             if states[slot] == SLOT_EMPTY {
@@ -187,21 +220,19 @@ export class SymMap<V> {
             probes += 1
         }
         if states[slot] == SLOT_OCCUPIED && keys[slot] == key {
-            const _ = this.vals.set(slot, val)
-            return false
-        }
-        if this.vals.len() == 0 {
-            for i in 0..this.cap {
-                this.vals.push(val)
+            if needsDrop<V>() {
+                dropRange<V>(raw { ptrAdd(this.vals.bufPtr(), slot) }, 1)
             }
+            raw { ptrWrite(ptrAdd(this.vals.bufPtr(), slot), val) }
+            return false
         }
         const _ = this.keys.set(slot, key)
         const _ = this.states.set(slot, SLOT_OCCUPIED)
-        const _ = this.vals.writeRaw(slot, val)
+        raw { ptrWrite(ptrAdd(this.vals.bufPtr(), slot), val) }
         this.count += 1
         return true
     }
-    inout func grow(seed: V) uses { Alloc.Heap } {
+    inout func grow() uses { Alloc.Heap } {
         if this.cap > ISIZE_MAX / 2 {
             trapAllocErr(AllocErr.CapacityOverflow)
         }
@@ -209,14 +240,8 @@ export class SymMap<V> {
         let nextKeys = zeroKeys(newCap)
         let nextStates = zeroStates(newCap)
         let nextVals = List<V>.withCapacity(newCap)
-        if this.count > 0 {
-            for i in 0..newCap {
-                nextVals.push(seed)
-            }
-        }
         const states = this.states.asSlice()
         const keys = this.keys.asSlice()
-        const vals = this.vals.asSlice()
         const nextStatesView = nextStates.asSlice()
         for i in 0..this.cap {
             if states[i] == SLOT_OCCUPIED {
@@ -227,7 +252,11 @@ export class SymMap<V> {
                 }
                 const _ = nextKeys.set(slot, key)
                 const _ = nextStates.set(slot, SLOT_OCCUPIED)
-                const _ = nextVals.writeRaw(slot, vals[i])
+                if sizeOf<V>() > 0 {
+                    raw {
+                        memMove(ptrCast<u8>(ptrAdd(nextVals.bufPtr(), slot)), ptrCast<u8>(ptrAdd(this.vals.bufPtr(), i)), sizeOf<V>())
+                    }
+                }
             }
         }
         (move this.keys).free()
@@ -241,9 +270,9 @@ export class SymMap<V> {
 }
 
 // Open-addressed u64 -> V map with linear probing, tombstone reuse,
-// and doubling growth at LOAD_NUM/LOAD_DEN load (tombstones count
-// as used slots). vals is seeded on first insert so the generic V
-// never needs a default constructor (same contract as SymMap).
+// in-place rehash when tombstones dominate, and doubling growth at
+// LOAD_NUM/LOAD_DEN live load. `vals` keeps its List len at 0 and
+// stores live values strictly at SLOT_OCCUPIED indices via raw ptrRead/ptrWrite.
 export class IntMap<V> {
     private keys: List<u64>
     private states: List<u8>
@@ -263,7 +292,31 @@ export class IntMap<V> {
     }
     export func len(): usize => this.count
     export func capacity(): usize => this.cap
+    func dropOccupied() {
+        if needsDrop<V>() && this.cap > 0 {
+            const states = this.states.asSlice()
+            for i in 0..this.cap {
+                if states[i] == SLOT_OCCUPIED {
+                    dropRange<V>(raw { ptrAdd(this.vals.bufPtr(), i) }, 1)
+                }
+            }
+        }
+    }
     export move func free() {
+        this.dropOccupied()
+        this.count = 0
+        this.cap = 0
+        this.tombs = 0
+        (move this.keys).free()
+        (move this.states).free()
+        (move this.vals).free()
+        consume(move this)
+    }
+    destroy {
+        this.dropOccupied()
+        this.count = 0
+        this.cap = 0
+        this.tombs = 0
         (move this.keys).free()
         (move this.states).free()
         (move this.vals).free()
@@ -275,7 +328,15 @@ export class IntMap<V> {
         let states = List<u8>.withCapacity(this.cap)
         states.appendSlice(this.states.asSlice())
         let vals = List<V>.withCapacity(this.cap)
-        vals.appendSlice(this.vals.asSlice())
+        if this.count > 0 && sizeOf<V>() > 0 {
+            const statesView = this.states.asSlice()
+            for i in 0..this.cap {
+                if statesView[i] == SLOT_OCCUPIED {
+                    const v: V = raw { ptrRead(ptrAdd(this.vals.bufPtr(), i)) }
+                    raw { ptrWrite(ptrAdd(vals.bufPtr(), i), v) }
+                }
+            }
+        }
         return IntMap<V> {
             keys: move keys,
             states: move states,
@@ -285,17 +346,9 @@ export class IntMap<V> {
             tombs: this.tombs
         }
     }
-    export inout func clear() {
-        if needsDrop<V>() {
-            for i in 0..this.cap {
-                if this.states.asSlice()[i] == SLOT_OCCUPIED {
-                    dropRange<V>(raw { ptrAdd(this.vals.bufPtr(), i) }, 1)
-                }
-            }
-        }
-        for i in 0..this.cap {
-            const _ = this.states.set(i, SLOT_EMPTY)
-        }
+    export inout func clear() uses { Alloc.Heap } {
+        this.dropOccupied()
+        this.states.fillBytes(this.cap, SLOT_EMPTY)
         this.count = 0
         this.tombs = 0
     }
@@ -388,7 +441,7 @@ export class IntMap<V> {
                 return null
             }
             if st == SLOT_OCCUPIED && keys[slot] == key {
-                const val = this.vals.asSlice()[slot]
+                const val: V = raw { ptrRead(ptrAdd(this.vals.bufPtr(), slot)) }
                 return val
             }
             slot = (slot + 1) & (cap - 1)
@@ -399,7 +452,14 @@ export class IntMap<V> {
     export inout func insert(key: u64, val: V): bool uses { Alloc.Heap } {
         let used = this.count + this.tombs
         if (used + 1) * LOAD_DEN >= this.cap * LOAD_NUM {
-            this.grow(val)
+            if this.tombs > 0 && (this.count + 1) * LOAD_DEN < this.cap * LOAD_NUM {
+                this.rehash(this.cap)
+            } else {
+                if this.cap > ISIZE_MAX / 2 {
+                    trapAllocErr(AllocErr.CapacityOverflow)
+                }
+                this.rehash(this.cap * 2)
+            }
         }
         const cap = this.cap
         const hash = hashU64(key)
@@ -431,20 +491,18 @@ export class IntMap<V> {
             slot = firstTomb
         }
         if found {
-            const _ = this.vals.set(slot, val)
-            return false
-        }
-        if this.vals.len() == 0 {
-            for i in 0..this.cap {
-                this.vals.push(val)
+            if needsDrop<V>() {
+                dropRange<V>(raw { ptrAdd(this.vals.bufPtr(), slot) }, 1)
             }
+            raw { ptrWrite(ptrAdd(this.vals.bufPtr(), slot), val) }
+            return false
         }
         if this.states.asSlice()[slot] == SLOT_TOMBSTONE {
             this.tombs -= 1
         }
         const _ = this.keys.set(slot, key)
         const _ = this.states.set(slot, SLOT_OCCUPIED)
-        const _ = this.vals.writeRaw(slot, val)
+        raw { ptrWrite(ptrAdd(this.vals.bufPtr(), slot), val) }
         this.count += 1
         return true
     }
@@ -462,22 +520,12 @@ export class IntMap<V> {
         this.tombs += 1
         return true
     }
-    inout func grow(seed: V) uses { Alloc.Heap } {
-        if this.cap > ISIZE_MAX / 2 {
-            trapAllocErr(AllocErr.CapacityOverflow)
-        }
-        const newCap = this.cap * 2
+    inout func rehash(newCap: usize) uses { Alloc.Heap } {
         let nextKeys = zeroU64s(newCap)
         let nextStates = zeroStates(newCap)
         let nextVals = List<V>.withCapacity(newCap)
-        if this.vals.len() > 0 {
-            for i in 0..newCap {
-                nextVals.push(seed)
-            }
-        }
         const states = this.states.asSlice()
         const keys = this.keys.asSlice()
-        const vals = this.vals.asSlice()
         const nextStatesView = nextStates.asSlice()
         for i in 0..this.cap {
             if states[i] == SLOT_OCCUPIED {
@@ -488,7 +536,11 @@ export class IntMap<V> {
                 }
                 const _ = nextKeys.set(slot, key)
                 const _ = nextStates.set(slot, SLOT_OCCUPIED)
-                const _ = nextVals.writeRaw(slot, vals[i])
+                if sizeOf<V>() > 0 {
+                    raw {
+                        memMove(ptrCast<u8>(ptrAdd(nextVals.bufPtr(), slot)), ptrCast<u8>(ptrAdd(this.vals.bufPtr(), i)), sizeOf<V>())
+                    }
+                }
             }
         }
         (move this.keys).free()
@@ -503,9 +555,10 @@ export class IntMap<V> {
 }
 
 // Open-addressed str -> V map. Keys are copied into a byte arena
-// on first insert; slots record (offset, len) into the arena, so
-// arena growth (realloc) never invalidates stored keys. Probing,
-// tombstones, and growth mirror IntMap.
+// on insert; slots record (offset, len) into the arena, so arena
+// growth (realloc) never invalidates stored keys. On rehash, live
+// key bytes are compacted into a fresh arena so churn cannot leak
+// dead key bytes forever.
 export class StrMap<V> {
     private offs: List<usize>
     private lens: List<usize>
@@ -529,31 +582,43 @@ export class StrMap<V> {
     }
     export func len(): usize => this.count
     export func capacity(): usize => this.cap
-    export move func free() {
-        (move this.offs).free()
-        (move this.lens).free()
-        (move this.arena).free()
-        (move this.states).free()
-        (move this.vals).free()
-    }
-    destroy {
-        (move this.offs).free()
-        (move this.lens).free()
-        (move this.arena).free()
-        (move this.states).free()
-        (move this.vals).free()
-    }
-    export inout func clear() {
-        if needsDrop<V>() {
+    export func arenaLen(): usize => this.arena.len()
+    func dropOccupied() {
+        if needsDrop<V>() && this.cap > 0 {
+            const states = this.states.asSlice()
             for i in 0..this.cap {
-                if this.states.asSlice()[i] == SLOT_OCCUPIED {
+                if states[i] == SLOT_OCCUPIED {
                     dropRange<V>(raw { ptrAdd(this.vals.bufPtr(), i) }, 1)
                 }
             }
         }
-        for i in 0..this.cap {
-            const _ = this.states.set(i, SLOT_EMPTY)
-        }
+    }
+    export move func free() {
+        this.dropOccupied()
+        this.count = 0
+        this.cap = 0
+        this.tombs = 0
+        (move this.offs).free()
+        (move this.lens).free()
+        (move this.arena).free()
+        (move this.states).free()
+        (move this.vals).free()
+        consume(move this)
+    }
+    destroy {
+        this.dropOccupied()
+        this.count = 0
+        this.cap = 0
+        this.tombs = 0
+        (move this.offs).free()
+        (move this.lens).free()
+        (move this.arena).free()
+        (move this.states).free()
+        (move this.vals).free()
+    }
+    export inout func clear() uses { Alloc.Heap } {
+        this.dropOccupied()
+        this.states.fillBytes(this.cap, SLOT_EMPTY)
         this.arena.clear()
         this.count = 0
         this.tombs = 0
@@ -627,24 +692,29 @@ export class StrMap<V> {
         if !found {
             return null
         }
-        const val = this.vals.asSlice()[slot]
+        const val: V = raw { ptrRead(ptrAdd(this.vals.bufPtr(), slot)) }
         return val
     }
     export inout func insert(key: str, val: V): bool uses { Alloc.Heap } {
         let used = this.count + this.tombs
         if (used + 1) * LOAD_DEN >= this.cap * LOAD_NUM {
-            this.grow(val)
+            if this.tombs > 0 && (this.count + 1) * LOAD_DEN < this.cap * LOAD_NUM {
+                this.rehash(this.cap)
+            } else {
+                if this.cap > ISIZE_MAX / 2 {
+                    trapAllocErr(AllocErr.CapacityOverflow)
+                }
+                this.rehash(this.cap * 2)
+            }
         }
         let found = false
         let slot = this.probeInsert(key, hashBytes(key), inout found)
         if found {
-            const _ = this.vals.set(slot, val)
-            return false
-        }
-        if this.vals.len() == 0 {
-            for i in 0..this.cap {
-                this.vals.push(val)
+            if needsDrop<V>() {
+                dropRange<V>(raw { ptrAdd(this.vals.bufPtr(), slot) }, 1)
             }
+            raw { ptrWrite(ptrAdd(this.vals.bufPtr(), slot), val) }
+            return false
         }
         if this.states.asSlice()[slot] == SLOT_TOMBSTONE {
             this.tombs -= 1
@@ -656,7 +726,7 @@ export class StrMap<V> {
         const _ = this.offs.set(slot, off)
         const _ = this.lens.set(slot, key.len)
         const _ = this.states.set(slot, SLOT_OCCUPIED)
-        const _ = this.vals.writeRaw(slot, val)
+        raw { ptrWrite(ptrAdd(this.vals.bufPtr(), slot), val) }
         this.count += 1
         return true
     }
@@ -674,24 +744,15 @@ export class StrMap<V> {
         this.tombs += 1
         return true
     }
-    inout func grow(seed: V) uses { Alloc.Heap } {
-        if this.cap > ISIZE_MAX / 2 {
-            trapAllocErr(AllocErr.CapacityOverflow)
-        }
-        const newCap = this.cap * 2
+    inout func rehash(newCap: usize) uses { Alloc.Heap } {
         let nextOffs = zeroUsizes(newCap)
         let nextLens = zeroUsizes(newCap)
+        let nextArena = List<u8>.new()
         let nextStates = zeroStates(newCap)
         let nextVals = List<V>.withCapacity(newCap)
-        if this.vals.len() > 0 {
-            for i in 0..newCap {
-                nextVals.push(seed)
-            }
-        }
         const states = this.states.asSlice()
         const offs = this.offs.asSlice()
         const lens = this.lens.asSlice()
-        const vals = this.vals.asSlice()
         const arena = this.arena.asSlice()
         const nextStatesView = nextStates.asSlice()
         for i in 0..this.cap {
@@ -703,18 +764,26 @@ export class StrMap<V> {
                 while nextStatesView[slot] != SLOT_EMPTY {
                     slot = (slot + 1) & (newCap - 1)
                 }
-                const _ = nextOffs.set(slot, off)
+                const newOff = nextArena.len()
+                nextArena.appendSlice(seg)
+                const _ = nextOffs.set(slot, newOff)
                 const _ = nextLens.set(slot, len)
                 const _ = nextStates.set(slot, SLOT_OCCUPIED)
-                const _ = nextVals.writeRaw(slot, vals[i])
+                if sizeOf<V>() > 0 {
+                    raw {
+                        memMove(ptrCast<u8>(ptrAdd(nextVals.bufPtr(), slot)), ptrCast<u8>(ptrAdd(this.vals.bufPtr(), i)), sizeOf<V>())
+                    }
+                }
             }
         }
         (move this.offs).free()
         (move this.lens).free()
+        (move this.arena).free()
         (move this.states).free()
         (move this.vals).free()
         this.offs = move nextOffs
         this.lens = move nextLens
+        this.arena = move nextArena
         this.states = move nextStates
         this.vals = move nextVals
         this.cap = newCap

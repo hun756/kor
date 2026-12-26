@@ -1,0 +1,123 @@
+module std.raw_table
+
+import std.alloc { ISIZE_MAX }
+
+// Portable 64-bit SWAR SwissTable building block.
+// Each control word packs 8 single-byte tags (little-endian):
+//   0x00..0x7F  occupied slot storing h2 fingerprint
+//   0x80        empty slot
+//   0xFE        deleted (tombstone) slot
+//   0xFF        end-of-table sentinel
+
+export meta const CTRL_EMPTY: u8 = 0x80
+
+export meta const CTRL_DELETED: u8 = 0xFE
+
+export meta const CTRL_SENTINEL: u8 = 0xFF
+
+export meta const GROUP_WIDTH: usize = 8
+
+meta const SWAR_LO_BITS: u64 = 0x0101010101010101
+
+meta const SWAR_MASK_7F: u64 = 0x7F7F7F7F7F7F7F7F
+
+meta const SWAR_HI_BITS: u64 = 0x8080808080808080
+
+meta const H1_MASK: u64 = 0x00007FFFFFFFFFFF
+
+meta const SHARD_SHIFT: u64 = 47
+
+meta const SHARD_MASK: u64 = 0x3FF
+
+meta const H2_SHIFT: u64 = 57
+
+meta const H2_MASK: u64 = 0x7F
+
+meta const WY_SECRET_0: u64 = 0xA0761D6478BD642F
+
+meta const WY_SECRET_1: u64 = 0xE7037ED1A0B428DB
+
+// Non-overlapping 3-region hash partition for a 64-bit hash:
+//   [0..46]   h1         (47 bits: intra-shard bucket probe start)
+//   [47..56]  shardIndex (10 bits: up to 1024 shards)
+//   [57..63]  h2         ( 7 bits: occupied control byte tag, < 0x80)
+export pure func h1(hash: u64): u64 => hash & H1_MASK
+
+export pure func shardIndex(hash: u64): usize => ((hash >> SHARD_SHIFT) & SHARD_MASK).toUsize()
+
+export pure func h2(hash: u64): u8 => ((hash >> H2_SHIFT) & H2_MASK).toU8()
+
+// High-quality portable 64-bit hash mixer (wyhash-style xor-fold).
+export pure func wyMix64(x: u64): u64 {
+    const a: u64 = x ^ WY_SECRET_0
+    const b: u64 = x ^ WY_SECRET_1
+    const aLo: u64 = a & 0xFFFFFFFF
+    const aHi: u64 = a >> 32
+    const bLo: u64 = b & 0xFFFFFFFF
+    const bHi: u64 = b >> 32
+    const p0: u64 = aLo *% bLo
+    const p1: u64 = aHi *% bLo
+    const p2: u64 = aLo *% bHi
+    const p3: u64 = aHi *% bHi
+    const mid: u64 = (p0 >> 32) +% (p1 & 0xFFFFFFFF) +% (p2 & 0xFFFFFFFF)
+    const lo: u64 = (p0 & 0xFFFFFFFF) | (mid << 32)
+    const hi: u64 = p3 +% (p1 >> 32) +% (p2 >> 32) +% (mid >> 32)
+    return lo ^ hi
+}
+
+// Exact zero-false-positive SWAR byte match across 8 packed bytes.
+// Bit 7 of each lane is set iff that byte equals `byte`.
+export pure func swarMatchByte(group: u64, byte: u8): u64 {
+    const pattern: u64 = byte.toU64() *% SWAR_LO_BITS
+    const x: u64 = group ^ pattern
+    const m: u64 = ((x & SWAR_MASK_7F) +% SWAR_MASK_7F) | x
+    return (~m) & SWAR_HI_BITS
+}
+
+export pure func matchEmpty(group: u64): u64 => swarMatchByte(group, CTRL_EMPTY)
+
+export pure func matchDeleted(group: u64): u64 => swarMatchByte(group, CTRL_DELETED)
+
+export pure func matchEmptyOrDeleted(group: u64): u64 => matchEmpty(group) | matchDeleted(group)
+
+// Triangular quadratic probe sequence over power-of-two capacity.
+// Visits every GROUP_WIDTH-aligned group modulo (bucketMask + 1) once.
+export struct ProbeSeq {
+    export pos: usize
+    export stride: usize
+
+    export static func new(hash: u64, bucketMask: usize): ProbeSeq {
+        return ProbeSeq {
+            pos: (hash & bucketMask.toU64()).toUsize(),
+            stride: 0
+        }
+    }
+
+    export inout func next(bucketMask: usize): usize {
+        this.stride += GROUP_WIDTH
+        this.pos = (this.pos + this.stride) & bucketMask
+        return this.pos
+    }
+}
+
+// Overflow-safe power-of-two bucket capacity (>= GROUP_WIDTH) for
+// storing `n` items under a 7/8 maximum load factor. Returns 0 on
+// overflow.
+export pure func tableCapForItems(n: usize): usize {
+    if n <= 7 {
+        return GROUP_WIDTH
+    }
+    const extra: usize = (n - 1) / 7 + 1
+    if n > ISIZE_MAX - extra {
+        return 0
+    }
+    const need: usize = n + extra
+    let cap: usize = GROUP_WIDTH
+    while cap < need {
+        if cap > ISIZE_MAX / 2 {
+            return 0
+        }
+        cap = cap * 2
+    }
+    return cap
+}
