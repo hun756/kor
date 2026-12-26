@@ -11,47 +11,88 @@ import std.alloc {
     trapBounds
 }
 import std.list { List }
-import core.intrinsics { memMove }
 
 // Generational slot map with three parallel Lists: `slots` stores
 // either the dense value index (occupied) or the free-list link
 // (high bit set), `values` is the dense value storage, and
 // `eraseMap` maps each dense index back to its slot for O(1)
-// swap-remove. Removing a slot bumps its generation so stale keys
-// never alias a reused slot.
+// swap-remove. Removing a slot or calling `clear()` bumps its
+// generation so stale keys never alias a reused slot; slots whose
+// generation reaches `SLOT_GEN_MAX` are permanently retired to
+// guarantee zero ABA.
+//
+// Known kor1 compiler gaps tracked for follow-up:
+// - `Reclaim.Local` is not in `dev` yet (added in parallel R1);
+//   add `Reclaim.Local` to `SlotMutRealm` once R1 merges.
+// - Generic error payloads `! SlotInsertFail<T>` fail to parse in
+//   `kor1/syntax/parser_types.kr:151-152` (`skipDottedPath` does
+//   not skip `<T>` generic arguments after `!`).
+// - Generic operator / `@reject` matching uses exact `TyId`
+//   equality in `kor1/sema/body_base.kr:155-190` and
+//   `kor1/kir/ctrl_binary.kr:226-240, 307-325` (`a == b` on
+//   `SlotKey<Tag>` does not dispatch to the generic operator and
+//   `@reject` falls back to generic E0201 without custom text).
+// - `yield in T?` fails with E0335 (`kor1/syntax/expr_patterns.kr:338`,
+//   `kor1/sema/body.kr:1271`, `kor1/sema/body_stmt.kr:933`,
+//   `kor1/kir/tymap_types.kr:653`).
+// - `yield (inout T?, inout T?)` fails to parse (tuple `TypeRef`
+//   does not accept `inout` element mode qualifiers).
 
 export meta const SLOT_NONE: u32 = 0xFFFFFFFF
 meta const SLOT_FREE_BIT: u32 = 0x80000000
 meta const SLOT_DENSE_MAX: u32 = 0x7FFFFFFF
+meta const SLOT_FREE_END: u32 = 0x7FFFFFFF
+meta const SLOT_GEN_MAX: u32 = 0xFFFFFFFF
 
-export struct SlotKey {
+// Fail-closed capability realm held while yielding a mutable slot reference.
+// Add `Reclaim.Local` here after R1 lands.
+export realm SlotMutRealm = allow { Alloc.Heap, Alloc.Frame }
+
+export struct SlotKey<Tag = void> {
     export idx: u32
     export gen: u32
 
-    export static func invalid(): SlotKey => SlotKey { idx: SLOT_NONE, gen: 0 }
+    export static func invalid(): SlotKey<Tag> => SlotKey<Tag> { idx: SLOT_NONE, gen: 0 }
 
     @inline(.always)
     export func isNull(): bool => this.idx == SLOT_NONE
 
     @inline(.always)
-    export func eq(other: SlotKey): bool => this.idx == other.idx && this.gen == other.gen
+    export func toRawU64(): u64 => (this.gen.toU64() << 32) | this.idx.toU64()
+
+    @inline(.always)
+    export func eq(other: SlotKey<Tag>): bool => this.idx == other.idx && this.gen == other.gen
 }
+
+export pure func (in a: SlotKey<Tag>) == (in b: SlotKey<Tag>): bool => a.idx == b.idx && a.gen == b.gen
+
+@reject("SlotKey handles are opaque generational keys and cannot be added")
+export pure func (in a: SlotKey<Tag>) + (in b: SlotKey<Tag>): SlotKey<Tag>
+
+@reject("SlotKey handles are opaque generational keys and cannot be subtracted")
+export pure func (in a: SlotKey<Tag>) - (in b: SlotKey<Tag>): SlotKey<Tag>
 
 export struct SlotMeta {
     export idxOrNext: u32
     export gen: u32
 }
 
-meta const SLOT_META_FREE_SENTINEL: u32 = 0x7FFFFFFF
+// Ownership-preserving failure payload for fallible insertion.
+// Declared here ready for `! SlotInsertFail<T>` once parser_types.kr
+// accepts generic type arguments after `!`.
+export class SlotInsertFail<T> {
+    export err: AllocErr
+    export val: T
+}
 
-export class SlotMap<T, A: IAllocator = HeapAlloc> {
+export class SlotMap<T, Tag = void, A: IAllocator = HeapAlloc> {
     private slots: List<SlotMeta, A>
     private values: List<T, A>
     private eraseMap: List<u32, A>
     private freeHead: u32
 
-    export static func newWithAlloc(alloc: A): SlotMap<T, A> {
-        return SlotMap<T, A> {
+    export static func newWithAlloc(alloc: A): SlotMap<T, Tag, A> {
+        return SlotMap<T, Tag, A> {
             slots: List<SlotMeta, A>.newWithAlloc(alloc),
             values: List<T, A>.newWithAlloc(alloc),
             eraseMap: List<u32, A>.newWithAlloc(alloc),
@@ -59,10 +100,10 @@ export class SlotMap<T, A: IAllocator = HeapAlloc> {
         }
     }
 
-    export static func newIn(alloc: A): SlotMap<T, A> => SlotMap<T, A>.newWithAlloc(alloc)
+    export static func newIn(alloc: A): SlotMap<T, Tag, A> => SlotMap<T, Tag, A>.newWithAlloc(alloc)
 
-    export static func new(): SlotMap<T, A> {
-        return SlotMap<T, A>.newWithAlloc(HeapAlloc {})
+    export static func new(): SlotMap<T, Tag, A> {
+        return SlotMap<T, Tag, A>.newWithAlloc(HeapAlloc {})
     }
 
     @inline(.always)
@@ -71,9 +112,16 @@ export class SlotMap<T, A: IAllocator = HeapAlloc> {
     @inline(.always)
     export func isEmpty(): bool => this.values.len() == 0
 
+    @inline(.always)
+    export func slotCount(): usize => this.slots.len()
+
+    @inline(.always)
+    export func valuesSlice(): T[] => this.values.asSlice()
+
+    @inline(.always)
     export func asSlice(): T[] => this.values.asSlice()
 
-    func denseOf(key: SlotKey, inout ok: bool): usize {
+    func denseOfRaw(key: SlotKey<Tag>, inout ok: bool): usize {
         ok = false
         if key.idx == SLOT_NONE {
             return 0
@@ -90,55 +138,36 @@ export class SlotMap<T, A: IAllocator = HeapAlloc> {
         return slotMeta.idxOrNext.toUsize()
     }
 
-    export func contains(key: SlotKey): bool {
+    export func denseOf(key: SlotKey<Tag>): usize? {
         let ok = false
-        const _dense = this.denseOf(key, inout ok)
+        const dense = this.denseOfRaw(key, inout ok)
+        if !ok {
+            return null
+        }
+        return dense
+    }
+
+    export func contains(key: SlotKey<Tag>): bool {
+        let ok = false
+        const _dense = this.denseOfRaw(key, inout ok)
         return ok
     }
 
-    export func get(key: SlotKey): T? {
+    export func getCopy(key: SlotKey<Tag>): T? {
+        staticAssert(!needsDrop<T>(), "getCopy requires copyable values")
         let ok = false
-        const dense = this.denseOf(key, inout ok)
+        const dense = this.denseOfRaw(key, inout ok)
         if !ok {
             return null
         }
         return this.values.get(dense)
     }
 
-    export func withAt<R>(key: SlotKey, f: fn(T): R): R? {
-        staticAssert(!needsDrop<T>(), "withAt requires copyable values")
+    // Yields a mutable reference to the live slot value under `SlotMutRealm`.
+    // In-receiver `ptrAtMut`/`withAtMut` were removed to prevent aliasing leaks.
+    export inout func slotMut(key: SlotKey<Tag>): yield inout T held { realm SlotMutRealm } {
         let ok = false
-        const dense = this.denseOf(key, inout ok)
-        if !ok {
-            return null
-        }
-        const v: T = this.values.asSlice()[dense]
-        return f(v)
-    }
-
-    export func withAtMut(key: SlotKey, f: fn(T*): void): bool {
-        let ok = false
-        const dense = this.denseOf(key, inout ok)
-        if !ok {
-            return false
-        }
-        const p: T* = raw { ptrAdd(this.values.bufPtr(), dense) }
-        f(p)
-        return true
-    }
-
-    export func ptrAtMut(key: SlotKey): T* {
-        let ok = false
-        const dense = this.denseOf(key, inout ok)
-        if !ok {
-            return raw { ptrNull<T>() }
-        }
-        return raw { ptrAdd(this.values.bufPtr(), dense) }
-    }
-
-    export inout func slotMut(key: SlotKey): yield inout T {
-        let ok = false
-        const dense = this.denseOf(key, inout ok)
+        const dense = this.denseOfRaw(key, inout ok)
         if !ok {
             trapBounds()
         }
@@ -147,7 +176,24 @@ export class SlotMap<T, A: IAllocator = HeapAlloc> {
         }
     }
 
-    export inout func tryInsert(val: T): SlotKey ! AllocErr {
+    inout func retireOrRecycleSlot(slotIdx: usize) {
+        let slotMeta = this.slots.asSlice()[slotIdx]
+        if slotMeta.gen == SLOT_GEN_MAX {
+            slotMeta.idxOrNext = SLOT_FREE_BIT | SLOT_FREE_END
+            const _ss = this.slots.set(slotIdx, slotMeta)
+        } else {
+            slotMeta.gen = slotMeta.gen +% 1
+            let link: u32 = SLOT_FREE_END
+            if this.freeHead != SLOT_NONE {
+                link = this.freeHead
+            }
+            slotMeta.idxOrNext = SLOT_FREE_BIT | link
+            const _ss = this.slots.set(slotIdx, slotMeta)
+            this.freeHead = slotIdx.toU32()
+        }
+    }
+
+    export inout func tryInsert(move val: T): SlotKey<Tag> ! AllocErr {
         try this.values.tryReserve(1)
         try this.eraseMap.tryReserve(1)
         let useFree = this.freeHead != SLOT_NONE
@@ -167,7 +213,7 @@ export class SlotMap<T, A: IAllocator = HeapAlloc> {
             slotIdx = this.freeHead.toUsize()
             let slotMeta = this.slots.asSlice()[slotIdx]
             const link = slotMeta.idxOrNext & SLOT_DENSE_MAX
-            if link == SLOT_META_FREE_SENTINEL {
+            if link == SLOT_FREE_END {
                 this.freeHead = SLOT_NONE
             } else {
                 this.freeHead = link
@@ -180,20 +226,20 @@ export class SlotMap<T, A: IAllocator = HeapAlloc> {
             keyGen = 0
             this.slots.push(SlotMeta { idxOrNext: dense.toU32(), gen: keyGen })
         }
-        this.values.push(val)
+        this.values.pushMove(move val)
         this.eraseMap.push(slotIdx.toU32())
-        return SlotKey { idx: slotIdx.toU32(), gen: keyGen }
+        return SlotKey<Tag> { idx: slotIdx.toU32(), gen: keyGen }
     }
 
-    export inout func insert(val: T): SlotKey {
-        return this.tryInsert(val) catch (e) => trapAllocErr(e)
+    export inout func insert(move val: T): SlotKey<Tag> {
+        return this.tryInsert(move val) catch (e) => trapAllocErr(e)
     }
 
-    export inout func remove(key: SlotKey): bool {
+    export inout func remove(key: SlotKey<Tag>): T? {
         let ok = false
-        const dense = this.denseOf(key, inout ok)
+        const dense = this.denseOfRaw(key, inout ok)
         if !ok {
-            return false
+            return null
         }
         const lastDense = this.values.len() - 1
         if dense != lastDense {
@@ -204,43 +250,30 @@ export class SlotMap<T, A: IAllocator = HeapAlloc> {
             const _sm = this.slots.set(movedSlot.toUsize(), movedMeta)
         }
         this.eraseMap.truncate(lastDense)
-        const slotIdx = key.idx.toUsize()
-        let slotMeta = this.slots.asSlice()[slotIdx]
-        if slotMeta.gen == 0xFFFFFFFF {
-            slotMeta.idxOrNext = SLOT_FREE_BIT | SLOT_META_FREE_SENTINEL
-            const _ss = this.slots.set(slotIdx, slotMeta)
-        } else {
-            slotMeta.gen = slotMeta.gen +% 1
-            let link: u32 = SLOT_META_FREE_SENTINEL
-            if this.freeHead != SLOT_NONE {
-                link = this.freeHead
-            }
-            slotMeta.idxOrNext = SLOT_FREE_BIT | link
-            const _ss = this.slots.set(slotIdx, slotMeta)
-            this.freeHead = key.idx
-        }
-        const buf = this.values.bufPtr()
-        if needsDrop<T>() {
-            raw {
-                dropInPlace<T>(ptrAdd(buf, dense))
-            }
-        }
-        if dense != lastDense {
-            raw {
-                memMove(
-                    ptrCast<u8>(ptrAdd(buf, dense)),
-                    ptrCast<u8>(ptrAdd(buf, lastDense)),
-                    sizeOf<T>()
-                )
-            }
-        }
-        const parts = (move this.values).intoRawParts()
-        const bits = raw { (move parts).intoForeignParts() }
-        this.values = raw { List<T, A>.fromRawPartsInAlloc(bits.ptr, bits.count - 1, bits.cap, bits.alloc) }
-        return true
+        this.retireOrRecycleSlot(key.idx.toUsize())
+        return this.values.swapRemove(dense)
     }
 
+    // ABA-safe O(live) clear: drops all live values and bumps every live
+    // slot's generation via `retireOrRecycleSlot`, never resetting generations to 0.
     export inout func clear() {
+        const count = this.values.len()
+        if count == 0 {
+            return
+        }
+        let i: usize = count
+        while i > 0 {
+            i -= 1
+            const slotIdx = this.eraseMap.asSlice()[i].toUsize()
+            this.retireOrRecycleSlot(slotIdx)
+        }
+        this.values.clear()
+        this.eraseMap.clear()
+    }
+
+    // Full reset that discards generation history. Only call when the caller
+    // guarantees no stale keys remain anywhere in the program.
+    export inout func resetAndInvalidateAllKeys() {
         this.slots.clear()
         this.values.clear()
         this.eraseMap.clear()
@@ -263,7 +296,7 @@ export class SlotMap<T, A: IAllocator = HeapAlloc> {
     }
 }
 
-export type HeapSlotMap<T> = SlotMap<T, HeapAlloc>
-export type ArenaSlotMap<T> = SlotMap<T, ArenaAlloc>
-export type AnySlotMap<T> = SlotMap<T, AnyStaticAlloc>
-export type AnyFrameSlotMap<T> = SlotMap<T, AnyFrameAlloc>
+export type HeapSlotMap<T, Tag = void> = SlotMap<T, Tag, HeapAlloc>
+export type ArenaSlotMap<T, Tag = void> = SlotMap<T, Tag, ArenaAlloc>
+export type AnySlotMap<T, Tag = void> = SlotMap<T, Tag, AnyStaticAlloc>
+export type AnyFrameSlotMap<T, Tag = void> = SlotMap<T, Tag, AnyFrameAlloc>
