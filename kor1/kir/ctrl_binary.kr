@@ -10,11 +10,13 @@ import kir.ctx {
     NO_TY,
     NO_VAL
 }
+import sema.model { ATTR_ITEM_DPS_OP }
 import kir.ctx_eval {
     SK_AGGREGATE,
     SK_SCALAR,
     badE,
     bindAliasSlot,
+    bindFind,
     bindPush,
     bindRestore,
     bindScope,
@@ -46,6 +48,7 @@ import kir.ctx_lookup {
     retOf,
     sigResult,
     sliceElemOf,
+    slotDeclOf,
     sretOf,
     u8Of,
     valE,
@@ -109,6 +112,7 @@ import std.list { List, SmallList }
 import std.str { Str, strEq }
 import syntax.kind { TokKind, NodeKind, NO_NODE }
 import syntax.parser_core { tokText }
+import syntax.tree { firstChildOf, nextSiblingOf }
 import kir.ctrl_arith {
     arithId,
     checkedArithId,
@@ -141,6 +145,138 @@ export func cmpId(op: Str): u32 uses { Alloc.Heap } => switch op {
     ">" => KOP_CMP_SGT
     ">=" => KOP_CMP_SGE
     _ => NO_OP
+}
+
+// RFC-0016 §4 helpers: resolve a plain local identifier node to its bound slot.
+func dpsPlainLocalSlot(c: LCtx, mv: ModView, nodeId: u32): u32 uses { Alloc.Heap } {
+    if nodeId == NO_NODE || nodeId.toUsize() >= mv.nodes.len {
+        return NO_SLOT
+    }
+    const n = mv.nodes[nodeId.toUsize()]
+    if n.kind == NodeKind.UnaryExpr {
+        return dpsPlainLocalSlot(c, mv, firstChildOf(mv.nodes, nodeId))
+    }
+    if n.kind != NodeKind.IdentExpr {
+        return NO_SLOT
+    }
+    const stop = n.firstTok + n.tokCount
+    for ti in n.firstTok..stop {
+        if ti < mv.toks.len && mv.toks[ti].kind == TokKind.Ident {
+            return bindFind(c, mv.toks[ti].sym)
+        }
+    }
+    return NO_SLOT
+}
+
+// Returns the operator token text of a BinaryExpr node, or "" if not found.
+func dpsBinaryOpText(mv: ModView, nodeId: u32): Str {
+    const n = mv.nodes[nodeId.toUsize()]
+    const lhs = firstChildOf(mv.nodes, nodeId)
+    if lhs == NO_NODE {
+        return ""
+    }
+    let ti = mv.nodes[lhs.toUsize()].firstTok + mv.nodes[lhs.toUsize()].tokCount
+    const stop = n.firstTok + n.tokCount
+    while ti < stop && ti < mv.toks.len {
+        const k = mv.toks[ti].kind
+        if k != TokKind.Whitespace && k != TokKind.Newline && k != TokKind.LineComment && k != TokKind.DocComment && k != TokKind.BlockComment {
+            return tokText(mv.src, mv.toks[ti])
+        }
+        ti += 1
+    }
+    return ""
+}
+
+// RFC-0016 §4 Case 1 & 2: when `nodeId` is a BinaryExpr `a <op> b` whose
+// operands are plain locals resolving to a DPS operator, return its `sret`
+// struct KirType (else NO_TY).
+export func dpsOpStructForNode(
+    c: LCtx,
+    inout interner: Interner,
+    nodeId: u32,
+    mv: ModView
+): u32 uses { Alloc.Heap } {
+    if nodeId == NO_NODE || nodeId.toUsize() >= mv.nodes.len {
+        return NO_TY
+    }
+    if mv.nodes[nodeId.toUsize()].kind != NodeKind.BinaryExpr {
+        return NO_TY
+    }
+    const lhsId = firstChildOf(mv.nodes, nodeId)
+    const rhsId = if lhsId != NO_NODE {
+        nextSiblingOf(mv.nodes, lhsId)
+    } else {
+        NO_NODE
+    }
+    const ls = dpsPlainLocalSlot(c, mv, lhsId)
+    const rs = dpsPlainLocalSlot(c, mv, rhsId)
+    if ls == NO_SLOT || rs == NO_SLOT {
+        return NO_TY
+    }
+    const lSema = canonicalOpTy(slotDeclOf(c, ls))
+    const rSema = canonicalOpTy(slotDeclOf(c, rs))
+    if lSema == 0 || rSema == 0 {
+        return NO_TY
+    }
+    const opText = dpsBinaryOpText(mv, nodeId)
+    if opText.len == 0 {
+        return NO_TY
+    }
+    const opSym = interner.intern(opText)
+    const ops = c.module.opEntries
+    let hit: u32 = 0xFFFFFFFF
+    for i in 0..ops.len {
+        const e = ops[i]
+        if e.opSym == opSym && e.lhsTy == lSema && e.rhsTy == rSema {
+            hit = e.itemIdx
+            break
+        }
+    }
+    if hit == 0xFFFFFFFF {
+        for i in 0..ops.len {
+            const e = ops[i]
+            if e.isSymmetric && e.opSym == opSym && e.lhsTy == rSema && e.rhsTy == lSema {
+                hit = e.itemIdx
+                break
+            }
+        }
+    }
+    if hit == 0xFFFFFFFF || hit.toUsize() >= c.module.items.len {
+        return NO_TY
+    }
+    if (c.module.items[hit.toUsize()].attrFlags & ATTR_ITEM_DPS_OP) == 0 {
+        return NO_TY
+    }
+    return sretOf(c, hit)
+}
+
+// RFC-0016 §4 Case 2: true when both operands of `rhsNode` are plain locals
+// whose lowered slot pointers differ from `dstPtr` (so writing straight to
+// `dstPtr` cannot alias either input).
+export func dpsOperandsDisjointFrom(
+    inout m: KirModule,
+    inout c: LCtx,
+    rhsNode: u32,
+    dstPtr: u32,
+    mv: ModView
+): bool uses { Alloc.Heap } {
+    if rhsNode == NO_NODE || dstPtr == NO_VAL || rhsNode.toUsize() >= mv.nodes.len {
+        return false
+    }
+    const lhsId = firstChildOf(mv.nodes, rhsNode)
+    const rhsId = if lhsId != NO_NODE {
+        nextSiblingOf(mv.nodes, lhsId)
+    } else {
+        NO_NODE
+    }
+    const ls = dpsPlainLocalSlot(c, mv, lhsId)
+    const rs = dpsPlainLocalSlot(c, mv, rhsId)
+    if ls == NO_SLOT || rs == NO_SLOT {
+        return false
+    }
+    const lp = slotPtrFor(inout m, inout c, ls)
+    const rp = slotPtrFor(inout m, inout c, rs)
+    return lp != NO_VAL && rp != NO_VAL && lp != dstPtr && rp != dstPtr
 }
 
 export func applyBinary(
@@ -192,11 +328,16 @@ export func applyBinary(
             const lam = lambdaOf(c, hit)
             if lam != NO_VAL {
                 const it = c.module.items[hit.toUsize()]
+                const isDps = (it.attrFlags & ATTR_ITEM_DPS_OP) != 0
                 const sretStruct = sretOf(c, hit)
-                const sretSlot = if sretStruct != NO_TY {
-                    stackSlot(inout m, inout c, sretStruct)
-                } else {
-                    NO_VAL
+                let sretSlot = NO_VAL
+                if sretStruct != NO_TY {
+                    if isDps && c.init.emplaceDst != NO_VAL {
+                        sretSlot = c.init.emplaceDst
+                        c.init.emplaceDst = NO_VAL
+                    } else {
+                        sretSlot = stackSlot(inout m, inout c, sretStruct)
+                    }
                 }
                 let vals = SmallList<u32, 8>.new()
                 defer {

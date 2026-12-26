@@ -91,6 +91,7 @@ import sema.derive {
     parseMetaForHeader
 }
 import sema.model {
+    ATTR_ITEM_DPS_OP,
     GENK_EFFECTS,
     GEN_NO_DEFAULT,
     SemaProgram,
@@ -1309,6 +1310,9 @@ func checkFunctionBody(
         if c.inInit && !r.diverges && !allInitFieldsReady(c) {
             emitTok(inout c, .UseBeforeInitComplete, 0, funcNode.firstTok)
         }
+        if c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len && (c.items[c.itemIdx.toUsize()].attrFlags & ATTR_ITEM_DPS_OP) != 0 {
+            checkDpsDefiniteInit(prog, inout c, bodyId, funcNode.firstTok)
+        }
         return true
     }
     const arrowId = findChildKind(c.nodes, nodeIdx.toU32(), NodeKind.ArrowBody)
@@ -1600,4 +1604,275 @@ export func checkModuleBodies(
 }
 class ExprWalkImpl: ExprWalkHook {
     export func walk(inout prog: SemaProgram, inout interner: Interner, inout c: BCtx, exprId: u32, inout hookSelf: poly<ExprWalkHook>): EInfo uses { Alloc.Heap } => walkExprNode(inout prog, inout interner, inout c, exprId, hookSelf)
+}
+
+// ------------------------------------------------------------------ RFC-0016 DPS
+// Definite-initialization check for `-> (dst: Out)` operators, mirroring
+// Stage-0 `crates/kor-sema/src/dps.rs` (including PR #140 fixes):
+// - Tracks whole-value assignment (`dst = ...`) and per-field assignment (`dst.f = ...`).
+// - Preserves prior state when an `if` has no `else`.
+// - Intersects `then` and `else` paths so partial branch init can be finished later.
+// - Recurses into nested blocks.
+
+func dpsStateClone(src: bool[]): List<bool> uses { Alloc.Heap } {
+    let out = List<bool>.withCapacity(src.len)
+    for i in 0..src.len {
+        out.push(src[i])
+    }
+    return out
+}
+
+func dpsStateComplete(whole: bool, fields: bool[]): bool {
+    if whole {
+        return true
+    }
+    for i in 0..fields.len {
+        if !fields[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func dpsStateMarkAll(inout whole: bool, inout fields: List<bool>) uses { Alloc.Heap } {
+    whole = true
+    for i in 0..fields.len() {
+        const _ = fields.set(i, true)
+    }
+}
+
+func dpsIsDstRef(c: BCtx, nodeId: u32, dstSym: u32): bool {
+    if nodeId == NO_NODE || nodeId.toUsize() >= c.nodes.len {
+        return false
+    }
+    const n = c.nodes[nodeId.toUsize()]
+    if n.kind == NodeKind.IdentExpr {
+        const end = nodeEnd(n)
+        for ti in n.firstTok..end {
+            if ti < c.toks.len && c.toks[ti].kind == TokKind.Ident {
+                return c.toks[ti].sym == dstSym
+            }
+        }
+        return false
+    }
+    if n.kind == NodeKind.UnaryExpr {
+        const inner = firstChildOf(c.nodes, nodeId)
+        if inner != NO_NODE {
+            return dpsIsDstRef(c, inner, dstSym)
+        }
+    }
+    return false
+}
+
+func dpsDstFieldIdx(c: BCtx, nodeId: u32, dstSym: u32, fieldSyms: u32[]): usize {
+    if nodeId == NO_NODE || nodeId.toUsize() >= c.nodes.len {
+        return fieldSyms.len
+    }
+    const n = c.nodes[nodeId.toUsize()]
+    if n.kind == NodeKind.UnaryExpr {
+        const inner = firstChildOf(c.nodes, nodeId)
+        return dpsDstFieldIdx(c, inner, dstSym, fieldSyms)
+    }
+    if n.kind != NodeKind.FieldExpr {
+        return fieldSyms.len
+    }
+    const base = firstChildOf(c.nodes, nodeId)
+    if !dpsIsDstRef(c, base, dstSym) {
+        return fieldSyms.len
+    }
+    const end = nodeEnd(n)
+    let dotSeen = false
+    for ti in n.firstTok..end {
+        if ti >= c.toks.len {
+            break
+        }
+        if !dotSeen {
+            if tokIs(c.src, c.toks, ti, ".") {
+                dotSeen = true
+            }
+        } else if c.toks[ti].kind == TokKind.Ident {
+            const fsym = c.toks[ti].sym
+            for fi in 0..fieldSyms.len {
+                if fieldSyms[fi] == fsym {
+                    return fi
+                }
+            }
+            return fieldSyms.len
+        }
+    }
+    return fieldSyms.len
+}
+
+func dpsNoteExpr(
+    inout c: BCtx,
+    exprId: u32,
+    dstSym: u32,
+    fieldSyms: u32[],
+    inout whole: bool,
+    inout fields: List<bool>
+) uses { Alloc.Heap } {
+    if exprId == NO_NODE || exprId.toUsize() >= c.nodes.len {
+        return
+    }
+    const n = c.nodes[exprId.toUsize()]
+    if n.kind == NodeKind.Block {
+        dpsWalkBlock(inout c, exprId, dstSym, fieldSyms, inout whole, inout fields)
+        return
+    }
+    if n.kind == NodeKind.IfExpr {
+        const first = firstChildOf(c.nodes, exprId)
+        const thenId = if first != NO_NODE {
+            nextSiblingOf(c.nodes, first)
+        } else {
+            NO_NODE
+        }
+        let thenWhole = whole
+        let thenFields = dpsStateClone(fields.asSlice())
+        defer {
+            (move thenFields).free()
+        }
+        let elseWhole = whole
+        let elseFields = dpsStateClone(fields.asSlice())
+        defer {
+            (move elseFields).free()
+        }
+        let elseBranchId = NO_NODE
+        if thenId != NO_NODE && c.nodes[thenId.toUsize()].kind == NodeKind.Block {
+            dpsWalkBlock(inout c, thenId, dstSym, fieldSyms, inout thenWhole, inout thenFields)
+            elseBranchId = nextSiblingOf(c.nodes, thenId)
+        }
+        if elseBranchId != NO_NODE && c.nodes[elseBranchId.toUsize()].kind == NodeKind.ElseBranch {
+            const altId = firstChildOf(c.nodes, elseBranchId)
+            if altId != NO_NODE && c.nodes[altId.toUsize()].kind == NodeKind.IfExpr {
+                dpsNoteExpr(inout c, altId, dstSym, fieldSyms, inout elseWhole, inout elseFields)
+            } else if altId != NO_NODE && c.nodes[altId.toUsize()].kind == NodeKind.Block {
+                dpsWalkBlock(inout c, altId, dstSym, fieldSyms, inout elseWhole, inout elseFields)
+            }
+        }
+        whole = thenWhole && elseWhole
+        const tSlice = thenFields.asSlice()
+        const eSlice = elseFields.asSlice()
+        for i in 0..fields.len() {
+            const tSet = thenWhole || tSlice[i]
+            const eSet = elseWhole || eSlice[i]
+            const _ = fields.set(i, tSet && eSet)
+        }
+        return
+    }
+    if n.kind == NodeKind.BinaryExpr {
+        const lhs = firstChildOf(c.nodes, exprId)
+        const rhs = if lhs != NO_NODE {
+            nextSiblingOf(c.nodes, lhs)
+        } else {
+            NO_NODE
+        }
+        if lhs == NO_NODE || rhs == NO_NODE {
+            return
+        }
+        let ti = nodeEnd(c.nodes[lhs.toUsize()])
+        const end = nodeEnd(n)
+        while ti < end && ti < c.toks.len {
+            const k = c.toks[ti].kind
+            if k != TokKind.Whitespace && k != TokKind.Newline && k != TokKind.LineComment && k != TokKind.DocComment && k != TokKind.BlockComment {
+                break
+            }
+            ti += 1
+        }
+        if ti < c.toks.len && strEq(tokText(c.src, c.toks[ti]), "=") {
+            if dpsIsDstRef(c, lhs, dstSym) {
+                dpsStateMarkAll(inout whole, inout fields)
+            } else {
+                const fi = dpsDstFieldIdx(c, lhs, dstSym, fieldSyms)
+                if fi < fields.len() {
+                    const _ = fields.set(fi, true)
+                }
+            }
+        }
+    }
+}
+
+func dpsWalkBlock(
+    inout c: BCtx,
+    blockId: u32,
+    dstSym: u32,
+    fieldSyms: u32[],
+    inout whole: bool,
+    inout fields: List<bool>
+) uses { Alloc.Heap } {
+    if blockId == NO_NODE || blockId.toUsize() >= c.nodes.len {
+        return
+    }
+    let ch = firstChildOf(c.nodes, blockId)
+    while ch != NO_NODE {
+        const cn = c.nodes[ch.toUsize()]
+        if cn.kind == NodeKind.ExprStmt {
+            const inner = firstChildOf(c.nodes, ch)
+            dpsNoteExpr(inout c, inner, dstSym, fieldSyms, inout whole, inout fields)
+        } else if cn.kind == NodeKind.Block {
+            dpsWalkBlock(inout c, ch, dstSym, fieldSyms, inout whole, inout fields)
+        } else if cn.kind == NodeKind.IfExpr {
+            dpsNoteExpr(inout c, ch, dstSym, fieldSyms, inout whole, inout fields)
+        } else if cn.kind == NodeKind.ReturnStmt {
+            if !dpsStateComplete(whole, fields.asSlice()) {
+                emitTok(inout c, .TypeMismatch, dstSym, cn.firstTok)
+            }
+            dpsStateMarkAll(inout whole, inout fields)
+        }
+        ch = nextSiblingOf(c.nodes, ch)
+    }
+}
+
+func checkDpsDefiniteInit(
+    prog: SemaProgram,
+    inout c: BCtx,
+    bodyId: u32,
+    fnTok: usize
+) uses { Alloc.Heap } {
+    const itIdx = c.itemIdx.toUsize()
+    if itIdx >= c.items.len {
+        return
+    }
+    const it = c.items[itIdx]
+    const params = prog.params.asSlice()
+    if it.paramCount < 3 || it.paramStart + 2 >= params.len {
+        return
+    }
+    const dstParam = params[it.paramStart + 2]
+    const dstSym = dstParam.nameSym
+    const dstTy = dstParam.tyId
+    if dstTy == TY_NONE || dstTy == TY_UNKNOWN || dstTy.toUsize() >= prog.pool.nodes.len() {
+        return
+    }
+    const dn = prog.pool.get(dstTy)
+    let fieldSyms = List<u32>.new()
+    defer {
+        (move fieldSyms).free()
+    }
+    if dn.kind == TyKind.Aggregate || dn.kind == TyKind.GenericApp {
+        const dItemIdx = dn.data.toUsize()
+        if dItemIdx < c.items.len {
+            const dt = c.items[dItemIdx]
+            const sfields = prog.fields.asSlice()
+            const fend = if dt.fieldStart + dt.fieldCount > sfields.len {
+                sfields.len
+            } else {
+                dt.fieldStart + dt.fieldCount
+            }
+            for fi in dt.fieldStart..fend {
+                fieldSyms.push(sfields[fi].nameSym)
+            }
+        }
+    }
+    let whole = false
+    let fields = List<bool>.withCapacity(fieldSyms.len())
+    defer {
+        (move fields).free()
+    }
+    for _i in 0..fieldSyms.len() {
+        fields.push(false)
+    }
+    dpsWalkBlock(inout c, bodyId, dstSym, fieldSyms.asSlice(), inout whole, inout fields)
+    if !dpsStateComplete(whole, fields.asSlice()) {
+        emitTok(inout c, .TypeMismatch, dstSym, fnTok)
+    }
 }
