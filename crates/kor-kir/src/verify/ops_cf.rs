@@ -96,6 +96,7 @@ pub(super) fn theta(
     let mut body_results = body_region.results.clone();
     let _ = body_results.remove(continue_cond_idx);
     let init_types = ctx.value_types(&init_args);
+    ctx.compare_value_types(&body_region.params, &init_types, body);
     ctx.compare_value_types(&body_results, &init_types, body);
     let node_result_types = ctx.result_types();
     if !same_value_signature(omega, &body_results, &node_result_types) {

@@ -1080,3 +1080,124 @@ fn accepts_128_bit_integer_arithmetic() {
     builder.finish_lambda(main, region);
     assert!(verify_module(&builder.finish(), u64::MAX).is_ok());
 }
+
+#[test]
+fn rejects_int_arithmetic_on_non_integer_types() {
+    let mut builder = KirBuilder::new("arith_non_int");
+    let bool_ty = builder.ty_bool();
+    let a = builder.alloc_value(bool_ty);
+    let b = builder.alloc_value(bool_ty);
+    let region = builder.begin_region(vec![a, b]).unwrap();
+    let out = builder
+        .emit_op(KirOp::AddExact(a, b), vec![bool_ty])
+        .unwrap()[0];
+    builder.finish_region(region, vec![out]).unwrap();
+    let sig = builder.ty_fn_sig(vec![bool_ty, bool_ty], vec![bool_ty]);
+    let main = builder.begin_lambda("main", sig, CallingConv::Kor);
+    builder.finish_lambda(main, region);
+    let errors = verify_module(&builder.finish(), u64::MAX).unwrap_err();
+    assert!(errors.iter().any(|error| {
+        error.code == DiagCode::KirPortTypeMismatch && error.message.contains("integer")
+    }));
+}
+
+#[test]
+fn accepts_bitwise_binary_on_bool() {
+    let mut builder = KirBuilder::new("bitwise_bool");
+    let bool_ty = builder.ty_bool();
+    let a = builder.alloc_value(bool_ty);
+    let b = builder.alloc_value(bool_ty);
+    let region = builder.begin_region(vec![a, b]).unwrap();
+    let and_v = builder
+        .emit_op(KirOp::BitAnd(a, b), vec![bool_ty])
+        .unwrap()[0];
+    let or_v = builder
+        .emit_op(KirOp::BitOr(and_v, b), vec![bool_ty])
+        .unwrap()[0];
+    let xor_v = builder
+        .emit_op(KirOp::BitXor(or_v, a), vec![bool_ty])
+        .unwrap()[0];
+    builder.finish_region(region, vec![xor_v]).unwrap();
+    let sig = builder.ty_fn_sig(vec![bool_ty, bool_ty], vec![bool_ty]);
+    let main = builder.begin_lambda("main", sig, CallingConv::Kor);
+    builder.finish_lambda(main, region);
+    assert!(verify_module(&builder.finish(), u64::MAX).is_ok());
+}
+
+#[test]
+fn rejects_checked_arith_with_extra_results() {
+    let mut builder = KirBuilder::new("checked_extra_res");
+    let i32_ty = builder.ty_i32();
+    let opt_i32 = builder.ty(crate::types::KirType::Option(i32_ty));
+    let a = builder.alloc_value(i32_ty);
+    let b = builder.alloc_value(i32_ty);
+    let region = builder.begin_region(vec![a, b]).unwrap();
+    let out = builder
+        .emit_op(KirOp::AddChecked(a, b), vec![opt_i32, i32_ty])
+        .unwrap()[0];
+    builder.finish_region(region, vec![out]).unwrap();
+    let sig = builder.ty_fn_sig(vec![i32_ty, i32_ty], vec![opt_i32]);
+    let main = builder.begin_lambda("main", sig, CallingConv::Kor);
+    builder.finish_lambda(main, region);
+    let errors = verify_module(&builder.finish(), u64::MAX).unwrap_err();
+    assert!(errors.iter().any(|error| {
+        error.code == DiagCode::KirPortTypeMismatch && error.message.contains("exactly one")
+    }));
+}
+
+#[test]
+fn rejects_theta_body_param_type_mismatch() {
+    let mut builder = KirBuilder::new("theta_param_mismatch");
+    let i32_ty = builder.ty_i32();
+    let u32_ty = builder.ty(crate::types::KirType::U32);
+    let bool_ty = builder.ty_bool();
+    let init = builder.alloc_value(i32_ty);
+    let body_param = builder.alloc_value(u32_ty);
+    let body_region = builder.begin_region(vec![body_param]).unwrap();
+    let cont = builder.emit_const_bool(false).unwrap();
+    let yielded = builder.emit_const_int(i32_ty, 0).unwrap();
+    builder
+        .finish_region(body_region, vec![cont, yielded])
+        .unwrap();
+    let root = builder.begin_region(vec![init]).unwrap();
+    let out = builder
+        .emit_op(
+            KirOp::Theta {
+                init_args: vec![init],
+                body: body_region,
+                continue_cond_idx: 0,
+            },
+            vec![i32_ty],
+        )
+        .unwrap()[0];
+    builder.finish_region(root, vec![out]).unwrap();
+    let sig = builder.ty_fn_sig(vec![i32_ty], vec![i32_ty]);
+    let main = builder.begin_lambda("main", sig, CallingConv::Kor);
+    builder.finish_lambda(main, root);
+    let _ = bool_ty;
+    let errors = verify_module(&builder.finish(), u64::MAX).unwrap_err();
+    assert!(errors.iter().any(|error| {
+        error.code == DiagCode::KirPortTypeMismatch && error.message.contains("value type mismatch")
+    }));
+}
+
+#[test]
+fn rejects_node_with_unknown_result_value_id() {
+    let mut builder = KirBuilder::new("unknown_node_result");
+    let i32_ty = builder.ty_i32();
+    let region = builder.begin_region(vec![]).unwrap();
+    let good = builder.emit_const_int(i32_ty, 1).unwrap();
+    builder.finish_region(region, vec![good]).unwrap();
+    let sig = builder.ty_fn_sig(vec![], vec![i32_ty]);
+    let main = builder.begin_lambda("main", sig, CallingConv::Kor);
+    builder.finish_lambda(main, region);
+    let mut omega = builder.finish();
+    let bogus = kor_base::Idx::from_usize(9999).unwrap();
+    let node_id = omega.regions[region].nodes[0];
+    omega.nodes[node_id].results.push(bogus);
+    let errors = verify_module(&omega, u64::MAX).unwrap_err();
+    assert!(errors.iter().any(|error| {
+        error.code == DiagCode::KirPortTypeMismatch
+            && error.message.contains("node result is not a known value")
+    }));
+}

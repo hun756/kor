@@ -24,7 +24,7 @@ pub(super) fn const_float(ctx: &mut NodeCheckCtx<'_>, ty: KirTypeId) {
     }
 }
 
-pub(super) fn same_binary(ctx: &mut NodeCheckCtx<'_>, lhs: KirValId, rhs: KirValId) {
+pub(super) fn int_binary(ctx: &mut NodeCheckCtx<'_>, lhs: KirValId, rhs: KirValId) {
     let omega = ctx.omega;
     let Some(lhs_ty) = omega.value_type(lhs) else {
         ctx.fail("unknown arithmetic operand");
@@ -34,8 +34,27 @@ pub(super) fn same_binary(ctx: &mut NodeCheckCtx<'_>, lhs: KirValId, rhs: KirVal
         ctx.fail("unknown arithmetic operand");
         return;
     };
-    if !same_type(omega, lhs_ty, rhs_ty) || !ctx.result_matches(&[lhs_ty]) {
-        ctx.fail("arithmetic operand or result type mismatch");
+    if !is_integer(omega, lhs_ty)
+        || !same_type(omega, lhs_ty, rhs_ty)
+        || !ctx.result_matches(&[lhs_ty])
+    {
+        ctx.fail("arithmetic operands must be matching integer types");
+    }
+}
+
+pub(super) fn bitwise_binary(ctx: &mut NodeCheckCtx<'_>, lhs: KirValId, rhs: KirValId) {
+    let omega = ctx.omega;
+    let Some(lhs_ty) = omega.value_type(lhs) else {
+        ctx.fail("unknown bitwise operand");
+        return;
+    };
+    let Some(rhs_ty) = omega.value_type(rhs) else {
+        ctx.fail("unknown bitwise operand");
+        return;
+    };
+    let ty_ok = is_integer(omega, lhs_ty) || matches!(omega.types.get(lhs_ty), Some(KirType::Bool));
+    if !ty_ok || !same_type(omega, lhs_ty, rhs_ty) || !ctx.result_matches(&[lhs_ty]) {
+        ctx.fail("bitwise operands must be matching integer or bool types");
     }
 }
 
@@ -116,6 +135,10 @@ pub(super) fn checked_arith(ctx: &mut NodeCheckCtx<'_>, lhs: KirValId, rhs: KirV
     let rhs_matches = omega
         .value_type(rhs)
         .is_some_and(|ty| same_type(omega, ty, lhs_ty));
+    if ctx.results.len() != 1 {
+        ctx.fail("checked arithmetic requires exactly one Option<T> result");
+        return;
+    }
     let Some(KirType::Option(inner)) = ctx
         .results
         .first()
