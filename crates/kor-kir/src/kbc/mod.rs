@@ -293,10 +293,12 @@ pub fn decode_kbc(bytes: &[u8]) -> Result<DecodedKbc, KbcError> {
             "sections are not sorted by id".into(),
         ));
     }
-    if entries
-        .windows(2)
-        .any(|pair| pair[0].2.checked_add(pair[0].3).is_none_or(|end| end > pair[1].2))
-    {
+    if entries.windows(2).any(|pair| {
+        pair[0]
+            .2
+            .checked_add(pair[0].3)
+            .is_none_or(|end| end > pair[1].2)
+    }) {
         return Err(KbcError::MalformedHeader("sections overlap".into()));
     }
 
@@ -803,12 +805,7 @@ fn decode_omega(bytes: &[u8]) -> Result<Omega, KbcError> {
     let mut rec_groups = Vec::new();
     let group_count = reader.u32()? as usize;
     for _ in 0..group_count {
-        let count = checked_cap(
-            reader.u32()? as usize,
-            4,
-            reader.remaining(),
-            "rec group",
-        )?;
+        let count = checked_cap(reader.u32()? as usize, 4, reader.remaining(), "rec group")?;
         let mut group = Vec::with_capacity(count);
         for _ in 0..count {
             group.push(read_idx(&mut reader)?);
@@ -889,9 +886,7 @@ fn validate_omega_refs(omega: &Omega) -> Result<(), KbcError> {
                         .all(|variant| variant.fields.iter().all(in_bounds))
             }
             KirType::Result { ok, err } => in_bounds(ok) && in_bounds(err),
-            KirType::FnSig { params, results } => {
-                params.iter().chain(results).all(in_bounds)
-            }
+            KirType::FnSig { params, results } => params.iter().chain(results).all(in_bounds),
         };
         if !valid {
             return Err(KbcError::MalformedHeader(
@@ -1181,12 +1176,7 @@ fn decode_omega_v3(bytes: &[u8]) -> Result<Omega, KbcError> {
         return Err(KbcError::MalformedHeader("Omega header mismatch".into()));
     }
 
-    let type_count = checked_cap(
-        reader.uleb32()? as usize,
-        1,
-        reader.remaining(),
-        "v3 types",
-    )?;
+    let type_count = checked_cap(reader.uleb32()? as usize, 1, reader.remaining(), "v3 types")?;
     let mut types = Arena::with_capacity(type_count);
     for _ in 0..type_count {
         types.alloc(read_type_v3(&mut reader)?);
@@ -1202,12 +1192,7 @@ fn decode_omega_v3(bytes: &[u8]) -> Result<Omega, KbcError> {
         let ty = read_idx_v3(&mut reader)?;
         values.alloc(KirValue { ty, producer: None });
     }
-    let node_count = checked_cap(
-        reader.uleb32()? as usize,
-        2,
-        reader.remaining(),
-        "v3 nodes",
-    )?;
+    let node_count = checked_cap(reader.uleb32()? as usize, 2, reader.remaining(), "v3 nodes")?;
     let mut nodes = Arena::with_capacity(node_count);
     for node_index in 0..node_count {
         let op = read_op_v3(&mut reader)?;

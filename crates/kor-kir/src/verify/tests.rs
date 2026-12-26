@@ -1108,9 +1108,7 @@ fn accepts_bitwise_binary_on_bool() {
     let a = builder.alloc_value(bool_ty);
     let b = builder.alloc_value(bool_ty);
     let region = builder.begin_region(vec![a, b]).unwrap();
-    let and_v = builder
-        .emit_op(KirOp::BitAnd(a, b), vec![bool_ty])
-        .unwrap()[0];
+    let and_v = builder.emit_op(KirOp::BitAnd(a, b), vec![bool_ty]).unwrap()[0];
     let or_v = builder
         .emit_op(KirOp::BitOr(and_v, b), vec![bool_ty])
         .unwrap()[0];
