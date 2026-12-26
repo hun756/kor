@@ -5,9 +5,11 @@ import std.list { List, SmallList }
 import std.string { String }
 import std.interner { Interner }
 import syntax.kind { NodeKind, NO_NODE, SyntaxNode, Token }
+import syntax.parser_core { isTrivia, tokIs }
 import hir.types { HirItemKind, Visibility }
 import sema.model { NONE_ITEM, SemaProgram, fxCallKey }
 import sema.diag { SemaDiag, DiagKind }
+import sema.assoc { isNameTok, readDottedName, triviaEndAt }
 import sema.effects.mask {
     EffectMask,
     PropMask,
@@ -31,6 +33,7 @@ import sema.effects.mask {
     FXM_SPAWN,
     FXM_SUSPEND,
     FXM_FOREIGN,
+    FXM_MAIN_THREAD,
     FXM_LOCK,
     FXM_ATOMIC,
     FXM_PROP_BLOCKING,
@@ -38,6 +41,8 @@ import sema.effects.mask {
     FXM_PROP_UNBOUNDED,
     FXM_PROP_NONDETERMINISTIC,
     FXM_PROP_OBSERVABILITY,
+    effectByName,
+    effectOfParts,
     effectNameOfBit,
     propTextOfBit,
     propsOf
@@ -512,5 +517,380 @@ export func checkPackageCeilings(
             )
             break
         }
+    }
+}
+
+// --------------------------------------------------- RFC-0017 effect realms
+// Fail-closed allow-lists over the registered effect universe (sema.effects.mask).
+// Complement is always relative to REALM_KNOWN_ALL, so unknown bits can never
+// enter an allow-list. Realm declarations are captured from CST nodes without
+// growing SemaProgram or SemaItem layouts (gen 101 seed safety).
+
+export meta const REALM_KNOWN_ALL: u64 = FXM_ALLOC_HEAP | FXM_ALLOC_FRAME | FXM_FS_READ | FXM_FS_WRITE | FXM_NET_CONNECT | FXM_NET_LISTEN | FXM_IO_CONSOLE | FXM_CLOCK | FXM_RAND | FXM_ENV | FXM_SPAWN | FXM_SUSPEND | FXM_FOREIGN | FXM_DIAG | FXM_MAIN_THREAD | FXM_LOCK | FXM_ATOMIC
+export meta const REALM_BAD: u64 = 1 << 63
+
+export class RealmEnv {
+    export names: List<u32>
+    export starts: List<usize>
+    export ends: List<usize>
+    export tokStarts: List<usize>
+    export masks: List<u64>
+    export files: List<u32>
+    export modSyms: List<u32>
+    export srcs: List<Str>
+    export tokss: List<Token[]>
+    export visiting: List<u32>
+    export ready: bool
+    export static func new(): RealmEnv uses { Alloc.Heap } {
+        return RealmEnv {
+            names: List<u32>.new(),
+            starts: List<usize>.new(),
+            ends: List<usize>.new(),
+            tokStarts: List<usize>.new(),
+            masks: List<u64>.new(),
+            files: List<u32>.new(),
+            modSyms: List<u32>.new(),
+            srcs: List<Str>.new(),
+            tokss: List<Token[]>.new(),
+            visiting: List<u32>.new(),
+            ready: false
+        }
+    }
+}
+
+struct RealmSite {
+    src: Str
+    toks: Token[]
+    modSym: u32
+    declNameSym: u32
+    tokStart: usize
+}
+
+func realmEmitDiag(inout interner: Interner, inout diags: List<SemaDiag>, site: RealmSite, kind: DiagKind, subjectSym: u32, msg: Str) uses { Alloc.Heap } {
+    diags.push(SemaDiag {
+            msgSym: interner.intern(msg),
+            kind: kind,
+            modSym: site.modSym,
+            subjectSym: subjectSym,
+            tokStart: site.tokStart,
+            tokLen: 0
+        })
+}
+
+func realmSkip(toks: Token[], inout i: usize, stop: usize) {
+    let p = i
+    while p < stop && isTrivia(toks[p].kind) { p += 1 }
+    i = p
+}
+
+func realmRefMessage(inout interner: Interner, word: Str, realm: Str): String uses { Alloc.Heap } {
+    let out = String.new()
+    out.appendBytes("unknown realm or effect `")
+    out.appendBytes(word)
+    out.appendBytes("` in realm `")
+    out.appendBytes(realm)
+    out.appendByte(b'`')
+    return move out
+}
+
+func realmDottedBits(inout interner: Interner, site: RealmSite, inout i: usize, stop: usize, inout diags: List<SemaDiag>): u64 uses { Alloc.Heap } {
+    const dn = readDottedName(site.src, site.toks, i, stop)
+    if !dn.valid { return 0 }
+    const a = interner.resolve(dn.firstSym)
+    const b = if dn.secondSym == 0 {
+        ""
+    } else {
+        interner.resolve(dn.secondSym)
+    }
+    const bits = effectOfParts(a, b).bits
+    if bits == 0 {
+        let eff = String.new()
+        defer { (move eff).free() }
+        eff.appendBytes(a)
+        if dn.secondSym != 0 {
+            eff.appendByte(b'.')
+            eff.appendBytes(b)
+        }
+        const realmName = interner.resolve(site.declNameSym)
+        let msg = realmRefMessage(inout interner, eff.asStr(), realmName)
+        defer { (move msg).free() }
+        realmEmitDiag(inout interner, inout diags, site, .InvalidEffectOrProperty, site.declNameSym, msg.asStr())
+        return 0
+    }
+    return bits
+}
+
+func realmSet(inout interner: Interner, inout diags: List<SemaDiag>, site: RealmSite, inout i: usize, stop: usize): u64 uses { Alloc.Heap } {
+    i += 1
+    let mask: u64 = 0
+    loop {
+        realmSkip(site.toks, inout i, stop)
+        if i >= stop || tokIs(site.src, site.toks, i, "}") {
+            if i < stop { i += 1 }
+            return mask
+        }
+        if !isNameTok(site.toks[i].kind) {
+            i += 1
+            continue
+        }
+        mask = mask | realmDottedBits(inout interner, site, inout i, stop, inout diags)
+        realmSkip(site.toks, inout i, stop)
+        if i < stop && tokIs(site.src, site.toks, i, ",") {
+            i += 1
+            continue
+        }
+        if i < stop && tokIs(site.src, site.toks, i, "}") {
+            i += 1
+            return mask
+        }
+        return mask
+    }
+}
+
+func realmUnary(inout env: RealmEnv, inout interner: Interner, inout diags: List<SemaDiag>, site: RealmSite, inout i: usize, stop: usize, depth: u32): u64 uses { Alloc.Heap } {
+    realmSkip(site.toks, inout i, stop)
+    if i >= stop || depth > 16 { return REALM_BAD }
+    if tokIs(site.src, site.toks, i, "~") {
+        i += 1
+        const inner = realmUnary(inout env, inout interner, inout diags, site, inout i, stop, depth + 1)
+        return if inner == REALM_BAD {
+            REALM_BAD
+        } else {
+            REALM_KNOWN_ALL & ~inner
+        }
+    }
+    if tokIs(site.src, site.toks, i, "(") {
+        i += 1
+        const inner = realmExpr(inout env, inout interner, inout diags, site, inout i, stop, depth + 1)
+        realmSkip(site.toks, inout i, stop)
+        if i < stop && tokIs(site.src, site.toks, i, ")") {
+            i += 1
+            return inner
+        }
+        return REALM_BAD
+    }
+    let allowAt = i
+    if tokIs(site.src, site.toks, i, "allow") {
+        i += 1
+        realmSkip(site.toks, inout i, stop)
+    }
+    if i < stop && tokIs(site.src, site.toks, i, "{") {
+        return realmSet(inout interner, inout diags, site, inout i, stop)
+    }
+    if tokIs(site.src, site.toks, allowAt, "allow") { return REALM_BAD }
+    if !isNameTok(site.toks[i].kind) { return REALM_BAD }
+    const sym = site.toks[i].sym
+    i += 1
+    return realmRef(inout env, inout interner, inout diags, site, sym)
+}
+
+func realmIntersect(inout env: RealmEnv, inout interner: Interner, inout diags: List<SemaDiag>, site: RealmSite, inout i: usize, stop: usize, depth: u32): u64 uses { Alloc.Heap } {
+    let left = realmUnary(inout env, inout interner, inout diags, site, inout i, stop, depth)
+    loop {
+        realmSkip(site.toks, inout i, stop)
+        if i >= stop || !tokIs(site.src, site.toks, i, "&") { break }
+        i += 1
+        const right = realmUnary(inout env, inout interner, inout diags, site, inout i, stop, depth)
+        left = if left == REALM_BAD || right == REALM_BAD {
+            0
+        } else {
+            left & right
+        }
+    }
+    return left
+}
+
+func realmExpr(inout env: RealmEnv, inout interner: Interner, inout diags: List<SemaDiag>, site: RealmSite, inout i: usize, stop: usize, depth: u32): u64 uses { Alloc.Heap } {
+    let left = realmIntersect(inout env, inout interner, inout diags, site, inout i, stop, depth)
+    loop {
+        realmSkip(site.toks, inout i, stop)
+        if i >= stop || !tokIs(site.src, site.toks, i, "|") { break }
+        i += 1
+        const right = realmIntersect(inout env, inout interner, inout diags, site, inout i, stop, depth)
+        left = if left == REALM_BAD || right == REALM_BAD {
+            REALM_BAD
+        } else {
+            left | right
+        }
+    }
+    return left
+}
+
+func realmRef(inout env: RealmEnv, inout interner: Interner, inout diags: List<SemaDiag>, site: RealmSite, sym: u32): u64 uses { Alloc.Heap } {
+    const word = interner.resolve(sym)
+    for ri in 0..env.names.len() {
+        if env.names.asSlice()[ri] == sym {
+            return realmResolve(inout env, inout interner, inout diags, ri.toU32())
+        }
+    }
+    const bits = effectByName(word).bits
+    if bits != 0 { return bits }
+    const realmName = interner.resolve(site.declNameSym)
+    let msg = realmRefMessage(inout interner, word, realmName)
+    defer { (move msg).free() }
+    realmEmitDiag(inout interner, inout diags, site, .UnresolvedImport, site.declNameSym, msg.asStr())
+    return REALM_BAD
+}
+
+func realmResolve(inout env: RealmEnv, inout interner: Interner, inout diags: List<SemaDiag>, ri: u32): u64 uses { Alloc.Heap } {
+    const cached = env.masks.asSlice()[ri.toUsize()]
+    if cached != REALM_BAD { return cached }
+    const nameSym = env.names.asSlice()[ri.toUsize()]
+    const fileIdx = env.files.asSlice()[ri.toUsize()]
+    const site = RealmSite {
+        src: env.srcs.asSlice()[fileIdx.toUsize()],
+        toks: env.tokss.asSlice()[fileIdx.toUsize()],
+        modSym: env.modSyms.asSlice()[ri.toUsize()],
+        declNameSym: nameSym,
+        tokStart: env.tokStarts.asSlice()[ri.toUsize()]
+    }
+    for vi in 0..env.visiting.len() {
+        if env.visiting.asSlice()[vi] == ri {
+            let msg = String.new()
+            defer { (move msg).free() }
+            msg.appendBytes("cyclic realm definition involving `")
+            msg.appendBytes(interner.resolve(nameSym))
+            msg.appendByte(b'`')
+            realmEmitDiag(inout interner, inout diags, site, .CyclicDefinition, nameSym, msg.asStr())
+            return REALM_BAD
+        }
+    }
+    env.visiting.push(ri)
+    let i = env.starts.asSlice()[ri.toUsize()]
+    const stop = env.ends.asSlice()[ri.toUsize()]
+    const mask = realmExpr(inout env, inout interner, inout diags, site, inout i, stop, 0)
+    env.visiting.truncate(env.visiting.len() - 1)
+    const _ = env.masks.set(ri.toUsize(), mask)
+    return mask
+}
+
+// Collects `[export] realm NAME = ...` declarations from CST TypeAliasDecl
+// envelopes; re-emission of the token span stays entirely lossless.
+export func collectRealmDecls(inout env: RealmEnv, src: Str, toks: Token[], nodes: SyntaxNode[], fileIdx: u32, modSym: u32, inout interner: Interner, inout diags: List<SemaDiag>) uses { Alloc.Heap } {
+    while env.srcs.len() <= fileIdx.toUsize() {
+        env.srcs.push("")
+        env.tokss.push([])
+    }
+    const _ = env.srcs.set(fileIdx.toUsize(), src)
+    const _ = env.tokss.set(fileIdx.toUsize(), toks)
+    for ni in 0..nodes.len {
+        const nd = nodes[ni]
+        if nd.kind != NodeKind.TypeAliasDecl || nd.firstTok >= toks.len { continue }
+        const stop = nd.firstTok + nd.tokCount
+        let i = triviaEndAt(toks, nd.firstTok)
+        if i < stop && (tokIs(src, toks, i, "export") || tokIs(src, toks, i, "private") || tokIs(src, toks, i, "internal")) {
+            i = triviaEndAt(toks, i + 1)
+        }
+        if i >= stop || !tokIs(src, toks, i, "realm") { continue }
+        i = triviaEndAt(toks, i + 1)
+        if i >= stop || toks[i].kind != .Ident { continue }
+        const nameSym = toks[i].sym
+        const tokStart = toks[nd.firstTok].start
+        const site = RealmSite { src: src, toks: toks, modSym: modSym, declNameSym: nameSym, tokStart: tokStart }
+        for ri in 0..env.names.len() {
+            if env.names.asSlice()[ri] == nameSym {
+                let msg = String.new()
+                defer { (move msg).free() }
+                msg.appendBytes("duplicate realm `")
+                msg.appendBytes(interner.resolve(nameSym))
+                msg.appendByte(b'`')
+                realmEmitDiag(inout interner, inout diags, site, .InvalidEffectOrProperty, nameSym, msg.asStr())
+                break
+            }
+        }
+        let exprAt = triviaEndAt(toks, i + 1)
+        if exprAt < stop && tokIs(src, toks, exprAt, "=") {
+            exprAt = triviaEndAt(toks, exprAt + 1)
+        }
+        env.names.push(nameSym)
+        env.starts.push(exprAt)
+        env.ends.push(stop)
+        env.tokStarts.push(tokStart)
+        env.masks.push(REALM_BAD)
+        env.files.push(fileIdx)
+        env.modSyms.push(modSym)
+    }
+}
+
+export func resolveRealmDecls(inout env: RealmEnv, inout interner: Interner, inout diags: List<SemaDiag>) uses { Alloc.Heap } {
+    for ri in 0..env.names.len() {
+        env.visiting.truncate(0)
+        const _ = realmResolve(inout env, inout interner, inout diags, ri.toU32())
+    }
+    env.ready = true
+}
+
+// Enforces every `realm NAME` function ceiling against the fail-closed
+// allow-list, using the transitive effect fixpoint (fxInferred) plus declared
+// uses. Violations emit E0274 naming both the effect and the realm.
+export func checkRealmCeilings(inout prog: SemaProgram, inout env: RealmEnv, src: Str, toks: Token[], nodes: SyntaxNode[], modIdx: u32, inout interner: Interner, inout diags: List<SemaDiag>) uses { Alloc.Heap } {
+    if !env.ready || env.names.len() == 0 { return }
+    if prog.fxInferred.len() != prog.items.len() { return }
+    if modIdx.toUsize() >= prog.modules.len() { return }
+    const modSym: u32 = prog.modules.asSlice()[modIdx.toUsize()].modSym
+    for ni in 0..nodes.len {
+        const nd = nodes[ni]
+        if nd.kind != NodeKind.FuncDecl || nd.firstTok >= toks.len { continue }
+        const stop = nd.firstTok + nd.tokCount
+        let i = triviaEndAt(toks, nd.firstTok)
+        if i < stop && (tokIs(src, toks, i, "export") || tokIs(src, toks, i, "private") || tokIs(src, toks, i, "internal")) {
+            i = triviaEndAt(toks, i + 1)
+        }
+        if i >= stop || !tokIs(src, toks, i, "realm") { continue }
+        let rTok = triviaEndAt(toks, i + 1)
+        if rTok >= stop || toks[rTok].kind != .Ident { continue }
+        const realmSym = toks[rTok].sym
+        let allow: u64 = REALM_BAD
+        for ri in 0..env.names.len() {
+            if env.names.asSlice()[ri] == realmSym {
+                allow = env.masks.asSlice()[ri]
+                break
+            }
+        }
+        const tokStart = toks[i].start
+        const site = RealmSite { src: src, toks: toks, modSym: modSym, declNameSym: realmSym, tokStart: tokStart }
+        if allow == REALM_BAD {
+            let msg = String.new()
+            defer { (move msg).free() }
+            msg.appendBytes("unknown realm `")
+            msg.appendBytes(interner.resolve(realmSym))
+            msg.appendByte(b'`')
+            realmEmitDiag(inout interner, inout diags, site, .UnresolvedImport, realmSym, msg.asStr())
+            continue
+        }
+        let itemIdx = NONE_ITEM
+        for ii in 0..prog.items.len() {
+            const it = prog.items.asSlice()[ii]
+            if it.cstNodeId == ni.toU32() && it.modIdx == modIdx && it.kind == HirItemKind.Func {
+                itemIdx = ii.toU32()
+                break
+            }
+        }
+        if itemIdx == NONE_ITEM || itemIdx.toUsize() >= prog.fxInferred.len() { continue }
+        const it = prog.items.asSlice()[itemIdx.toUsize()]
+        let actual = prog.fxInferred.asSlice()[itemIdx.toUsize()]
+        if (it.fxFlags & FXM_FXF_HAS_USES) != 0 {
+            actual = actual | fxUsesEffMask(it.fxUses)
+        }
+        const excess = actual & ~allow
+        if excess == 0 { continue }
+        let msg = String.new()
+        defer { (move msg).free() }
+        msg.appendBytes("realm `")
+        msg.appendBytes(interner.resolve(realmSym))
+        msg.appendBytes("` does not allow effect(s) ")
+        let bit: u64 = 1
+        let first = true
+        for _b in 0..17 {
+            if (excess & bit) != 0 {
+                if !first { msg.appendBytes(", ") }
+                msg.appendBytes(effectNameOfBit(EffectMask.of(bit)))
+                first = false
+            }
+            bit = bit << 1
+        }
+        if first { msg.appendByte(b'?') }
+        msg.appendBytes(" (fail-closed allow-list)")
+        realmEmitDiag(inout interner, inout diags, site, .EffectPropertyForbidden, it.nameSym, msg.asStr())
     }
 }
