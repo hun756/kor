@@ -289,7 +289,7 @@ summary = "BiDi controls are forbidden."
     fn diagnostic_registry_is_exact() {
         let source = include_str!("../../spec/diagnostics/error-registry.toml");
         let registry: RegistryFile = toml::from_str(source).unwrap();
-        assert_eq!(registry.diag.len(), 92);
+        assert_eq!(registry.diag.len(), 95);
         assert!(
             registry
                 .diag
@@ -341,6 +341,19 @@ summary = "BiDi controls are forbidden."
                     .iter()
                     .any(|entry| entry.code == code && entry.name == name),
                 "missing v0.2.4 target-stdlib diagnostic {code} {name}"
+            );
+        }
+        for (code, name) in [
+            ("E0315", "HoldEscapeViolation"),
+            ("E0316", "HoldAsymmetricRelease"),
+            ("E0317", "HoldConditionalOrigin"),
+        ] {
+            assert!(
+                registry
+                    .diag
+                    .iter()
+                    .any(|entry| entry.code == code && entry.name == name),
+                "missing RFC-0017 hold diagnostic {code} {name}"
             );
         }
     }
