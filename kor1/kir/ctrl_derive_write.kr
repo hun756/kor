@@ -10,6 +10,7 @@ import kir.ctx {
     NO_VAL
 }
 import kir.ctx_eval {
+    DEFER_HOLD_NODE,
     arrayElemOf,
     arrayLenOf,
     bindPush,
@@ -21,10 +22,15 @@ import kir.ctx_eval {
     deferKindAt,
     deferCtxChannelAt,
     deferLockHandleAt,
-    deferScopeAt,
+    deferMark,
     deferNodeAt,
+    deferOwnerAt,
+    deferPop,
+    deferScopeAt,
+    deferStartAt,
     enumVariantTag,
     externSigOf,
+    holdFrameReleased,
     scalarOf
 }
 import kir.ctx_types {
@@ -722,6 +728,146 @@ export func emitCtxPush(
     const _rv = callExtern(inout m, inout c, idx, args.asSlice(), sig)
 }
 
+func holdPushFrameBindings(inout c: LCtx, holdId: u32) {
+    if holdId == 0 {
+        return
+    }
+    const idx = (holdId - 1).toUsize()
+    if idx >= c.holds.bindStart.len().toUsize() {
+        return
+    }
+    const st = c.holds.bindStart.asSlice()[idx].toUsize()
+    const cnt = c.holds.bindCount.asSlice()[idx].toUsize()
+    for k in 0..cnt {
+        if st + k < c.holds.bindSym.len().toUsize() && st + k < c.holds.bindSlot.len().toUsize() {
+            const bsym = c.holds.bindSym.asSlice()[st + k]
+            const bslot = c.holds.bindSlot.asSlice()[st + k]
+            bindPush(inout c, bsym, bslot)
+        }
+    }
+}
+
+// Runs the statements in a yield function body after its `yield` statement.
+// Called both from the explicit `release` lowering and from the synthetic
+// defer entry so implicit cleanup shares the same LIFO ordering.
+func holdRunEpilogue(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    holdId: u32,
+    mv: ModView,
+    inout hook: poly<LowerHook>) uses { Alloc.Heap, Env } {
+    if holdId == 0 {
+        return
+    }
+    const idx = (holdId - 1).toUsize()
+    if idx >= c.holds.bodyBlock.len().toUsize() {
+        return
+    }
+    const bodyBlock = c.holds.bodyBlock.asSlice()[idx]
+    const yieldStmt = c.holds.yieldStmt.asSlice()[idx]
+    if bodyBlock == NO_NODE || yieldStmt == NO_NODE {
+        return
+    }
+    const savedItem = c.slots.curItem
+    const savedScope = bindScope(c)
+    const savedOwner = c.holds.ownerOverride
+    c.slots.curItem = c.holds.calleeItem.asSlice()[idx]
+    holdPushFrameBindings(inout c, holdId)
+    c.holds.ownerOverride = holdId
+    const epiMark = deferMark(c)
+    let st = nextSiblingOf(mv.nodes, yieldStmt)
+    while st != NO_NODE {
+        const _ = hook.stmt(
+            inout m,
+            inout c,
+            inout interner,
+            st,
+            NO_TY,
+            false, mv, inout hook)
+        st = nextSiblingOf(mv.nodes, st)
+    }
+    if c.defers.deferCount > epiMark {
+        emitDefers(inout m, inout c, inout interner, epiMark, false, mv, hook)
+        deferPop(inout c, epiMark)
+    }
+    c.holds.ownerOverride = savedOwner
+    bindRestore(inout c, savedScope)
+    c.slots.curItem = savedItem
+}
+
+export func emitDeferAt(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    i: u32,
+    runErr: bool, mv: ModView, inout hook: poly<LowerHook>) uses { Alloc.Heap, Env } {
+    if i >= c.defers.deferCount {
+        return
+    }
+    const kind = deferKindAt(c, i)
+    if kind == 1 && !runErr {
+        return
+    }
+    const dnode = deferNodeAt(c, i)
+    const lockVal = deferLockHandleAt(c, i)
+    if lockVal != NO_VAL {
+        emitSyncMutexCall(inout m, inout c, inout interner, "sys_pal__mutexUnlockRaw", lockVal)
+        return
+    }
+    const scopePtrD = deferScopeAt(c, i)
+    if scopePtrD != NO_VAL {
+        if runErr {
+            callScopeMethod(inout m, inout c, inout interner, deferEndAt(c, i).toU32(), scopePtrD, "cancel")
+        }
+        callScopeMethod(inout m, inout c, inout interner, deferEndAt(c, i).toU32(), scopePtrD, "joinAll")
+        return
+    }
+    const ctxChD = deferCtxChannelAt(c, i)
+    if ctxChD != 0xFFFFFFFF {
+        emitCtxPop(inout m, inout c, inout interner, ctxChD)
+        return
+    }
+    if dnode == DEFER_HOLD_NODE {
+        holdRunEpilogue(inout m, inout c, inout interner, deferStartAt(c, i).toU32(), mv, hook)
+        return
+    }
+    if dnode == NO_NODE {
+        return
+    }
+    let bindScopeD: u32 = 0xFFFFFFFF
+    if kind == 1 {
+        let bindSymE = deferBindAt(c, i)
+        if bindSymE != 0 && c.defers.errTy != NO_TY {
+            ensureErrSlots(inout m, inout c)
+            if c.defers.errVal != NO_SLOT {
+                bindScopeD = bindScope(c)
+                bindPush(inout c, bindSymE, c.defers.errVal)
+            }
+        }
+    }
+    if mv.nodes[dnode.toUsize()].kind == NodeKind.Block {
+        const _ = hook.block(
+            inout m,
+            inout c,
+            inout interner,
+            dnode,
+            NO_TY,
+            false, mv, inout hook)
+    } else {
+        const _ = hook.stmt(
+            inout m,
+            inout c,
+            inout interner,
+            dnode,
+            NO_TY,
+            false, mv, inout hook)
+    }
+    if bindScopeD != 0xFFFFFFFF {
+        bindRestore(inout c, bindScopeD)
+    }
+}
+
 export func emitDefers(
     inout m: KirModule,
     inout c: LCtx,
@@ -731,64 +877,67 @@ export func emitDefers(
     let i = c.defers.deferCount
     while i > fromMark {
         i -= 1
-        const kind = deferKindAt(c, i)
-        if kind == 1 && !runErr {
+        const owner = deferOwnerAt(c, i)
+        if owner != 0 && holdFrameReleased(c, owner) {
             continue
         }
-        const dnode = deferNodeAt(c, i)
-        const lockVal = deferLockHandleAt(c, i)
-        if lockVal != NO_VAL {
-            emitSyncMutexCall(inout m, inout c, inout interner, "sys_pal__mutexUnlockRaw", lockVal)
-            continue
-        }
-        const scopePtrD = deferScopeAt(c, i)
-        if scopePtrD != NO_VAL {
-            if runErr {
-                callScopeMethod(inout m, inout c, inout interner, deferEndAt(c, i).toU32(), scopePtrD, "cancel")
-            }
-            callScopeMethod(inout m, inout c, inout interner, deferEndAt(c, i).toU32(), scopePtrD, "joinAll")
-            continue
-        }
-        const ctxChD = deferCtxChannelAt(c, i)
-        if ctxChD != 0xFFFFFFFF {
-            emitCtxPop(inout m, inout c, inout interner, ctxChD)
-            continue
-        }
-        if dnode == NO_NODE {
-            continue
-        }
-        let bindScopeD: u32 = 0xFFFFFFFF
-        if kind == 1 {
-            let bindSymE = deferBindAt(c, i)
-            if bindSymE != 0 && c.defers.errTy != NO_TY {
-                ensureErrSlots(inout m, inout c)
-                if c.defers.errVal != NO_SLOT {
-                    bindScopeD = bindScope(c)
-                    bindPush(inout c, bindSymE, c.defers.errVal)
-                }
-            }
-        }
-        if mv.nodes[dnode.toUsize()].kind == NodeKind.Block {
-            const _ = hook.block(
-                inout m,
-                inout c,
-                inout interner,
-                dnode,
-                NO_TY,
-                false, mv, inout hook)
-        } else {
+        emitDeferAt(inout m, inout c, inout interner, i, runErr, mv, hook)
+    }
+}
+
+// Explicit `release` runs only the exit phase of one lease: the callee's
+// post-yield statements and the defers registered during its enter phase.
+// Unrelated caller defers stay pending on the shared stack.
+export func emitHoldExit(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    holdId: u32,
+    mv: ModView,
+    inout hook: poly<LowerHook>) uses { Alloc.Heap, Env } {
+    if holdId == 0 || holdId - 1 >= c.holds.hasExit.len().toU32() {
+        return
+    }
+    const idx = (holdId - 1).toUsize()
+    if c.holds.hasExit.asSlice()[idx] == 0 {
+        return
+    }
+    const savedItem = c.slots.curItem
+    const savedScope = bindScope(c)
+    const savedOwner = c.holds.ownerOverride
+    c.slots.curItem = c.holds.calleeItem.asSlice()[idx]
+    holdPushFrameBindings(inout c, holdId)
+    c.holds.ownerOverride = holdId
+    const bodyBlock = c.holds.bodyBlock.asSlice()[idx]
+    const yieldStmt = c.holds.yieldStmt.asSlice()[idx]
+    if bodyBlock != NO_NODE && yieldStmt != NO_NODE {
+        const epiMark = deferMark(c)
+        let st = nextSiblingOf(mv.nodes, yieldStmt)
+        while st != NO_NODE {
             const _ = hook.stmt(
                 inout m,
                 inout c,
                 inout interner,
-                dnode,
+                st,
                 NO_TY,
                 false, mv, inout hook)
+            st = nextSiblingOf(mv.nodes, st)
         }
-        if bindScopeD != 0xFFFFFFFF {
-            bindRestore(inout c, bindScopeD)
+        if c.defers.deferCount > epiMark {
+            emitDefers(inout m, inout c, inout interner, epiMark, false, mv, hook)
+            deferPop(inout c, epiMark)
         }
     }
+    const dStart = c.holds.deferStart.asSlice()[idx]
+    const dEnd = c.holds.deferEnd.asSlice()[idx]
+    let i = dEnd
+    while i > dStart {
+        i -= 1
+        emitDeferAt(inout m, inout c, inout interner, i, false, mv, inout hook)
+    }
+    c.holds.ownerOverride = savedOwner
+    bindRestore(inout c, savedScope)
+    c.slots.curItem = savedItem
 }
 
 // Sprint 46: emits one rt_context__diagEmit / rt_context__dbgEmit extern call

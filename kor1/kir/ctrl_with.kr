@@ -12,6 +12,7 @@ import kir.ctx {
 }
 import kir.ctx_eval {
     SK_AGGREGATE,
+    SK_SCALAR,
     arrayLenOf,
     badE,
     bindAliasSlot,
@@ -20,24 +21,36 @@ import kir.ctx_eval {
     bindRestore,
     bindScope,
     deferPushCtxVal,
+    deferPushHoldEpilogue,
     deferMark,
     deferPop,
     enumCommonCount,
     enumVariantTag
 }
 import kir.ctx_lookup {
+    methodItemOf,
     semaFieldTypeAt,
     placeE,
+    setSlotDecl,
     sliceElemOf,
     slotDeclOf,
     slotP,
+    thisOf,
     u8Of,
     usizeOf,
     valE,
     valueType,
     voidOf
 }
-import kir.ctx_types { fieldTypeAt, isAggregateKir, pointeeOf, typeTagOf }
+import kir.ctx_types {
+    fieldTypeAt,
+    findFuncItem,
+    findTypeItem,
+    i32Of,
+    isAggregateKir,
+    pointeeOf,
+    typeTagOf
+}
 import kir.ctx_meta { withMember }
 import kir.emit { internPtr, valOf }
 import kir.emit_ops { allocKirSlot, coerce, memStore }
@@ -56,12 +69,24 @@ import kir.emit_inst {
     gammaVoid,
     setResults2,
     sliceLen,
-    slicePtr
+    slicePtr,
+    zeroOf
 }
 import kir.emit_str { slotEVal, slotStoreE, stackSlot }
 import kir.mono { NONE_MONO }
-import kir.tymap { enumStructTyOf, structTyOf }
-import kir.tymap_types { ensureMonoFreeFunc }
+import kir.tymap {
+    applySubst,
+    enumStructTyOf,
+    structTyOf,
+    valueTyKir
+}
+import kir.tymap_types {
+    allocVarSlot,
+    declIsAggLike,
+    ensureMonoFreeFunc,
+    paramTyKir,
+    yieldPlaceTy
+}
 import kir.tymap_generics { fillGenericDefaults }
 import kir.tymap_mono { parseTypeArgsFromToks }
 import kir.types {
@@ -70,6 +95,7 @@ import kir.types {
     KTY_SLICE,
     KirModule
 }
+import sema.model { ParamMode }
 import sema.ty {
     TY_NONE,
     TY_UNKNOWN,
@@ -77,14 +103,16 @@ import sema.ty {
     TyKind
 }
 import std.interner { Interner }
-import std.list { List }
+import std.list { List, SmallList }
 import std.str { Str, strEq }
 import syntax.kind { TokKind, NodeKind, NO_NODE }
-import syntax.tree { firstChildOf, nextSiblingOf }
+import syntax.tree { findChildKind, firstChildOf, nextSiblingOf }
 import syntax.parser_core { skipTrivia, tokIs }
-import hir.types { LAYOUT_PACKED }
+import hir.types { FXF_YIELD_DUAL, FXF_YIELD_METHOD, FXF_YIELD_VALUE, HirItemKind, LAYOUT_PACKED }
 import kir.ctrl_binary { applyBinary }
-import kir.ctrl_derive_write { emitCtxPush, emitDefers }
+import kir.ctrl_derive { collectArgsCountedNode }
+import kir.ctrl_call_args { paramSemaTyForCall }
+import kir.ctrl_derive_write { emitCtxPush, emitDefers, emitHoldExit }
 import kir.ctrl_arith { fieldIndexOfStructTy, ownerItemOfStructTy }
 import kir.ctrl_trap {
     fieldNameSym,
@@ -96,7 +124,7 @@ import kir.ctrl_trap {
 import kir.ctrl_lock { lowerPropPhase, stmtIsInoutYieldKir, zeroInitPlace }
 import kir.ctrl_for { needGuard }
 import kir.ctrl_iter { operandHint, runCondition }
-import kir.ctrl_stmt { withChannelOf }
+import kir.ctrl_stmt { lowerVarNode, withChannelOf }
 import kir.lower_hook { LowerHook }
 
 export func lowerWithNode(
@@ -736,4 +764,588 @@ export func variantTagOnly(
         constInt(inout m, inout c, tagTy, variant, 0)
     )
     return placeE(structTy, base, base, structTy, true)
+}
+
+// ----------------------------------------------------------------------
+// RFC-0017 §4 hold / release runtime lowering.
+// A `hold` whose RHS is a direct call to a yield function in the current
+// module is lowered as a two-phase inline lease: statements before the
+// callee's `yield` execute at the hold site, the yielded place(s) bind the
+// hold names as aliases, and the statements after `yield` plus the callee's
+// defers run at `release` (or at scope exit in LIFO order). The enter-phase
+// defers stay on the shared defer stack tagged with the hold's frame id so
+// implicit cleanup interleaves with caller defers in LIFO order, while an
+// explicit `release` emits only the selected lease's exit phase.
+// ----------------------------------------------------------------------
+
+func holdCollectNames(mv: ModView, stmtId: u32, inout out: List<u32>) {
+    const n = mv.nodes[stmtId.toUsize()]
+    const stop = n.firstTok + n.tokCount
+    let i = n.firstTok + 1
+    while i < stop && i < mv.toks.len && !tokIs(mv.src, mv.toks, i, "=") {
+        if mv.toks[i].kind == TokKind.Ident && !tokIs(mv.src, mv.toks, i, "in") && !tokIs(
+            mv.src,
+            mv.toks,
+            i,
+            "inout"
+        ) && !tokIs(mv.src, mv.toks, i, "move") {
+            out.push(mv.toks[i].sym)
+        }
+        i += 1
+    }
+}
+
+func holdInitNode(mv: ModView, stmtId: u32): u32 {
+    let ch = firstChildOf(mv.nodes, stmtId)
+    let last: u32 = NO_NODE
+    while ch != NO_NODE && ch.toUsize() < mv.nodes.len {
+        if mv.nodes[ch.toUsize()].kind != NodeKind.TypeRef {
+            last = ch
+        }
+        ch = nextSiblingOf(mv.nodes, ch)
+    }
+    return last
+}
+
+func holdPeelTry(mv: ModView, exprId: u32): u32 {
+    let cur = exprId
+    let steps: usize = 0
+    while cur != NO_NODE && cur.toUsize() < mv.nodes.len && steps < 16 && mv.nodes[cur.toUsize()].kind == NodeKind.TryExpr {
+        cur = firstChildOf(mv.nodes, cur)
+        steps += 1
+    }
+    return cur
+}
+
+func holdResolveCalleeItem(inout c: LCtx, mv: ModView, calleeId: u32): u32 uses { Alloc.Heap } {
+    if calleeId == NO_NODE || calleeId.toUsize() >= mv.nodes.len {
+        return NO_ITEM
+    }
+    const cn = mv.nodes[calleeId.toUsize()]
+    if cn.kind == NodeKind.IdentExpr {
+        if cn.firstTok >= mv.toks.len {
+            return NO_ITEM
+        }
+        const sym = mv.toks[cn.firstTok].sym
+        if sym == 0 {
+            return NO_ITEM
+        }
+        return findFuncItem(inout c, sym)
+    }
+    if cn.kind == NodeKind.FieldExpr {
+        const baseId = firstChildOf(mv.nodes, calleeId)
+        if baseId == NO_NODE {
+            return NO_ITEM
+        }
+        const member = fieldNameSym(mv, calleeId, baseId)
+        if member == 0 {
+            return NO_ITEM
+        }
+        const owner = peekOwnerItemOf(c, mv, baseId)
+        if owner != NO_ITEM {
+            const hit = methodItemOf(c, owner, member)
+            if hit != NO_ITEM {
+                return hit
+            }
+        }
+        let typeSym: u32 = 0
+        const bk = mv.nodes[baseId.toUsize()].kind
+        if bk == NodeKind.IdentExpr && mv.nodes[baseId.toUsize()].firstTok < mv.toks.len {
+            typeSym = mv.toks[mv.nodes[baseId.toUsize()].firstTok].sym
+        } else if bk == NodeKind.TypeInstExpr {
+            const inner = firstChildOf(mv.nodes, baseId)
+            if inner != NO_NODE && mv.nodes[inner.toUsize()].firstTok < mv.toks.len {
+                typeSym = mv.toks[mv.nodes[inner.toUsize()].firstTok].sym
+            }
+        }
+        if typeSym != 0 {
+            const tItem = findTypeItem(inout c, typeSym)
+            if tItem != NO_ITEM {
+                return methodItemOf(c, tItem, member)
+            }
+        }
+    }
+    return NO_ITEM
+}
+
+func holdFindYieldStmt(mv: ModView, bodyBlock: u32): u32 {
+    if bodyBlock == NO_NODE || bodyBlock.toUsize() >= mv.nodes.len {
+        return NO_NODE
+    }
+    let ch = firstChildOf(mv.nodes, bodyBlock)
+    while ch != NO_NODE && ch.toUsize() < mv.nodes.len {
+        if mv.nodes[ch.toUsize()].kind == NodeKind.YieldStmt {
+            return ch
+        }
+        ch = nextSiblingOf(mv.nodes, ch)
+    }
+    return NO_NODE
+}
+
+func holdItemInlinable(c: LCtx, yItem: u32, mv: ModView): bool {
+    if yItem == NO_ITEM || yItem.toUsize() >= c.module.items.len {
+        return false
+    }
+    const it = c.module.items.asSlice()[yItem.toUsize()]
+    if it.kind != HirItemKind.Func {
+        return false
+    }
+    if (it.fxFlags & FXF_YIELD_METHOD) == 0 {
+        return false
+    }
+    if it.cstNodeId == NO_NODE || it.cstNodeId.toUsize() >= mv.nodes.len {
+        return false
+    }
+    if mv.nodes[it.cstNodeId.toUsize()].kind != NodeKind.FuncDecl {
+        return false
+    }
+    const bodyBlock = findChildKind(mv.nodes, it.cstNodeId, NodeKind.Block)
+    if bodyBlock == NO_NODE {
+        return false
+    }
+    return holdFindYieldStmt(mv, bodyBlock) != NO_NODE
+}
+
+func holdAppendPendingFrame(
+    inout c: LCtx,
+    calleeItem: u32,
+    bodyBlock: u32,
+    yieldStmt: u32,
+    hasExit: u8
+): u32 {
+    const id = c.holds.nextId
+    c.holds.nextId = id + 1
+    c.holds.released.push(0)
+    c.holds.calleeItem.push(calleeItem)
+    c.holds.bodyBlock.push(bodyBlock)
+    c.holds.yieldStmt.push(yieldStmt)
+    c.holds.hasExit.push(hasExit)
+    c.holds.deferStart.push(0)
+    c.holds.deferEnd.push(0)
+    c.holds.epilogueIdx.push(NO_VAL)
+    c.holds.bindStart.push(0)
+    c.holds.bindCount.push(0)
+    return id
+}
+
+export func lowerHoldStmtNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    stmtId: u32,
+    mv: ModView,
+    inout hook: poly<LowerHook>): EVal uses { Alloc.Heap, Env } {
+    let names = List<u32>.new()
+    defer {
+        (move names).free()
+    }
+    holdCollectNames(mv, stmtId, inout names)
+    const initId = holdInitNode(mv, stmtId)
+    if initId == NO_NODE || names.len() == 0 {
+        return lowerVarNode(inout m, inout c, inout interner, stmtId, mv, hook)
+    }
+    const callId = holdPeelTry(mv, initId)
+    let yItem = NO_ITEM
+    let calleeId = NO_NODE
+    let argListId = NO_NODE
+    if callId != NO_NODE && callId.toUsize() < mv.nodes.len && mv.nodes[callId.toUsize()].kind == NodeKind.CallExpr {
+        calleeId = firstChildOf(mv.nodes, callId)
+        if calleeId != NO_NODE {
+            argListId = nextSiblingOf(mv.nodes, calleeId)
+            yItem = holdResolveCalleeItem(inout c, mv, calleeId)
+        }
+    }
+    if yItem == NO_ITEM || !holdItemInlinable(c, yItem, mv) {
+        const res = lowerVarNode(inout m, inout c, inout interner, stmtId, mv, hook)
+        const fallbackId = holdAppendPendingFrame(inout c, NO_ITEM, NO_NODE, NO_NODE, 0)
+        c.holds.active.push(fallbackId)
+        return res
+    }
+    const yItemData = c.module.items.asSlice()[yItem.toUsize()]
+    const funcNode = yItemData.cstNodeId
+    const bodyBlock = findChildKind(mv.nodes, funcNode, NodeKind.Block)
+    const yieldStmt = holdFindYieldStmt(mv, bodyBlock)
+    const callerItem = c.slots.curItem
+    const holdScope = bindScope(c)
+    const savedOwner = c.holds.ownerOverride
+    // Evaluate the receiver in the caller scope before introducing the callee bindings.
+    let recvPtr: u32 = NO_VAL
+    const isMethod = yItemData.ownerItemIdx != NO_ITEM && !yItemData.isStatic
+    if isMethod && mv.nodes[calleeId.toUsize()].kind == NodeKind.FieldExpr {
+        const baseId = firstChildOf(mv.nodes, calleeId)
+        if baseId != NO_NODE {
+            const baseE = hook.expr(
+                inout m,
+                inout c,
+                inout interner,
+                baseId,
+                NO_TY,
+                true, mv, inout hook)
+            if baseE.ty != NO_TY && typeTagOf(m, baseE.ty) == KTY_PTR && baseE.v != NO_VAL {
+                recvPtr = baseE.v
+            } else if baseE.ptr != NO_VAL {
+                recvPtr = baseE.ptr
+            } else {
+                recvPtr = baseE.v
+            }
+        }
+    }
+    let argVals = SmallList<u32, 8>.new()
+    defer {
+        (move argVals).free()
+    }
+    let argTys = SmallList<u32, 8>.new()
+    defer {
+        (move argTys).free()
+    }
+    let argCount: usize = 0
+    collectArgsCountedNode(
+        inout m,
+        inout c,
+        inout interner,
+        yItem,
+        NONE_MONO,
+        argListId,
+        inout argVals,
+        inout argTys,
+        inout argCount, mv, hook)
+    const hid = holdAppendPendingFrame(inout c, yItem, bodyBlock, yieldStmt, 1)
+    c.slots.curItem = yItem
+    // Bind `this` for instance yield methods.
+    if isMethod && recvPtr != NO_VAL {
+        let thisTy = thisOf(c, yItem)
+        if thisTy == NO_TY {
+            const ownerStruct = structTyOf(inout m, inout c, yItemData.ownerItemIdx)
+            thisTy = internPtr(inout m, ownerStruct, yItemData.recvMode != .In)
+        }
+        if thisTy != NO_TY {
+            if valueType(m, recvPtr) != thisTy {
+                const casted = castPtr(inout m, inout c, recvPtr, thisTy)
+                if casted != NO_VAL {
+                    recvPtr = casted
+                }
+            }
+            const selfTy = pointeeOf(m, thisTy)
+            const thisSym = interner.intern("this")
+            const thisSlot = bindAliasSlot(
+                inout c,
+                thisSym,
+                selfTy,
+                thisTy,
+                recvPtr,
+                TY_NONE,
+                SK_AGGREGATE
+            )
+            bindPush(inout c, thisSym, thisSlot)
+        }
+    }
+    // Bind callee parameters from the already-evaluated call arguments.
+    for j in 0..argCount {
+        const prm = c.module.sparams.asSlice()[yItemData.paramStart + j]
+        const ptySema = paramSemaTyForCall(inout c, yItem, NONE_MONO, j)
+        if ptySema == TY_NONE {
+            continue
+        }
+        const ptyKir = paramTyKir(inout m, inout c, ptySema, prm.mode)
+        const valKir = valueTyKir(inout m, inout c, ptySema, 0)
+        const argV = argVals.asSlice()[j]
+        const isAggParam = declIsAggLike(c, ptySema)
+        if prm.mode == ParamMode.Inout || isAggParam {
+            const stored = if isAggParam {
+                pointeeOf(m, valKir)
+            } else {
+                valKir
+            }
+            const kind = if isAggParam || typeTagOf(m, stored) == KTY_ARRAY {
+                SK_AGGREGATE
+            } else {
+                SK_SCALAR
+            }
+            let pVal = argV
+            if ptyKir != NO_TY && valueType(m, pVal) != ptyKir {
+                const castedP = castPtr(inout m, inout c, pVal, ptyKir)
+                if castedP != NO_VAL {
+                    pVal = castedP
+                }
+            }
+            const slotP = bindAliasSlot(
+                inout c,
+                prm.nameSym,
+                stored,
+                ptyKir,
+                pVal,
+                ptySema,
+                kind
+            )
+            bindPush(inout c, prm.nameSym, slotP)
+        } else {
+            const slotV = allocVarSlot(inout m, inout c, prm.nameSym, ptySema)
+            if slotV != NO_SLOT {
+                slotStoreE(inout m, inout c, slotV, valE(valKir, argV))
+                setSlotDecl(inout c, slotV, ptySema)
+                bindPush(inout c, prm.nameSym, slotV)
+            }
+        }
+    }
+    // Execute the callee's enter phase (everything before `yield`).
+    c.holds.ownerOverride = hid
+    const dStart = deferMark(c)
+    let st = firstChildOf(mv.nodes, bodyBlock)
+    while st != NO_NODE && st != yieldStmt {
+        const _ = hook.stmt(
+            inout m,
+            inout c,
+            inout interner,
+            st,
+            NO_TY,
+            false, mv, inout hook)
+        st = nextSiblingOf(mv.nodes, st)
+    }
+    const dEnd = deferMark(c)
+    // Save callee-visible bindings (parameters + enter-phase locals).
+    const bStart = c.holds.bindSym.len().toU32()
+    let bi = holdScope
+    while bi < c.slots.btop {
+        c.holds.bindSym.push(c.slots.bindSym.asSlice()[bi.toUsize()])
+        c.holds.bindSlot.push(c.slots.bindSlot.asSlice()[bi.toUsize()])
+        bi += 1
+    }
+    const bCount = (c.holds.bindSym.len().toU32()) - bStart
+    // Evaluate the yielded expression(s) while the callee bindings are active.
+    let heldPlace = List<u8>.new()
+    defer {
+        (move heldPlace).free()
+    }
+    let heldPtr = List<u32>.new()
+    defer {
+        (move heldPtr).free()
+    }
+    let heldVal = List<u32>.new()
+    defer {
+        (move heldVal).free()
+    }
+    let heldTy = List<u32>.new()
+    defer {
+        (move heldTy).free()
+    }
+    let heldPtrTy = List<u32>.new()
+    defer {
+        (move heldPtrTy).free()
+    }
+    let heldSema = List<TyId>.new()
+    defer {
+        (move heldSema).free()
+    }
+    const yfx = yItemData.fxFlags
+    const retSema = applySubst(inout c, yItemData.retTy)
+    if (yfx & FXF_YIELD_DUAL) != 0 {
+        const yExpr = firstChildOf(mv.nodes, yieldStmt)
+        if yExpr != NO_NODE && mv.nodes[yExpr.toUsize()].kind == NodeKind.TupleExpr {
+            let child = firstChildOf(mv.nodes, yExpr)
+            for i in 0..names.len() {
+                let pVal: u32 = NO_VAL
+                let stTy: u32 = i32Of(c)
+                let ptTy: u32 = NO_TY
+                let sTy: TyId = TY_NONE
+                if child != NO_NODE {
+                    const evY = hook.expr(
+                        inout m,
+                        inout c,
+                        inout interner,
+                        child,
+                        NO_TY,
+                        true, mv, inout hook)
+                    pVal = evY.ptr
+                    if pVal == NO_VAL {
+                        pVal = evY.v
+                    }
+                    child = nextSiblingOf(mv.nodes, child)
+                    sTy = retSema
+                    if retSema != TY_NONE && c.types.pool.get(retSema).kind == TyKind.Tuple && i < c.types.pool.tupleLen(retSema) {
+                        let eTy = c.types.pool.tupleAt(retSema, i)
+                        if eTy != TY_NONE && c.types.pool.get(eTy).kind == TyKind.Option {
+                            eTy = c.types.pool.get(eTy).inner
+                        }
+                        sTy = eTy
+                    }
+                    const vk = if sTy != TY_NONE {
+                        valueTyKir(inout m, inout c, sTy, 0)
+                    } else {
+                        NO_TY
+                    }
+                    if vk != NO_TY {
+                        stTy = vk
+                    }
+                    ptTy = if sTy != TY_NONE {
+                        yieldPlaceTy(inout m, inout c, sTy)
+                    } else {
+                        internPtr(inout m, stTy, true)
+                    }
+                    if pVal != NO_VAL && ptTy != NO_TY && valueType(m, pVal) != ptTy {
+                        const casted1 = castPtr(inout m, inout c, pVal, ptTy)
+                        if casted1 != NO_VAL {
+                            pVal = casted1
+                        }
+                    }
+                }
+                heldPlace.push(1)
+                heldPtr.push(pVal)
+                heldVal.push(NO_VAL)
+                heldTy.push(stTy)
+                heldPtrTy.push(ptTy)
+                heldSema.push(sTy)
+            }
+        } else {
+            for i in 0..names.len() {
+                heldPlace.push(0)
+                heldPtr.push(NO_VAL)
+                heldVal.push(NO_VAL)
+                heldTy.push(i32Of(c))
+                heldPtrTy.push(NO_TY)
+                heldSema.push(TY_NONE)
+            }
+        }
+    } else if (yfx & FXF_YIELD_VALUE) != 0 {
+        const yExpr = firstChildOf(mv.nodes, yieldStmt)
+        let evV = badE()
+        if yExpr != NO_NODE {
+            evV = hook.expr(
+                inout m,
+                inout c,
+                inout interner,
+                yExpr,
+                NO_TY,
+                true, mv, inout hook)
+        }
+        for i in 0..names.len() {
+            heldPlace.push(0)
+            heldPtr.push(NO_VAL)
+            heldVal.push(evV.v)
+            heldTy.push(if evV.ty != NO_TY {
+                    evV.ty
+                } else {
+                    i32Of(c)
+                })
+            heldPtrTy.push(NO_TY)
+            heldSema.push(retSema)
+        }
+    } else {
+        const yExpr = firstChildOf(mv.nodes, yieldStmt)
+        let pVal2: u32 = NO_VAL
+        let stTy2: u32 = i32Of(c)
+        let ptTy2: u32 = NO_TY
+        if yExpr != NO_NODE {
+            const evY2 = hook.expr(
+                inout m,
+                inout c,
+                inout interner,
+                yExpr,
+                NO_TY,
+                true, mv, inout hook)
+            pVal2 = evY2.ptr
+            if pVal2 == NO_VAL {
+                pVal2 = evY2.v
+            }
+            const vk2 = if retSema != TY_NONE {
+                valueTyKir(inout m, inout c, retSema, 0)
+            } else {
+                NO_TY
+            }
+            if vk2 != NO_TY {
+                stTy2 = vk2
+            }
+            ptTy2 = if retSema != TY_NONE {
+                yieldPlaceTy(inout m, inout c, retSema)
+            } else {
+                internPtr(inout m, stTy2, true)
+            }
+            if pVal2 != NO_VAL && ptTy2 != NO_TY && valueType(m, pVal2) != ptTy2 {
+                const casted2 = castPtr(inout m, inout c, pVal2, ptTy2)
+                if casted2 != NO_VAL {
+                    pVal2 = casted2
+                }
+            }
+        }
+        for i in 0..names.len() {
+            heldPlace.push(1)
+            heldPtr.push(pVal2)
+            heldVal.push(NO_VAL)
+            heldTy.push(stTy2)
+            heldPtrTy.push(ptTy2)
+            heldSema.push(retSema)
+        }
+    }
+    // Leave the callee scope and expose the hold names as caller locals.
+    c.holds.ownerOverride = savedOwner
+    bindRestore(inout c, holdScope)
+    c.slots.curItem = callerItem
+    for i in 0..names.len() {
+        const nm = names.asSlice()[i]
+        const ty = heldTy.asSlice()[i]
+        const sema = heldSema.asSlice()[i]
+        if heldPlace.asSlice()[i] != 0 && heldPtr.asSlice()[i] != NO_VAL {
+            const ptTy = heldPtrTy.asSlice()[i]
+            const kind = if isAggregateKir(m, ty) || typeTagOf(m, ty) == KTY_ARRAY {
+                SK_AGGREGATE
+            } else {
+                SK_SCALAR
+            }
+            const slot = bindAliasSlot(
+                inout c,
+                nm,
+                ty,
+                ptTy,
+                heldPtr.asSlice()[i],
+                sema,
+                kind
+            )
+            bindPush(inout c, nm, slot)
+        } else {
+            const slot2 = allocKirSlot(inout m, inout c, nm, ty)
+            if slot2 != NO_SLOT {
+                const vv = if heldVal.asSlice()[i] != NO_VAL {
+                    heldVal.asSlice()[i]
+                } else {
+                    zeroOf(inout m, inout c, ty)
+                }
+                slotStoreE(inout m, inout c, slot2, valE(ty, vv))
+                setSlotDecl(inout c, slot2, sema)
+                bindPush(inout c, nm, slot2)
+            }
+        }
+    }
+    // Register the post-yield statements so implicit cleanup runs them in LIFO order.
+    let epiIdx: u32 = NO_VAL
+    if yieldStmt != NO_NODE && nextSiblingOf(mv.nodes, yieldStmt) != NO_NODE {
+        epiIdx = c.defers.deferCount
+        deferPushHoldEpilogue(inout c, hid)
+    }
+    const fidx = (hid - 1).toUsize()
+    const _ds = c.holds.deferStart.set(fidx, dStart)
+    const _de = c.holds.deferEnd.set(fidx, dEnd)
+    const _ep = c.holds.epilogueIdx.set(fidx, epiIdx)
+    const _bs = c.holds.bindStart.set(fidx, bStart)
+    const _bc = c.holds.bindCount.set(fidx, bCount)
+    c.holds.active.push(hid)
+    return badE()
+}
+
+export func lowerReleaseStmtNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    stmtId: u32,
+    mv: ModView,
+    inout hook: poly<LowerHook>): EVal uses { Alloc.Heap, Env } {
+    if c.holds.active.len() == 0 {
+        return badE()
+    }
+    const id = c.holds.active.asSlice()[c.holds.active.len() - 1]
+    emitHoldExit(inout m, inout c, inout interner, id, mv, hook)
+    const idx = (id - 1).toUsize()
+    if idx < c.holds.released.len() {
+        const _ = c.holds.released.set(idx, 1)
+    }
+    c.holds.active.truncate(c.holds.active.len() - 1)
+    return badE()
 }

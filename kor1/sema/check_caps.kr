@@ -49,7 +49,7 @@ import std.list { List }
 import std.string { String }
 import std.str { Str, StrBuf, strEq }
 import syntax.kind { NO_NODE, NodeKind, SyntaxNode, Token, TokKind }
-import syntax.tree { firstChildOf, nodeEnd }
+import syntax.tree { firstChildOf, nextSiblingOf, nodeEnd }
 import syntax.parser_core { tokIs }
 import sema.check_types { isPinnedDeclSubst }
 
@@ -1845,7 +1845,7 @@ export func checkCapSliceCalls(
 // whether RealmEnv resides in sema.effects.gates or sema.effects.graph.
 
 meta const HOLD_BAD_MASK: u64 = 1 << 63
-meta const HOLD_ALL_MASK: u64 = 0x1FFFF
+meta const HOLD_ALL_MASK: u64 = 0xFFFFF
 
 export class HoldLeaseEnv {
     export funcSyms: List<u32>
@@ -1869,6 +1869,9 @@ class HoldState {
     export bindFrameIds: List<u32>
     export relNames: List<u32>
     export relPos: List<usize>
+    export deferStarts: List<u32>
+    export deferCounts: List<u32>
+    export deferNames: List<u32>
     export nextId: u32
     export static func new(): HoldState uses { Alloc.Heap } {
         return HoldState {
@@ -1880,6 +1883,9 @@ class HoldState {
             bindFrameIds: List<u32>.new(),
             relNames: List<u32>.new(),
             relPos: List<usize>.new(),
+            deferStarts: List<u32>.new(),
+            deferCounts: List<u32>.new(),
+            deferNames: List<u32>.new(),
             nextId: 1
         }
     }
@@ -1895,6 +1901,9 @@ func holdCloneState(src: HoldState): HoldState uses { Alloc.Heap } {
     out.bindFrameIds.appendSlice(src.bindFrameIds.asSlice())
     out.relNames.appendSlice(src.relNames.asSlice())
     out.relPos.appendSlice(src.relPos.asSlice())
+    out.deferStarts.appendSlice(src.deferStarts.asSlice())
+    out.deferCounts.appendSlice(src.deferCounts.asSlice())
+    out.deferNames.appendSlice(src.deferNames.asSlice())
     out.nextId = src.nextId
     return move out
 }
@@ -1908,6 +1917,9 @@ func holdRestoreState(inout dst: HoldState, src: HoldState) uses { Alloc.Heap } 
     dst.bindFrameIds.clear()
     dst.relNames.clear()
     dst.relPos.clear()
+    dst.deferStarts.clear()
+    dst.deferCounts.clear()
+    dst.deferNames.clear()
     dst.frameIds.appendSlice(src.frameIds.asSlice())
     dst.frameRealmSyms.appendSlice(src.frameRealmSyms.asSlice())
     dst.frameMasks.appendSlice(src.frameMasks.asSlice())
@@ -1916,6 +1928,9 @@ func holdRestoreState(inout dst: HoldState, src: HoldState) uses { Alloc.Heap } 
     dst.bindFrameIds.appendSlice(src.bindFrameIds.asSlice())
     dst.relNames.appendSlice(src.relNames.asSlice())
     dst.relPos.appendSlice(src.relPos.asSlice())
+    dst.deferStarts.appendSlice(src.deferStarts.asSlice())
+    dst.deferCounts.appendSlice(src.deferCounts.asSlice())
+    dst.deferNames.appendSlice(src.deferNames.asSlice())
     dst.nextId = src.nextId
 }
 
@@ -2153,6 +2168,30 @@ func holdCheckCalleeEffect(
     }
 }
 
+func holdIsTrivia(k: TokKind): bool => switch k {
+    .Whitespace,
+    .Newline,
+    .LineComment,
+    .DocComment,
+    .BlockComment => true
+    _ => false
+}
+
+func holdOpIsAssign(src: Str, toks: Token[], nodes: SyntaxNode[], lhs: u32, rhs: u32): bool {
+    if lhs == NO_NODE || rhs == NO_NODE { return false }
+    let from = nodes[lhs.toUsize()].firstTok + nodes[lhs.toUsize()].tokCount
+    const to = nodes[rhs.toUsize()].firstTok
+    while from < to && from < toks.len {
+        if !holdIsTrivia(toks[from].kind) {
+            const t = toks[from]
+            const text = src[t.start..t.start + t.len]
+            return strEq(text, "=")
+        }
+        from += 1
+    }
+    return false
+}
+
 func holdScanExprRefs(
     prog: SemaProgram,
     env: HoldLeaseEnv,
@@ -2177,14 +2216,14 @@ func holdScanExprRefs(
             msg.appendBytes("released held binding `")
             msg.appendBytes(interner.resolve(sym))
             msg.appendBytes("` cannot be used")
-            holdEmit(.RegionEscapeViolation, modSym, sym, toks[nd.firstTok].start, toks[nd.firstTok].len.toU32(), msg.asStr(), inout interner, inout diags)
+            holdEmit(.HoldEscapeViolation, modSym, sym, toks[nd.firstTok].start, toks[nd.firstTok].len.toU32(), msg.asStr(), inout interner, inout diags)
         } else if isEscape && holdBindingFrame(state, sym) != 0 {
             let msg = String.new()
             defer { (move msg).free() }
             msg.appendBytes("held binding `")
             msg.appendBytes(interner.resolve(sym))
             msg.appendBytes("` cannot escape its lease scope")
-            holdEmit(.RegionEscapeViolation, modSym, sym, toks[nd.firstTok].start, toks[nd.firstTok].len.toU32(), msg.asStr(), inout interner, inout diags)
+            holdEmit(.HoldEscapeViolation, modSym, sym, toks[nd.firstTok].start, toks[nd.firstTok].len.toU32(), msg.asStr(), inout interner, inout diags)
         }
         return
     }
@@ -2192,11 +2231,74 @@ func holdScanExprRefs(
         const calleeSym = holdExtractCallName(src, toks, nodes, nodeId)
         holdCheckCalleeEffect(prog, state, baseMask, calleeSym, modSym, toks[nd.firstTok].start, toks[nd.firstTok].len.toU32(), inout interner, inout diags)
     }
+    if nd.kind == NodeKind.BinaryExpr {
+        const lhs = firstChildOf(nodes, nodeId)
+        const rhs = nextSiblingOf(nodes, lhs)
+        if lhs != NO_NODE {
+            holdScanExprRefs(prog, env, state, baseMask, src, toks, nodes, lhs, modSym, isEscape, inout interner, inout diags)
+        }
+        if rhs != NO_NODE {
+            const rhsEscape = isEscape || holdOpIsAssign(src, toks, nodes, lhs, rhs)
+            holdScanExprRefs(prog, env, state, baseMask, src, toks, nodes, rhs, modSym, rhsEscape, inout interner, inout diags)
+        }
+        return
+    }
+    if nd.kind == NodeKind.StructLitExpr || nd.kind == NodeKind.ArrayLitExpr {
+        let chS = nd.firstChild
+        while chS != NO_NODE && chS.toUsize() < nodes.len {
+            holdScanExprRefs(prog, env, state, baseMask, src, toks, nodes, chS, modSym, true, inout interner, inout diags)
+            chS = nodes[chS.toUsize()].nextSibling
+        }
+        return
+    }
     let ch = nd.firstChild
     while ch != NO_NODE && ch.toUsize() < nodes.len {
         holdScanExprRefs(prog, env, state, baseMask, src, toks, nodes, ch, modSym, isEscape, inout interner, inout diags)
         ch = nodes[ch.toUsize()].nextSibling
     }
+}
+
+func holdCollectActiveRefs(state: HoldState, toks: Token[], nodes: SyntaxNode[], nodeId: u32, inout out: List<u32>) {
+    if nodeId == NO_NODE || nodeId.toUsize() >= nodes.len { return }
+    const nd = nodes[nodeId.toUsize()]
+    if nd.kind == NodeKind.IdentExpr && nd.firstTok < toks.len && toks[nd.firstTok].kind == TokKind.Ident {
+        const sym = toks[nd.firstTok].sym
+        let active = false
+        for bi in 0..state.bindNames.len() {
+            if state.bindNames.asSlice()[bi] == sym {
+                active = true
+                break
+            }
+        }
+        if active {
+            let seen = false
+            for oi in 0..out.len() {
+                if out.asSlice()[oi] == sym {
+                    seen = true
+                    break
+                }
+            }
+            if !seen { out.push(sym) }
+        }
+    }
+    let ch = nd.firstChild
+    while ch != NO_NODE && ch.toUsize() < nodes.len {
+        holdCollectActiveRefs(state, toks, nodes, ch, inout out)
+        ch = nodes[ch.toUsize()].nextSibling
+    }
+}
+
+func holdPendingDeferCaptures(state: HoldState, sym: u32): bool {
+    for di in 0..state.deferStarts.len() {
+        const st = state.deferStarts.asSlice()[di].toUsize()
+        const cnt = state.deferCounts.asSlice()[di].toUsize()
+        for k in 0..cnt {
+            if st + k < state.deferNames.len() && state.deferNames.asSlice()[st + k] == sym {
+                return true
+            }
+        }
+    }
+    return false
 }
 
 func holdStacksEqual(a: HoldState, b: HoldState): bool {
@@ -2240,7 +2342,7 @@ func holdWalkHoldStmt(
     }
     const calleeSym = holdExtractCallName(src, toks, nodes, exprId)
     if calleeSym == 0 {
-        holdEmit(.UnexpectedToken, modSym, 0, toks[nd.firstTok].start, toks[nd.firstTok].len.toU32(), "hold RHS must be a single direct yield call (optional `try`)", inout interner, inout diags)
+        holdEmit(.HoldConditionalOrigin, modSym, 0, toks[nd.firstTok].start, toks[nd.firstTok].len.toU32(), "hold RHS must be a single direct yield call (optional `try`)", inout interner, inout diags)
     }
     if exprId != NO_NODE {
         holdScanExprRefs(prog, env, state, baseMask, src, toks, nodes, exprId, modSym, false, inout interner, inout diags)
@@ -2344,6 +2446,18 @@ func holdWalkReleaseStmt(
         holdEmit(.ExclusivityViolation, modSym, 0, toks[nd.firstTok].start, toks[nd.firstTok].len.toU32(), "release bindings must match the active hold pattern in order", inout interner, inout diags)
         return
     }
+    for k in 0..topNames.len() {
+        const nm = topNames.asSlice()[k]
+        if holdPendingDeferCaptures(state, nm) {
+            let msg = String.new()
+            defer { (move msg).free() }
+            msg.appendBytes("release of held binding `")
+            msg.appendBytes(interner.resolve(nm))
+            msg.appendBytes("` is blocked by a pending defer that captures it")
+            holdEmit(.HoldEscapeViolation, modSym, nm, toks[nd.firstTok].start, toks[nd.firstTok].len.toU32(), msg.asStr(), inout interner, inout diags)
+            return
+        }
+    }
     state.frameIds.truncate(topIdx - 1)
     state.frameRealmSyms.truncate(topIdx - 1)
     state.frameMasks.truncate(topIdx - 1)
@@ -2380,6 +2494,8 @@ func holdWalkBlock(
     inout diags: List<SemaDiag>
 ): bool uses { Alloc.Heap } {
     if blockId == NO_NODE || blockId.toUsize() >= nodes.len { return false }
+    const deferStartMark = state.deferStarts.len()
+    const deferNameMark = state.deferNames.len()
     let diverges = false
     let ch = nodes[blockId.toUsize()].firstChild
     while ch != NO_NODE && ch.toUsize() < nodes.len {
@@ -2387,6 +2503,9 @@ func holdWalkBlock(
         if d { diverges = true }
         ch = nodes[ch.toUsize()].nextSibling
     }
+    state.deferStarts.truncate(deferStartMark)
+    state.deferCounts.truncate(deferStartMark)
+    state.deferNames.truncate(deferNameMark)
     return diverges
 }
 
@@ -2420,9 +2539,37 @@ func holdWalkStmt(
         holdWalkReleaseStmt(inout state, src, toks, nd, modSym, inout interner, inout diags)
         return false
     }
+    if nd.kind == NodeKind.DeferStmt {
+        let captured = List<u32>.new()
+        let chD = nd.firstChild
+        while chD != NO_NODE && chD.toUsize() < nodes.len {
+            holdCollectActiveRefs(state, toks, nodes, chD, inout captured)
+            chD = nodes[chD.toUsize()].nextSibling
+        }
+        state.deferStarts.push(state.deferNames.len().toU32())
+        state.deferCounts.push(captured.len().toU32())
+        for ci in 0..captured.len() {
+            state.deferNames.push(captured.asSlice()[ci])
+        }
+        holdScanExprRefs(prog, env, state, baseMask, src, toks, nodes, stmtId, modSym, false, inout interner, inout diags)
+        return false
+    }
     if nd.kind == NodeKind.ReturnStmt || nd.kind == NodeKind.ThrowStmt {
         holdScanExprRefs(prog, env, state, baseMask, src, toks, nodes, stmtId, modSym, true, inout interner, inout diags)
         return true
+    }
+    if nd.kind == NodeKind.WhileStmt || nd.kind == NodeKind.ForStmt || nd.kind == NodeKind.LoopExpr {
+        let chL = nd.firstChild
+        while chL != NO_NODE && chL.toUsize() < nodes.len {
+            if nodes[chL.toUsize()].kind == NodeKind.Block {
+                let bodyState = holdCloneState(state)
+                const _ = holdWalkBlock(prog, env, inout bodyState, baseMask, src, toks, nodes, chL, modSym, inout interner, inout diags)
+            } else {
+                holdScanExprRefs(prog, env, state, baseMask, src, toks, nodes, chL, modSym, false, inout interner, inout diags)
+            }
+            chL = nodes[chL.toUsize()].nextSibling
+        }
+        return false
     }
     if nd.kind == NodeKind.IfExpr {
         const condId = nd.firstChild
@@ -2453,7 +2600,7 @@ func holdWalkStmt(
             return false
         }
         if !holdStacksEqual(thenState, elseState) {
-            holdEmit(.AsymmetricLinearBranch, modSym, 0, toks[nd.firstTok].start, toks[nd.firstTok].len.toU32(), "asymmetric hold release across join", inout interner, inout diags)
+            holdEmit(.HoldAsymmetricRelease, modSym, 0, toks[nd.firstTok].start, toks[nd.firstTok].len.toU32(), "asymmetric hold release across join", inout interner, inout diags)
             return false
         }
         holdRestoreState(inout state, thenState)
@@ -2485,7 +2632,7 @@ func holdWalkStmt(
                         firstLive = holdCloneState(armState)
                         hasLive = true
                     } else if !holdStacksEqual(firstLive, armState) {
-                        holdEmit(.AsymmetricLinearBranch, modSym, 0, toks[nd.firstTok].start, toks[nd.firstTok].len.toU32(), "asymmetric hold release across switch join", inout interner, inout diags)
+                        holdEmit(.HoldAsymmetricRelease, modSym, 0, toks[nd.firstTok].start, toks[nd.firstTok].len.toU32(), "asymmetric hold release across switch join", inout interner, inout diags)
                         return false
                     } else {
                         holdMergeReleased(inout firstLive, armState)

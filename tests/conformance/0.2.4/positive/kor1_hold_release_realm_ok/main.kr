@@ -1,0 +1,153 @@
+// #expect_result(42)
+module conformance.kor1_hold_release_realm_ok
+
+export realm Base = allow { Alloc.Heap, Alloc.Frame, Atomic, Fs.Write, Lock, Suspend }
+export realm LockBody = allow { Alloc.Frame, Atomic }
+
+private static mut TRACE: i32 = 0
+
+func atomicTick() uses { Atomic } {}
+func fsTick() uses { Fs.Write } {}
+
+class Cell {
+    v: i32
+
+    init(v: i32) {
+        this.v = v
+    }
+
+    inout func lockA(): yield inout i32 held { realm LockBody } uses { Atomic } {
+        TRACE = TRACE * 10 + 1
+        defer {
+            TRACE = TRACE * 10 + 2
+        }
+        yield inout this.v
+    }
+
+    inout func lockB(): yield inout i32 held { realm LockBody } uses { Atomic } {
+        TRACE = TRACE * 10 + 3
+        defer {
+            TRACE = TRACE * 10 + 4
+        }
+        yield inout this.v
+    }
+}
+
+class Pair {
+    a: i32
+    b: i32
+
+    init(a: i32, b: i32) {
+        this.a = a
+        this.b = b
+    }
+
+    inout func both(): yield(inout i32?, inout i32?) held { realm LockBody } uses { Atomic } {
+        TRACE = TRACE * 10 + 5
+        defer {
+            TRACE = TRACE * 10 + 6
+        }
+        yield(inout this.a, inout this.b)
+    }
+}
+
+// Explicit release: the callee's exit hook runs exactly at `release x`,
+// before subsequent code; the effective realm returns to Base afterwards.
+realm Base
+func runExplicit(): bool uses { Atomic, Fs.Write } {
+    TRACE = 0
+    let cell = Cell(40)
+    hold inout x = cell.lockA()
+    atomicTick()
+    x += 2
+    if x != 42 {
+        return false
+    }
+    release x
+    if TRACE != 12 {
+        return false
+    }
+    TRACE = TRACE * 10 + 3
+    if TRACE != 123 {
+        return false
+    }
+    fsTick()
+    return cell.v == 42
+}
+
+// Implicit LIFO cleanup at the end of the inner block when `release` is omitted.
+func runImplicit(): bool uses { Atomic } {
+    TRACE = 0
+    let cell = Cell(0)
+    {
+        hold inout a = cell.lockA()
+        hold inout z = cell.lockB()
+        TRACE = TRACE * 10 + 5
+    }
+    return TRACE == 13542
+}
+
+// Implicit cleanup on an early `return`.
+func earlyHelper(flag: bool): i32 uses { Atomic } {
+    let cell = Cell(0)
+    hold inout a = cell.lockA()
+    if flag {
+        return 7
+    }
+    return 0
+}
+
+func runEarly(): bool uses { Atomic } {
+    TRACE = 0
+    const r = earlyHelper(true)
+    TRACE = TRACE * 10 + 3
+    return r == 7 && TRACE == 123
+}
+
+// An unrelated `defer` stays pending when `release` runs only the lease's hook.
+func runIsolated(): bool uses { Atomic } {
+    TRACE = 0
+    let cell = Cell(0)
+    hold inout a = cell.lockA()
+    defer {
+        TRACE = TRACE * 10 + 9
+    }
+    release a
+    if TRACE != 12 {
+        return false
+    }
+    TRACE = TRACE * 10 + 3
+    return TRACE == 123
+}
+
+// Dual-yield lease: both yielded places are mutated through the hold aliases
+// and both are cleaned up by the single exit hook at release.
+func runDual(): bool uses { Atomic } {
+    TRACE = 0
+    let pair = Pair(20, 20)
+    hold(inout x, inout y) = pair.both()
+    x += 1
+    y += 1
+    release(x, y)
+    TRACE = TRACE * 10 + 7
+    return TRACE == 567 && pair.a == 21 && pair.b == 21
+}
+
+export func main(): i32 uses { Atomic, Fs.Write } {
+    if !runExplicit() {
+        return 1
+    }
+    if !runImplicit() {
+        return 2
+    }
+    if !runEarly() {
+        return 3
+    }
+    if !runIsolated() {
+        return 4
+    }
+    if !runDual() {
+        return 5
+    }
+    return 42
+}

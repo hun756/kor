@@ -1319,6 +1319,93 @@ export func walkCallNode(
     return callOut
 }
 
+// RFC-0017 §4: `hold [in|inout|move] x = expr` / `hold (inout a, inout b) = expr`.
+// Binds every lease name as a mutable local so the lease body can read and
+// mutate through the alias; tuple bindings unwrap the element payloads.
+export func walkHoldVarNode(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    stmtId: u32,
+    inout hook: poly<ExprWalkHook>): SRes uses { Alloc.Heap } {
+    const node = c.nodes[stmtId.toUsize()]
+    const stop = node.firstTok + node.tokCount
+    let names = List<u32>.new()
+    defer {
+        (move names).free()
+    }
+    let nameToks = List<u32>.new()
+    defer {
+        (move nameToks).free()
+    }
+    let ti = node.firstTok + 1
+    while ti < stop && ti < c.toks.len && !tokIs(c.src, c.toks, ti, "=") {
+        if c.toks[ti].kind == TokKind.Ident && !tokIs(c.src, c.toks, ti, "in") && !tokIs(
+            c.src,
+            c.toks,
+            ti,
+            "inout"
+        ) && !tokIs(c.src, c.toks, ti, "move") {
+            names.push(c.toks[ti].sym)
+            nameToks.push(ti.toU32())
+        }
+        ti += 1
+    }
+    let initId = NO_NODE
+    let co = firstChildOf(c.nodes, stmtId)
+    while co != NO_NODE {
+        if c.nodes[co.toUsize()].kind != NodeKind.TypeRef {
+            initId = co
+        }
+        co = nextSiblingOf(c.nodes, co)
+    }
+    let init = blankE()
+    if initId != NO_NODE {
+        init = hook.walk(inout prog, inout interner, inout c, initId, inout hook)
+        if init.fallible {
+            const atTok = if names.len() > 0 {
+                nameToks.asSlice()[0].toUsize()
+            } else {
+                node.firstTok
+            }
+            const subj = if names.len() > 0 {
+                names.asSlice()[0]
+            } else {
+                0
+            }
+            emitTok(inout c, .UnhandledErrorCall, subj, atTok)
+        }
+    }
+    for i in 0..names.len() {
+        let bty = init.ty
+        if names.len() > 1 {
+            if kindOf(c, init.ty) == TyKind.Tuple && appArgCount(c, init.ty) == names.len() {
+                bty = appArgAt(c, init.ty, i)
+                if kindOf(c, bty) == TyKind.Option {
+                    bty = poolGet(c, bty).inner
+                }
+            } else {
+                bty = TY_UNKNOWN
+            }
+        }
+        if bty == TY_NONE {
+            bty = TY_UNKNOWN
+        }
+        const tokIdx = if i < nameToks.len() {
+            nameToks.asSlice()[i].toUsize()
+        } else {
+            node.firstTok
+        }
+        const byteAt = if tokIdx < c.toks.len {
+            c.toks[tokIdx].start
+        } else {
+            0
+        }
+        bindLocal(inout c, names.asSlice()[i], bty, true, .Local, byteAt)
+    }
+    return noDiv()
+}
+
 export func walkVarNode(
     inout prog: SemaProgram,
     inout interner: Interner,
