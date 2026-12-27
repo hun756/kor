@@ -21,20 +21,11 @@ import std.list { List }
 // generation reaches `SLOT_GEN_MAX` are permanently retired to
 // guarantee zero ABA.
 //
-// Known kor1 compiler gaps tracked for follow-up:
-// - Generic error payloads `! SlotInsertFail<T>` fail to parse in
-//   `kor1/syntax/parser_types.kr:151-152` (`skipDottedPath` does
-//   not skip `<T>` generic arguments after `!`).
-// - Generic operator / `@reject` matching uses exact `TyId`
-//   equality in `kor1/sema/body_base.kr:155-190` and
-//   `kor1/kir/ctrl_binary.kr:226-240, 307-325` (`a == b` on
-//   `SlotKey<Tag>` does not dispatch to the generic operator and
-//   `@reject` falls back to generic E0201 without custom text).
-// - `yield in T?` fails with E0335 (`kor1/syntax/expr_patterns.kr:338`,
-//   `kor1/sema/body.kr:1271`, `kor1/sema/body_stmt.kr:933`,
-//   `kor1/kir/tymap_types.kr:653`).
-// - `yield (inout T?, inout T?)` fails to parse (tuple `TypeRef`
-//   does not accept `inout` element mode qualifiers).
+// RFC-0017 leases: `slotMut`/`leaseMut` yield mutable places through
+// `yield inout T`, `leaseRef` yields a read view through `yield in T?`, and
+// `leasePairMut` yields two optional mutable views through
+// `yield (inout T?, inout T?)`. All leases carry the fail-closed
+// `SlotMutRealm` ceiling.
 
 export meta const SLOT_NONE: u32 = 0xFFFFFFFF
 meta const SLOT_FREE_BIT: u32 = 0x80000000
@@ -171,6 +162,64 @@ export class SlotMap<T, Tag = void, A: IAllocator = HeapAlloc> {
         yield inout raw {
             ptrAdd(this.values.bufPtr(), dense)
         }
+    }
+
+    // Read-only optional lease (`yield in T?`): a missing or stale key yields null.
+    export pure func leaseRef(key: SlotKey<Tag>): yield in T? held { realm SlotMutRealm } {
+        let ok = false
+        const dense = this.denseOfRaw(key, inout ok)
+        let out: T?= null
+        if ok {
+            out = raw {
+                ptrRead(ptrAdd(this.values.bufPtr(), dense))
+            }
+        }
+        yield in out
+    }
+
+    // Mutable lease (`yield inout T`): alias of `slotMut` under the RFC-0017
+    // realm, trapping on a missing or stale key.
+    export inout func leaseMut(key: SlotKey<Tag>): yield inout T held { realm SlotMutRealm } {
+        let ok = false
+        const dense = this.denseOfRaw(key, inout ok)
+        if !ok {
+            trapBounds()
+        }
+        yield inout raw {
+            ptrAdd(this.values.bufPtr(), dense)
+        }
+    }
+
+    // Disjoint dual mutable lease (`yield (inout T?, inout T?)`): two live slots
+    // are yielded as optional mutable places; aliasing the same slot traps and
+    // a missing key yields null in that place.
+    export inout func leasePairMut(
+        k1: SlotKey<Tag>,
+        k2: SlotKey<Tag>
+    ): yield(inout T?, inout T?) held { realm SlotMutRealm } {
+        let ok1 = false
+        const d1 = this.denseOfRaw(k1, inout ok1)
+        let ok2 = false
+        const d2 = this.denseOfRaw(k2, inout ok2)
+        if ok1 && ok2 && d1 == d2 {
+            trapBounds()
+        }
+        yield(
+            inout raw {
+                if ok1 {
+                    ptrAdd(this.values.bufPtr(), d1)
+                } else {
+                    ptrNull<T>()
+                }
+            },
+            inout raw {
+                if ok2 {
+                    ptrAdd(this.values.bufPtr(), d2)
+                } else {
+                    ptrNull<T>()
+                }
+            }
+        )
     }
 
     inout func retireOrRecycleSlot(slotIdx: usize) {
