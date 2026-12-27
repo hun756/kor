@@ -1,0 +1,146 @@
+// #expect_result(42)
+module main
+
+import std.alloc { ArenaAlloc }
+import std.arena { Arena }
+import std.slot_map { SlotKey, SlotMap }
+
+export struct EntityTag {}
+export struct MeshTag {}
+
+export class Owned {
+    export v: i32
+    export drops: i32*
+    export init(v: i32, drops: i32*) {
+        this.v = v
+        this.drops = drops
+    }
+    destroy {
+        raw { ptrWrite(this.drops, ptrRead(this.drops) + 1) }
+    }
+}
+
+export func main(): i32 uses { Alloc.Heap, Alloc.Frame } {
+    // 1. Phantom keys + toRawU64 + invalid/isNull
+    const keInv = SlotKey<EntityTag>.invalid()
+    const kmInv = SlotKey<MeshTag>.invalid()
+    if !keInv.isNull() || !kmInv.isNull() {
+        return 1
+    }
+    if keInv.toRawU64() != 0x00000000FFFFFFFF {
+        return 2
+    }
+
+    // 2. ABA-safe clear() test
+    let sm = SlotMap<i32, EntityTag>.new()
+    defer {
+        (move sm).free()
+    }
+    const k1 = sm.insert(10)
+    const k2 = sm.insert(20)
+    if sm.len() != 2 || sm.slotCount() != 2 || !sm.contains(k1) || !sm.contains(k2) {
+        return 3
+    }
+    if k1.toRawU64() == k2.toRawU64() {
+        return 4
+    }
+    sm.clear()
+    if !sm.isEmpty() || sm.len() != 0 || sm.slotCount() != 2 {
+        return 5
+    }
+    if sm.contains(k1) || sm.contains(k2) {
+        return 6
+    }
+    const k3 = sm.insert(30)
+    if !sm.contains(k3) || sm.contains(k1) || sm.contains(k2) {
+        return 7
+    }
+    if k3.eq(k1) || k3.eq(k2) {
+        return 8
+    }
+
+    // 3. denseOf / getCopy / valuesSlice / slotMut
+    const d3 = sm.denseOf(k3)
+    if d3 == null || d3.unwrap() != 0 {
+        return 9
+    }
+    const v3 = sm.getCopy(k3)
+    if v3 == null || v3.unwrap() != 30 {
+        return 10
+    }
+    sm.slotMut(k3) += 12
+    const v3b = sm.getCopy(k3)
+    if v3b == null || v3b.unwrap() != 42 {
+        return 11
+    }
+    if sm.valuesSlice().len() != 1 || sm.valuesSlice()[0] != 42 {
+        return 12
+    }
+
+    // 4. remove(): T? ownership recovery + swap-remove + generation bump
+    let rmSm = SlotMap<i32, MeshTag>.new()
+    defer {
+        (move rmSm).free()
+    }
+    const rk1 = rmSm.insert(11)
+    const rk2 = rmSm.insert(22)
+    const rk3 = rmSm.insert(33)
+    const rTaken = rmSm.remove(rk2)
+    if rTaken == null || rTaken.unwrap() != 22 {
+        return 13
+    }
+    if rmSm.len() != 2 || rmSm.contains(rk2) || !rmSm.contains(rk1) || !rmSm.contains(rk3) {
+        return 14
+    }
+    if rmSm.valuesSlice()[0] != 11 || rmSm.valuesSlice()[1] != 33 {
+        return 15
+    }
+    const rk4 = rmSm.insert(44)
+    if rk4.idx != rk2.idx || rk4.gen == rk2.gen || rmSm.contains(rk2) || !rmSm.contains(rk4) {
+        return 16
+    }
+
+    // 5. ABA-safe clear() with Owned values (drop accounting + generation bump)
+    let drops = 0
+    let dp = raw { ptrAddrOf(inout drops) }
+    {
+        let om = SlotMap<Owned, MeshTag>.new()
+        const ok1 = om.insert(Owned(11, dp))
+        const ok2 = om.insert(Owned(22, dp))
+        const ok3 = om.insert(Owned(33, dp))
+        if drops != 0 || om.len() != 3 {
+            return 17 + drops
+        }
+        om.clear()
+        if drops != 3 || om.len() != 0 {
+            return 18 + drops
+        }
+        if om.contains(ok1) || om.contains(ok2) || om.contains(ok3) {
+            return 19
+        }
+        const ok4 = om.insert(Owned(44, dp))
+        if om.contains(ok1) || om.contains(ok2) || om.contains(ok3) || !om.contains(ok4) {
+            return 20
+        }
+    }
+    if drops != 4 {
+        return 21 + drops
+    }
+
+    // 6. Explicit resetAndInvalidateAllKeys()
+    sm.resetAndInvalidateAllKeys()
+    if !sm.isEmpty() || sm.slotCount() != 0 {
+        return 22
+    }
+
+    // 7. Arena-backed SlotMap
+    let arena = Arena.withCapacity(2048)
+    let am = SlotMap<i32, EntityTag, ArenaAlloc>.newIn(ArenaAlloc.from(inout arena))
+    const ak = am.insert(40)
+    am.slotMut(ak) += 2
+    const av = am.getCopy(ak)
+    if av == null || av.unwrap() != 42 {
+        return 23
+    }
+    return 42
+}
