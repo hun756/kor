@@ -191,6 +191,12 @@ pub enum DiagCode {
     UnsatisfiedWhereConstraint,
     /// E0288 (RFC-0004): extend must be defined in the package of the target or the interface
     OrphanExtendViolation,
+    /// E0315 (RFC-0017): A value bound by 'hold' escapes its lease scope, is stored into an aggregate, or is used after 'release'.
+    HoldEscapeViolation,
+    /// E0316 (RFC-0017): Branches that reach the same join release or acquire different sets of 'hold' bindings.
+    HoldAsymmetricRelease,
+    /// E0317 (RFC-0017): The right-hand side of 'hold' must be a single direct yield call, optionally wrapped in 'try'.
+    HoldConditionalOrigin,
 }
 
 #[rustfmt::skip]
@@ -289,6 +295,9 @@ impl DiagCode {
             Self::InvalidIntrinsic => "E0622",
             Self::UnsatisfiedWhereConstraint => "E0623",
             Self::OrphanExtendViolation => "E0288",
+            Self::HoldEscapeViolation => "E0315",
+            Self::HoldAsymmetricRelease => "E0316",
+            Self::HoldConditionalOrigin => "E0317",
         }
     }
 
@@ -386,6 +395,9 @@ impl DiagCode {
             Self::InvalidIntrinsic => "RFC-0007",
             Self::UnsatisfiedWhereConstraint => "RFC-0008",
             Self::OrphanExtendViolation => "RFC-0004",
+            Self::HoldEscapeViolation => "RFC-0017",
+            Self::HoldAsymmetricRelease => "RFC-0017",
+            Self::HoldConditionalOrigin => "RFC-0017",
         }
     }
 
@@ -483,6 +495,9 @@ impl DiagCode {
             Self::InvalidIntrinsic => "@intrinsic name is unknown or malformed, is applied to a non-function, or the declaration form is not an allowed intrinsic.",
             Self::UnsatisfiedWhereConstraint => "A generic instantiation fails a where constraint on its meta or alignment parameters.",
             Self::OrphanExtendViolation => "extend must be defined in the package of the target or the interface",
+            Self::HoldEscapeViolation => "A value bound by 'hold' escapes its lease scope, is stored into an aggregate, or is used after 'release'.",
+            Self::HoldAsymmetricRelease => "Branches that reach the same join release or acquire different sets of 'hold' bindings.",
+            Self::HoldConditionalOrigin => "The right-hand side of 'hold' must be a single direct yield call, optionally wrapped in 'try'.",
         }
     }
 
@@ -580,11 +595,14 @@ impl DiagCode {
             Self::InvalidIntrinsic => Severity::Error,
             Self::UnsatisfiedWhereConstraint => Severity::Error,
             Self::OrphanExtendViolation => Severity::Error,
+            Self::HoldEscapeViolation => Severity::Error,
+            Self::HoldAsymmetricRelease => Severity::Error,
+            Self::HoldConditionalOrigin => Severity::Error,
         }
     }
 
     pub const fn all() -> &'static [Self] {
-        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::CapabilityMismatch, Self::ArrayIndexOutOfBounds, Self::ArrayLengthMismatch, Self::NotIndexable, Self::IncompatibleUnitDimensions, Self::InvalidAffineUnitOp, Self::UnsatisfiedGenericBound, Self::InterfaceMethodMissing, Self::GenericArityMismatch, Self::NonConstantMetaExpr, Self::MetaConstEvalError, Self::ModuleNotFound, Self::SymbolNotExported, Self::CyclicModuleImport, Self::UseAfterMove, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::FieldProjectionViolation, Self::NonExhaustiveSwitch, Self::UnreachableSwitchArm, Self::PatternArityMismatch, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::IsolatedStateEscape, Self::CancelErrWildcardForbidden, Self::MainThreadAffinityBreach, Self::NonSendAcrossFiber, Self::NonShareAcrossThread, Self::MissingAtomicOrdering, Self::UnsupportedAtomicType, Self::InvalidAtomicOrdering, Self::InvalidThreadLocal, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::EscapingLocalSlice, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, Self::AsymmetricLinearBranch, Self::GuardElseMustDiverge, Self::BreakOrContinueOutsideLoop, Self::ExpectedOptionalType, Self::RedundantTry, Self::ControlFlowEscapesDefer, Self::RawOperationRequiresRawContext, Self::InvalidExternSignature, Self::InvalidPointerOp, Self::EffectPropertyForbidden, Self::EmptyUsesForbidden, Self::InvalidEffectOrProperty, Self::WithFamilyCapabilityDenied, Self::DestroyOnValueStruct, Self::RegionEscapeViolation, Self::PublicEffectExpansion, Self::InterfaceNotObjectSafe, Self::PolyInlineCapacityExceeded, Self::ForwardPartialOverride, Self::ForwardWithoutInterface, Self::ForwardSelfMethod, Self::ForwardMoveThis, Self::ClassFieldInValueStruct, Self::RefinementRangeViolation, Self::SealedInterfaceViolation, Self::InvalidIntrinsic, Self::UnsatisfiedWhereConstraint, Self::OrphanExtendViolation, ]
+        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::CapabilityMismatch, Self::ArrayIndexOutOfBounds, Self::ArrayLengthMismatch, Self::NotIndexable, Self::IncompatibleUnitDimensions, Self::InvalidAffineUnitOp, Self::UnsatisfiedGenericBound, Self::InterfaceMethodMissing, Self::GenericArityMismatch, Self::NonConstantMetaExpr, Self::MetaConstEvalError, Self::ModuleNotFound, Self::SymbolNotExported, Self::CyclicModuleImport, Self::UseAfterMove, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::FieldProjectionViolation, Self::NonExhaustiveSwitch, Self::UnreachableSwitchArm, Self::PatternArityMismatch, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::IsolatedStateEscape, Self::CancelErrWildcardForbidden, Self::MainThreadAffinityBreach, Self::NonSendAcrossFiber, Self::NonShareAcrossThread, Self::MissingAtomicOrdering, Self::UnsupportedAtomicType, Self::InvalidAtomicOrdering, Self::InvalidThreadLocal, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::EscapingLocalSlice, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, Self::AsymmetricLinearBranch, Self::GuardElseMustDiverge, Self::BreakOrContinueOutsideLoop, Self::ExpectedOptionalType, Self::RedundantTry, Self::ControlFlowEscapesDefer, Self::RawOperationRequiresRawContext, Self::InvalidExternSignature, Self::InvalidPointerOp, Self::EffectPropertyForbidden, Self::EmptyUsesForbidden, Self::InvalidEffectOrProperty, Self::WithFamilyCapabilityDenied, Self::DestroyOnValueStruct, Self::RegionEscapeViolation, Self::PublicEffectExpansion, Self::InterfaceNotObjectSafe, Self::PolyInlineCapacityExceeded, Self::ForwardPartialOverride, Self::ForwardWithoutInterface, Self::ForwardSelfMethod, Self::ForwardMoveThis, Self::ClassFieldInValueStruct, Self::RefinementRangeViolation, Self::SealedInterfaceViolation, Self::InvalidIntrinsic, Self::UnsatisfiedWhereConstraint, Self::OrphanExtendViolation, Self::HoldEscapeViolation, Self::HoldAsymmetricRelease, Self::HoldConditionalOrigin, ]
     }
 
     pub fn try_from_code(code: &str) -> Option<Self> {
@@ -681,6 +699,9 @@ impl DiagCode {
             "E0622" => Some(Self::InvalidIntrinsic),
             "E0623" => Some(Self::UnsatisfiedWhereConstraint),
             "E0288" => Some(Self::OrphanExtendViolation),
+            "E0315" => Some(Self::HoldEscapeViolation),
+            "E0316" => Some(Self::HoldAsymmetricRelease),
+            "E0317" => Some(Self::HoldConditionalOrigin),
             _ => None,
         }
     }

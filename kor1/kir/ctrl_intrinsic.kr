@@ -26,6 +26,8 @@ import kir.ctx_eval {
     deferPop,
     deferPushLockVal,
     externSigOf,
+    holdRestore,
+    holdSnapshot,
     scalarOf
 }
 import kir.ctx_types {
@@ -167,6 +169,47 @@ import kir.lower_hook { LowerHook }
 // order; the bit value is the shared contract.
 meta const FN_THREAD_LOCAL: u8 = 128
 
+// Syntactic must-diverge test used to decide which branch's hold stack reaches
+// the join point in lowerIfNode. A return/throw block diverges; an if diverges
+// only when both arms do.
+export func holdNodeDiverges(mv: ModView, nodeId: u32): bool {
+    if nodeId == NO_NODE || nodeId.toUsize() >= mv.nodes.len {
+        return false
+    }
+    const nd = mv.nodes[nodeId.toUsize()]
+    if nd.kind == NodeKind.ReturnStmt || nd.kind == NodeKind.ThrowStmt {
+        return true
+    }
+    if nd.kind == NodeKind.ElseBranch {
+        return holdNodeDiverges(mv, firstChildOf(mv.nodes, nodeId))
+    }
+    if nd.kind == NodeKind.Block {
+        let last: u32 = NO_NODE
+        let ch = nd.firstChild
+        while ch != NO_NODE && ch.toUsize() < mv.nodes.len {
+            last = ch
+            ch = mv.nodes[ch.toUsize()].nextSibling
+        }
+        return holdNodeDiverges(mv, last)
+    }
+    if nd.kind == NodeKind.IfExpr {
+        const cond = nd.firstChild
+        if cond == NO_NODE {
+            return false
+        }
+        const th = mv.nodes[cond.toUsize()].nextSibling
+        if th == NO_NODE {
+            return false
+        }
+        const el = mv.nodes[th.toUsize()].nextSibling
+        if el == NO_NODE {
+            return false
+        }
+        return holdNodeDiverges(mv, th) && holdNodeDiverges(mv, el)
+    }
+    return false
+}
+
 export func lowerIfNode(
     inout m: KirModule,
     inout c: LCtx,
@@ -216,6 +259,10 @@ export func lowerIfNode(
     }
     const st0 = c.flow.state
     const scope = bindScope(c)
+    const holdSnap0 = holdSnapshot(c)
+    defer {
+        (move holdSnap0).free()
+    }
     let resTy = NO_TY
     if exprPos {
         resTy = want
@@ -316,6 +363,11 @@ export func lowerIfNode(
     setResults2(inout m, thenReg, thenV, c.flow.state)
     bindRestore(inout c, scope)
     endRegion(inout c)
+    const holdSnapThen = holdSnapshot(c)
+    defer {
+        (move holdSnapThen).free()
+    }
+    holdRestore(inout c, holdSnap0)
     c.flow.state = st0
     const elseReg = beginStateRegion(inout m, inout c)
     emitOwnedFlagInitFalse(inout m, inout c, ownedBeforeThen)
@@ -367,6 +419,15 @@ export func lowerIfNode(
             zeroOf(inout m, inout c, outTy),
             c.flow.state
         )
+    }
+    const holdSnapElse = holdSnapshot(c)
+    defer {
+        (move holdSnapElse).free()
+    }
+    if holdNodeDiverges(mv, thenId) && !holdNodeDiverges(mv, elseId) {
+        holdRestore(inout c, holdSnapElse)
+    } else {
+        holdRestore(inout c, holdSnapThen)
     }
     bindRestore(inout c, scope)
     endRegion(inout c)

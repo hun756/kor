@@ -53,6 +53,9 @@ export meta const DEFER_LOCK_NODE: u32 = 0xFFFFFFFE
 // TaskScope item index (for cancel/joinAll method resolution).
 export meta const DEFER_SCOPE_NODE: u32 = 0xFFFFFFFD
 
+// RFC-0017 §4 hold epilogue entry: start carries the owning hold-frame id.
+export meta const DEFER_HOLD_NODE: u32 = 0xFFFFFFFB
+
 export meta const D_AGGREGATE: u32 = 2
 
 export meta const D_ARRAY: u32 = 5
@@ -495,6 +498,7 @@ export func deferPush(inout c: LCtx, startTok: usize, endTok: usize, kind: u32) 
     listPut(inout c.defers.deferNode, idx, 0xFFFFFFFF)
     listPut(inout c.defers.deferKind, idx, kind)
     listPut(inout c.defers.deferBind, idx, 0)
+    listPut(inout c.defers.deferOwner, idx, c.holds.ownerOverride)
     c.defers.deferCount = idx + 1
 }
 
@@ -505,6 +509,7 @@ export func deferPushCtxVal(inout c: LCtx, channel: u32) uses { Alloc.Heap } {
     listPut(inout c.defers.deferNode, idx, DEFER_CTX_NODE)
     listPut(inout c.defers.deferKind, idx, 0)
     listPut(inout c.defers.deferBind, idx, 0)
+    listPut(inout c.defers.deferOwner, idx, c.holds.ownerOverride)
     c.defers.deferCount = idx + 1
 }
 
@@ -515,6 +520,7 @@ export func deferPushLockVal(inout c: LCtx, handle: u32) uses { Alloc.Heap } {
     listPut(inout c.defers.deferNode, idx, DEFER_LOCK_NODE)
     listPut(inout c.defers.deferKind, idx, 0)
     listPut(inout c.defers.deferBind, idx, 0)
+    listPut(inout c.defers.deferOwner, idx, c.holds.ownerOverride)
     c.defers.deferCount = idx + 1
 }
 
@@ -525,6 +531,7 @@ export func deferPushNode(inout c: LCtx, nodeId: u32, kind: u32) uses { Alloc.He
     listPut(inout c.defers.deferNode, idx, nodeId)
     listPut(inout c.defers.deferKind, idx, kind)
     listPut(inout c.defers.deferBind, idx, 0)
+    listPut(inout c.defers.deferOwner, idx, c.holds.ownerOverride)
     c.defers.deferCount = idx + 1
 }
 
@@ -535,6 +542,7 @@ export func deferPushNodeBind(inout c: LCtx, nodeId: u32, kind: u32, bindSym: u3
     listPut(inout c.defers.deferNode, idx, nodeId)
     listPut(inout c.defers.deferKind, idx, kind)
     listPut(inout c.defers.deferBind, idx, bindSym)
+    listPut(inout c.defers.deferOwner, idx, c.holds.ownerOverride)
     c.defers.deferCount = idx + 1
 }
 
@@ -545,7 +553,76 @@ export func deferPushScopeVal(inout c: LCtx, scopePtr: u32, scopeItem: u32) uses
     listPut(inout c.defers.deferNode, idx, DEFER_SCOPE_NODE)
     listPut(inout c.defers.deferKind, idx, 0)
     listPut(inout c.defers.deferBind, idx, 0)
+    listPut(inout c.defers.deferOwner, idx, c.holds.ownerOverride)
     c.defers.deferCount = idx + 1
+}
+
+export func deferPushHoldEpilogue(inout c: LCtx, holdId: u32) uses { Alloc.Heap } {
+    const idx = c.defers.deferCount
+    listPut(inout c.defers.deferStart, idx, holdId)
+    listPut(inout c.defers.deferEnd, idx, 0)
+    listPut(inout c.defers.deferNode, idx, DEFER_HOLD_NODE)
+    listPut(inout c.defers.deferKind, idx, 0)
+    listPut(inout c.defers.deferBind, idx, 0)
+    listPut(inout c.defers.deferOwner, idx, holdId)
+    c.defers.deferCount = idx + 1
+}
+
+export func deferOwnerAt(c: LCtx, i: u32): u32 {
+    if i.toUsize() >= c.defers.deferOwner.len() {
+        return 0
+    }
+    return c.defers.deferOwner.asSlice()[i.toUsize()]
+}
+
+export func holdFrameReleased(c: LCtx, id: u32): bool {
+    if id == 0 || id - 1 >= c.holds.released.len().toU32() {
+        return false
+    }
+    return c.holds.released.asSlice()[(id - 1).toUsize()] != 0
+}
+
+// Snapshot of the active hold stack plus each active frame's released flag and
+// the current defer owner override. Used around branching statements so each
+// arm starts from the same lease state and a diverging arm cannot leak its
+// release into the join.
+export func holdSnapshot(c: LCtx): List<u32> uses { Alloc.Heap } {
+    let out = List<u32>.withCapacity(c.holds.active.len() * 2 + 2)
+    out.push(c.holds.active.len().toU32())
+    for i in 0..c.holds.active.len() {
+        const id = c.holds.active.asSlice()[i]
+        out.push(id)
+        out.push(if holdFrameReleased(c, id) {
+                1
+            } else {
+                0
+            })
+    }
+    out.push(c.holds.ownerOverride)
+    return move out
+}
+
+export func holdRestore(inout c: LCtx, snap: List<u32>) uses { Alloc.Heap } {
+    if snap.len() == 0 {
+        return
+    }
+    const n = snap.asSlice()[0].toUsize()
+    c.holds.active.clear()
+    for i in 0..n {
+        const at = 1 + i * 2
+        if at + 1 >= snap.len() {
+            break
+        }
+        const id = snap.asSlice()[at]
+        const rel = snap.asSlice()[at + 1]
+        c.holds.active.push(id)
+        if id > 0 && (id - 1).toUsize() < c.holds.released.len() {
+            const _ = c.holds.released.set((id - 1).toUsize(), rel.toU8())
+        }
+    }
+    if snap.len() > 1 + n * 2 {
+        c.holds.ownerOverride = snap.asSlice()[1 + n * 2]
+    }
 }
 
 export func deferScopeAt(c: LCtx, i: u32): u32 {
