@@ -1677,7 +1677,8 @@ fn checks_workspaces_with_kor1_sema() {
     // 178 after v0.2.1 Wave 2: std.io joined via app modules decoupled from sys.rt.
     // 183 after sema.intrinsics and kir.intrinsics joined (+2).
     // 184 after core.text joined via std.text / std.string.
-    assert_eq!(tokens.get(1), Some(&"189"), "{stdout}");
+    // 190 after std.flat_core joined via the Wave-1 FlatMap/FrozenMap upgrade.
+    assert_eq!(tokens.get(1), Some(&"190"), "{stdout}");
     assert!(
         tokens
             .get(2)
