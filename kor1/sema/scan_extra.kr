@@ -20,6 +20,7 @@ import hir.types {
     Visibility
 }
 import sema.ty {
+    TY_ERROR,
     TY_NONE,
     TY_U64,
     TY_UNKNOWN,
@@ -30,6 +31,8 @@ import sema.model {
     ATTR_ITEM_DPS_OP,
     ATTR_ITEM_INTERIOR_MUT,
     ATTR_ITEM_NONE,
+    ATTR_ITEM_OPEN_ERR,
+    ATTR_ITEM_OPEN_USES,
     ATTR_ITEM_REJECT_OP,
     CallSite,
     ModMeta,
@@ -50,6 +53,7 @@ import sema.model {
     isContainerKind
 }
 import sema.diag { DiagKind, SemaDiag }
+import sema.effects { FXF_PURE }
 import std.list { List }
 import std.str { Str, strEq }
 import syntax.kind {
@@ -103,6 +107,7 @@ import sema.scan_attrs {
     scanAliasSpec,
     scanFuncSig,
     registerCapSliceParams,
+    scanOpenClauses,
     scanOperatorAttrs,
     scanProjections,
     profileMaskOf,
@@ -394,6 +399,9 @@ export func ingestModulePre(
         let aliasSpecIdx = NO_SPEC
         let retTy = TY_VOID
         let errTy = TY_NONE
+        let openErrFlag = false
+        let openUsesFlag = false
+        let ifacePure = false
         let aliasTy = TY_VOID
         let layoutKind: u8 = it.layoutKind
         let cacheAligned: bool = it.cacheAligned
@@ -450,6 +458,34 @@ export func ingestModulePre(
                     inout prog,
                     inout genSpan
                 )
+                let paramNames = List<u32>.new()
+                defer {
+                    (move paramNames).free()
+                }
+                for piO in sig.params.start..(sig.params.start + sig.params.count) {
+                    if piO < prog.params.len() {
+                        paramNames.push(prog.params.asSlice()[piO].nameSym)
+                    }
+                }
+                const openInfo = scanOpenClauses(
+                    src,
+                    toks,
+                    it.sigStartTok,
+                    it.sigEndTok,
+                    paramNames.asSlice()
+                )
+                const isIfaceMethod = it.ownerIdx != NONE_ITEM && it.ownerIdx.toUsize() < hirItems.len && hirItems[it.ownerIdx.toUsize()].kind == .Interface
+                if openInfo.openErr {
+                    openErrFlag = true
+                    errTy = TY_ERROR
+                    errSpecIdx = NO_SPEC
+                }
+                if openInfo.openUses {
+                    openUsesFlag = true
+                }
+                if isIfaceMethod && !openInfo.hasUses && !openInfo.openUses {
+                    ifacePure = true
+                }
                 recvMode = sig.recvMode
                 isStatic = sig.isStatic
                 isYieldSig = sig.isYield
@@ -788,6 +824,9 @@ export func ingestModulePre(
                 yieldFxFlags = yieldFxFlags | FXF_YIELD_DUAL
             }
         }
+        if ifacePure {
+            yieldFxFlags = yieldFxFlags | FXF_PURE
+        }
         prog.items.push(SemaItem {
                 modIdx,
                 kind: it.kind,
@@ -850,6 +889,14 @@ export func ingestModulePre(
                         0
                     }) | (if opAttr.isDps {
                         ATTR_ITEM_DPS_OP
+                    } else {
+                        0
+                    }) | (if openErrFlag {
+                        ATTR_ITEM_OPEN_ERR
+                    } else {
+                        0
+                    }) | (if openUsesFlag {
+                        ATTR_ITEM_OPEN_USES
                     } else {
                         0
                     }),

@@ -130,6 +130,83 @@ func isLegacyEffectName(src: Str, toks: Token[], i: usize): bool {
     ) || tokIs(src, toks, i, "MainThread")
 }
 
+// One error-union atom: `_`, a (possibly dotted) error type or slice-method
+// reference (`s.read`, `d`, concrete type), or a parenthesised intersection
+// `(s.read & CancelErr)`. Every token stays in the EffectClause span.
+export func parseErrorAtom(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    inout b: TreeBuilder
+) uses { Alloc.Heap } {
+    skipTrivia(toks, inout pos)
+    if pos >= toks.len {
+        b.errorCount += 1
+        return
+    }
+    if tokIs(src, toks, pos, "(") {
+        pos += 1
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && tokIs(src, toks, pos, ")") {
+            b.errorCount += 1
+            pos += 1
+            return
+        }
+        parseErrorAtom(src, toks, inout pos, inout b)
+        loop {
+            let op = pos
+            skipTrivia(toks, inout op)
+            if op < toks.len && (tokIs(src, toks, op, "&") || tokIs(src, toks, op, "|")) {
+                pos = op + 1
+                parseErrorAtom(src, toks, inout pos, inout b)
+                continue
+            }
+            break
+        }
+        let close = pos
+        skipTrivia(toks, inout close)
+        if close < toks.len && tokIs(src, toks, close, ")") {
+            pos = close + 1
+        } else {
+            b.errorCount += 1
+        }
+        return
+    }
+    if toks[pos].kind != .Ident && toks[pos].kind != .Keyword {
+        b.errorCount += 1
+        return
+    }
+    const atomStart = pos
+    pos += 1
+    if !tokIs(src, toks, atomStart, "_") {
+        skipDottedPath(src, toks, inout pos, true)
+    }
+    let ga = pos
+    skipTrivia(toks, inout ga)
+    if ga < toks.len && tokIs(src, toks, ga, "<") {
+        let depth: i32 = 0
+        pos = ga
+        while pos < toks.len {
+            if tokIs(src, toks, pos, "<") {
+                depth += 1
+            } else if tokIs(src, toks, pos, ">") {
+                depth -= 1
+                if depth == 0 {
+                    pos += 1
+                    break
+                }
+            } else if tokIs(src, toks, pos, ">>") {
+                depth -= 2
+                if depth <= 0 {
+                    pos += 1
+                    break
+                }
+            }
+            pos += 1
+        }
+    }
+}
+
 export func parseEffectList(
     src: Str,
     toks: Token[],
@@ -148,35 +225,8 @@ export func parseEffectList(
         if isLegacyEffectName(src, toks, pos) {
             legacy = true
         }
-        pos += 1
-        skipDottedPath(src, toks, inout pos, true)
-        let ga = pos
-        skipTrivia(toks, inout ga)
-        if ga < toks.len && tokIs(src, toks, ga, "<") {
-            let depth: i32 = 0
-            pos = ga
-            while pos < toks.len {
-                if tokIs(src, toks, pos, "<") {
-                    depth += 1
-                } else if tokIs(src, toks, pos, ">") {
-                    depth -= 1
-                    if depth == 0 {
-                        pos += 1
-                        break
-                    }
-                } else if tokIs(src, toks, pos, ">>") {
-                    depth -= 2
-                    if depth <= 0 {
-                        pos += 1
-                        break
-                    }
-                }
-                pos += 1
-            }
-        }
-    } else {
-        b.errorCount += 1
     }
+    parseErrorAtom(src, toks, inout pos, inout b)
     loop {
         let sep = pos
         skipTrivia(toks, inout sep)
@@ -189,12 +239,11 @@ export func parseEffectList(
         if tokIs(src, toks, sep, "+") || tokIs(src, toks, sep, "-") {
             legacy = true
         }
-        let eff = sep + 1
-        skipTrivia(toks, inout eff)
-        if eff < toks.len && (toks[eff].kind == .Ident || toks[eff].kind == .Keyword) {
-            pos = eff + 1
-            skipDottedPath(src, toks, inout pos, true)
-        } else {
+        pos = sep + 1
+        skipTrivia(toks, inout pos)
+        const beforeAtom = pos
+        parseErrorAtom(src, toks, inout pos, inout b)
+        if pos == beforeAtom {
             break
         }
     }

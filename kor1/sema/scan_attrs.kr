@@ -260,6 +260,126 @@ export func scanParams(
     }
 }
 
+// RFC-0017 §2: open error/effect clauses on a function or interface method
+// signature. `! _` / `! s` / `! s.read` / `! (s.read & CancelErr)` leave the
+// error set open to the concrete implementor; `uses _` leaves effects open.
+export struct OpenClauseInfo {
+    export openErr: bool
+    export openUses: bool
+    export hasErr: bool
+    export hasUses: bool
+}
+
+func clauseIsParam(paramNames: u32[], sym: u32): bool {
+    if sym == 0 {
+        return false
+    }
+    for i in 0..paramNames.len {
+        if paramNames[i] == sym {
+            return true
+        }
+    }
+    return false
+}
+
+export func scanOpenClauses(
+    src: Str,
+    toks: Token[],
+    from: usize,
+    to: usize,
+    paramNames: u32[]
+): OpenClauseInfo {
+    const stop = if to > toks.len {
+        toks.len
+    } else {
+        to
+    }
+    let openErr = false
+    let openUses = false
+    let hasErr = false
+    let hasUses = false
+    let bang: usize = stop
+    let depth: i32 = 0
+    let i = from
+    while i < stop {
+        if tokIs(src, toks, i, "(") || tokIs(src, toks, i, "[") || tokIs(src, toks, i, "<") || tokIs(src, toks, i, "{") {
+            depth += 1
+        } else if tokIs(src, toks, i, ")") || tokIs(src, toks, i, "]") || tokIs(src, toks, i, ">") || tokIs(src, toks, i, "}") {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if depth == 0 && tokIs(src, toks, i, "!") {
+            bang = i
+            break
+        }
+        i += 1
+    }
+    let errStart = stop
+    let errEnd = stop
+    if bang < stop {
+        hasErr = true
+        errStart = nextSig(toks, bang + 1)
+        let edepth: i32 = 0
+        let j = errStart
+        while j < stop {
+            if tokIs(src, toks, j, "(") || tokIs(src, toks, j, "[") || tokIs(src, toks, j, "<") {
+                edepth += 1
+            } else if tokIs(src, toks, j, ")") || tokIs(src, toks, j, "]") || tokIs(src, toks, j, ">") {
+                if edepth > 0 {
+                    edepth -= 1
+                }
+            } else if edepth == 0 && (tokIs(src, toks, j, "uses") || tokIs(src, toks, j, "forbids") || tokIs(src, toks, j, "held") || tokIs(src, toks, j, "where") || tokIs(src, toks, j, "requires") || tokIs(src, toks, j, "ensures") || tokIs(src, toks, j, "{") || tokIs(src, toks, j, "=>") || toks[j].kind == .Newline) {
+                break
+            }
+            j += 1
+        }
+        errEnd = j
+        let k = errStart
+        while k < errEnd {
+            if tokIs(src, toks, k, "_") {
+                openErr = true
+            } else if (toks[k].kind == .Ident || toks[k].kind == .Keyword) && clauseIsParam(paramNames, toks[k].sym) {
+                openErr = true
+            }
+            k += 1
+        }
+    }
+    let usesFrom = if errEnd < stop {
+        errEnd
+    } else if bang < stop {
+        bang + 1
+    } else {
+        from
+    }
+    let udepth: i32 = 0
+    let u = usesFrom
+    while u < stop {
+        if tokIs(src, toks, u, "(") || tokIs(src, toks, u, "[") || tokIs(src, toks, u, "<") || tokIs(src, toks, u, "{") {
+            udepth += 1
+        } else if tokIs(src, toks, u, ")") || tokIs(src, toks, u, "]") || tokIs(src, toks, u, ">") || tokIs(src, toks, u, "}") {
+            if udepth > 0 {
+                udepth -= 1
+            }
+        } else if udepth == 0 && tokIs(src, toks, u, "uses") {
+            hasUses = true
+            const nx = nextSig(toks, u + 1)
+            if nx < stop && tokIs(src, toks, nx, "_") {
+                openUses = true
+            }
+            break
+        } else if udepth == 0 && (tokIs(src, toks, u, "{") || tokIs(src, toks, u, "=>") || toks[u].kind == .Newline) {
+            break
+        }
+        u += 1
+    }
+    return OpenClauseInfo {
+        openErr: openErr,
+        openUses: openUses,
+        hasErr: hasErr,
+        hasUses: hasUses
+    }
+}
+
 // RFC-0017 Phase 2: each `Iface.{m1, ...}` parameter annotation becomes a
 // synthetic generic type parameter bounded by `Iface` in the owning function's
 // generic span. This lets existing generic bound resolution, effect summaries
@@ -310,6 +430,15 @@ export func registerCapSliceParams(
         if paren > 0 && angle == 0 && tokIs(src, toks, i, ":") {
             const tyFrom = nextSig(toks, i + 1)
             const tyTo = typeSpanEnd(src, toks, tyFrom, stop)
+            const tyHead = nextSig(toks, tyFrom)
+            if tyHead < tyTo && tokIs(src, toks, tyHead, "dyn") {
+                i = if tyTo > i {
+                    tyTo
+                } else {
+                    i + 1
+                }
+                continue
+            }
             const slice = scanCapSliceInfo(src, toks, tyFrom, tyTo)
             if slice.found {
                 let ownerCount: usize = 0

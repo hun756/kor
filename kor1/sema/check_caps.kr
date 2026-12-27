@@ -1375,6 +1375,8 @@ export class CapSliceEnv {
     export methodStarts: List<usize>
     export methodCounts: List<usize>
     export methodSyms: List<u32>
+    export funcCstIds: List<u32>
+    export paramSyms: List<u32>
     export ready: bool
     export static func new(): CapSliceEnv uses { Alloc.Heap } {
         return CapSliceEnv {
@@ -1389,6 +1391,8 @@ export class CapSliceEnv {
             methodStarts: List<usize>.new(),
             methodCounts: List<usize>.new(),
             methodSyms: List<u32>.new(),
+            funcCstIds: List<u32>.new(),
+            paramSyms: List<u32>.new(),
             ready: false
         }
     }
@@ -1409,6 +1413,38 @@ func capSliceIsParam(nodes: SyntaxNode[], start: u32): bool {
         depth += 1
     }
     return false
+}
+
+func capSliceParamSym(src: Str, toks: Token[], nodes: SyntaxNode[], start: u32): u32 {
+    let cur = start
+    let depth: u32 = 0
+    while cur != NO_NODE && cur.toUsize() < nodes.len && depth < 32 {
+        const nd = nodes[cur.toUsize()]
+        if nd.kind == .Param || nd.kind == .ClosureParam || nd.kind == .FnParam {
+            const stop = if nd.firstTok + nd.tokCount > toks.len {
+                toks.len
+            } else {
+                nd.firstTok + nd.tokCount
+            }
+            let i = nd.firstTok
+            while i < stop {
+                if tokIs(src, toks, i, ":") {
+                    break
+                }
+                if toks[i].kind == .Ident {
+                    return toks[i].sym
+                }
+                i += 1
+            }
+            return 0
+        }
+        if nd.kind == .FuncDecl || nd.kind == .ExternFuncDecl || nd.kind == .FieldDecl || nd.kind == .TypeAliasDecl || nd.kind == .StructDecl || nd.kind == .ClassDecl || nd.kind == .EnumDecl || nd.kind == .InterfaceDecl {
+            return 0
+        }
+        cur = nd.parent
+        depth += 1
+    }
+    return 0
 }
 
 export func emptyCapSliceEnv(): CapSliceEnv uses { Alloc.Heap } => CapSliceEnv.new()
@@ -1470,6 +1506,8 @@ export func collectCapSlices(
         env.isDyn.push(isDyn)
         env.realmSyms.push(realmSym)
         env.realmTokStarts.push(realmTokStart)
+        env.funcCstIds.push(capSliceEnclosingFunc(nodes, ni.toU32()))
+        env.paramSyms.push(capSliceParamSym(src, toks, nodes, ni.toU32()))
         env.methodStarts.push(env.methodSyms.len())
         env.methodCounts.push(methods.len())
         for mi in 0..methods.len() {
@@ -1698,6 +1736,56 @@ func capSliceEnclosingFunc(nodes: SyntaxNode[], nodeIdx: u32): u32 {
     return NO_NODE
 }
 
+func capSliceLocalKey(
+    src: Str,
+    toks: Token[],
+    nodes: SyntaxNode[],
+    funcId: u32,
+    callTok: usize,
+    recvSym: u32
+): u32 {
+    if funcId == NO_NODE || recvSym == 0 || callTok >= toks.len {
+        return 0
+    }
+    const fnode = nodes[funcId.toUsize()]
+    const fnEnd = fnode.firstTok + fnode.tokCount
+    let bestTok: usize = 0
+    let bestKey: u32 = 0
+    for ni in 0..nodes.len {
+        const nd = nodes[ni]
+        if nd.kind != NodeKind.VarStmt || nd.firstTok < fnode.firstTok || nd.firstTok >= callTok || nd.firstTok >= fnEnd {
+            continue
+        }
+        let ti = nd.firstTok + 1
+        const ndEnd = nd.firstTok + nd.tokCount
+        while ti < ndEnd && ti < toks.len && toks[ti].kind != .Ident {
+            ti += 1
+        }
+        if ti >= ndEnd || ti >= toks.len || toks[ti].sym != recvSym {
+            continue
+        }
+        let ch = firstChildOf(nodes, ni.toU32())
+        while ch != NO_NODE {
+            const cn = nodes[ch.toUsize()]
+            if cn.kind == NodeKind.TypeRef {
+                const stop = if cn.firstTok + cn.tokCount > toks.len {
+                    toks.len
+                } else {
+                    cn.firstTok + cn.tokCount
+                }
+                const sl = scanCapSliceInfo(src, toks, cn.firstTok, stop)
+                if sl.found && nd.firstTok >= bestTok {
+                    bestTok = nd.firstTok
+                    bestKey = sl.key
+                }
+                break
+            }
+            ch = nextSiblingOf(nodes, ch)
+        }
+    }
+    return bestKey
+}
+
 func capSliceCallInfo(
     src: Str,
     toks: Token[],
@@ -1721,9 +1809,8 @@ func capSliceCallInfo(
     }
     let j = from
     while j < dotTok {
-        if toks[j].kind == .Ident || toks[j].kind == .Keyword {
+        if toks[j].kind == .Ident {
             receiverSym = toks[j].sym
-            break
         }
         j += 1
     }
@@ -1813,6 +1900,24 @@ export func checkCapSliceCalls(
             }
             break
         }
+        if key == 0 {
+            for ri in 0..env.keys.len() {
+                if env.funcCstIds.asSlice()[ri] == funcId && env.paramSyms.asSlice()[ri] == receiverSym {
+                    key = env.keys.asSlice()[ri]
+                    break
+                }
+            }
+        }
+        if key == 0 {
+            key = capSliceLocalKey(
+                src,
+                toks,
+                nodes,
+                funcId,
+                nd.firstTok,
+                receiverSym
+            )
+        }
         if key == 0 || capSliceRowOf(env, key) < 0 || capSliceAllows(env, key, memberSym) {
             continue
         }
@@ -1824,7 +1929,7 @@ export func checkCapSliceCalls(
         msg.appendBytes(sliceLabel.asStr())
         msg.appendByte(b'`')
         capSliceEmitMsg(
-            .UnsatisfiedGenericBound,
+            .CapabilitySliceViolation,
             modSym,
             memberSym,
             toks[memberTok].start,
