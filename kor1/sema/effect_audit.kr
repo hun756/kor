@@ -352,6 +352,34 @@ export func checkExplicitGenericBounds(
     }
 }
 
+func substOwnerParamTy(
+    inout prog: SemaProgram,
+    inout c: BCtx,
+    it: SemaItem,
+    pty: TyId,
+    recvTy: TyId
+): TyId uses { Alloc.Heap } {
+    if pty == TY_NONE || pty == TY_UNKNOWN || recvTy == TY_NONE || recvTy == TY_UNKNOWN || it.ownerItemIdx == NO_ITEM {
+        return pty
+    }
+    if kindOf(c, recvTy) != .GenericApp {
+        return pty
+    }
+    const rn = poolGet(c, recvTy)
+    if rn.kind != .GenericApp || rn.data != it.ownerItemIdx {
+        return pty
+    }
+    const cnt = prog.pool.genericArgCount(recvTy)
+    let args = List<TyId>.withCapacity(cnt)
+    defer {
+        (move args).free()
+    }
+    for i in 0..cnt {
+        args.push(prog.pool.genericArgAt(recvTy, i))
+    }
+    return substIfaceTy(inout prog, inout c, pty, args.asSlice())
+}
+
 export func checkCallArg(
     inout prog: SemaProgram,
     inout interner: Interner,
@@ -359,7 +387,8 @@ export func checkCallArg(
     itemIdx: u32,
     argIdx: usize,
     arg: EInfo,
-    at: usize
+    at: usize,
+    recvTy: TyId
 ) uses { Alloc.Heap } {
     if itemIdx == NO_ITEM {
         return
@@ -374,17 +403,18 @@ export func checkCallArg(
         return
     }
     const p = c.params[pidx]
+    const pty = substOwnerParamTy(inout prog, inout c, it, p.tyId, recvTy)
     let polyMiss: bool = false
     let sliceBad: bool = false
-    if kindOf(c, p.tyId) == .Poly && kindOf(c, arg.ty) == .Aggregate {
-        let pIface = poolGet(c, p.tyId).data
+    if kindOf(c, pty) == .Poly && kindOf(c, arg.ty) == .Aggregate {
+        let pIface = poolGet(c, pty).data
         let aIface = poolGet(c, arg.ty).data
         if pIface != NO_ITEM && aIface.toUsize() < c.items.len && !typeImplements(c, aIface, pIface) {
             polyMiss = true
         }
     }
-    if p.mode != .Inout && kindOf(c, p.tyId) == .Aggregate && kindOf(c, arg.ty) == .Aggregate {
-        let eItA = poolGet(c, p.tyId).data
+    if p.mode != .Inout && kindOf(c, pty) == .Aggregate && kindOf(c, arg.ty) == .Aggregate {
+        let eItA = poolGet(c, pty).data
         let aItA = poolGet(c, arg.ty).data
         if eItA != aItA && eItA.toUsize() < c.items.len && aItA.toUsize() < c.items.len {
             let eItmA = c.items[eItA.toUsize()]
@@ -394,7 +424,7 @@ export func checkCallArg(
             }
         }
     }
-    if p.tyId != TY_NONE && !compat(inout prog, c, p.tyId, arg.ty) {
+    if pty != TY_NONE && !compat(inout prog, c, pty, arg.ty) {
         if polyMiss {
             emitTok(inout c, .InterfaceMethodMissing, p.nameSym, at)
         } else {
@@ -403,15 +433,15 @@ export func checkCallArg(
     } else if sliceBad {
         emitTok(inout c, .ImplicitCopyOfMoveOnly, p.nameSym, at)
     }
-    if p.mode == .Inout && kindOf(c, p.tyId) == .Poly && kindOf(c, arg.ty) == .Poly {
-        checkPolyInoutAt(inout prog, inout c, p.tyId, arg.ty, at)
-        checkPolyForbidAt(inout prog, inout interner, inout c, p.tyId, arg.ty, at)
+    if p.mode == .Inout && kindOf(c, pty) == .Poly && kindOf(c, arg.ty) == .Poly {
+        checkPolyInoutAt(inout prog, inout c, pty, arg.ty, at)
+        checkPolyForbidAt(inout prog, inout interner, inout c, pty, arg.ty, at)
     } else {
-        checkPolyForbidAt(inout prog, inout interner, inout c, p.tyId, arg.ty, at)
-        checkPolyCoerceAt(inout prog, inout interner, inout c, p.tyId, arg.ty, at)
+        checkPolyForbidAt(inout prog, inout interner, inout c, pty, arg.ty, at)
+        checkPolyCoerceAt(inout prog, inout interner, inout c, pty, arg.ty, at)
     }
-    checkCapabilityBoundsForParam(inout prog, inout interner, inout c, itemIdx, p.tyId, arg.ty, p.nameSym, at)
-    const pn = poolGet(c, p.tyId)
+    checkCapabilityBoundsForParam(inout prog, inout interner, inout c, itemIdx, pty, arg.ty, p.nameSym, at)
+    const pn = poolGet(c, pty)
     if pn.kind == .TypeParam {
         let boundsI = List<u32>.new()
         defer {
@@ -1049,6 +1079,31 @@ export func substIfaceTy(
         const out = prog.pool.internGenericApp(n.data, subArgs.asSlice())
         refreshPool(inout prog, inout c)
         return out
+    }
+    if n.kind == .Tuple {
+        const tcnt = prog.pool.tupleLen(ty)
+        let subElems = List<TyId>.withCapacity(tcnt)
+        defer {
+            (move subElems).free()
+        }
+        let tchanged = false
+        for ti in 0..tcnt {
+            const origT = prog.pool.tupleAt(ty, ti)
+            const subT = substIfaceTy(inout prog, inout c, origT, args)
+            if subT != origT {
+                tchanged = true
+            }
+            subElems.push(subT)
+        }
+        if !tchanged {
+            return ty
+        }
+        const outT = prog.pool.internTuple(subElems.asSlice())
+        refreshPool(inout prog, inout c)
+        if n.isMut {
+            return prog.pool.markInout(outT)
+        }
+        return outT
     }
     return ty
 }

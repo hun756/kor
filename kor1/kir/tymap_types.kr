@@ -1,6 +1,6 @@
 module kir.tymap_types
 
-import hir.types { FXF_YIELD_METHOD, HirItemKind, LAYOUT_BITFIELD, fnHintsOfClassMods }
+import hir.types { FXF_YIELD_DUAL, FXF_YIELD_METHOD, FXF_YIELD_VALUE, HirItemKind, LAYOUT_BITFIELD, fnHintsOfClassMods }
 import kir.ctx_eval {
     D_AGGREGATE,
     D_ARRAY,
@@ -108,6 +108,7 @@ import std.str { StrBuf }
 import kir.tymap {
     enumStructTyOf,
     applySubst,
+    plainStructTyOf,
     errKirTyOf,
     polyCanonErrKirTy,
     polyCanonErrTyForSema,
@@ -130,6 +131,50 @@ import kir.tymap {
     valueTyKir,
     declData,
     tupleStructTyOf
+}
+
+// KIR pointer type of one yielded mutable place for `payloadSema`.
+export func yieldPlaceTy(inout m: KirModule, inout c: LCtx, payloadSema: TyId): u32 uses { Alloc.Heap } {
+    const inner = valueTyKir(inout m, inout c, payloadSema, 0)
+    if inner == NO_TY {
+        return NO_TY
+    }
+    if pointeeOf(m, inner) != NO_TY {
+        return inner
+    }
+    return internPtr(inout m, inner, true)
+}
+
+// Dual `yield (inout T?, inout T?)` accessors return a struct of nullable
+// place pointers, one per tuple element. The sema tuple remains the public
+// result type of the call.
+export func dualYieldStructTy(inout m: KirModule, inout c: LCtx, retSema: TyId): u32 uses { Alloc.Heap } {
+    if retSema == TY_NONE || retSema.toUsize() >= c.types.pool.nodes.len() || c.types.pool.get(retSema).kind != TyKind.Tuple {
+        return NO_TY
+    }
+    if c.types.pool.tupleLen(retSema) == 0 {
+        return NO_TY
+    }
+    if c.types.pool.get(retSema).isMut {
+        return tupleStructTyOf(inout m, inout c, retSema)
+    }
+    let fields = List<u32>.withCapacity(c.types.pool.tupleLen(retSema))
+    defer {
+        (move fields).free()
+    }
+    for i in 0..c.types.pool.tupleLen(retSema) {
+        const elem = c.types.pool.tupleAt(retSema, i)
+        let payload = elem
+        if elem != TY_NONE && elem.toUsize() < c.types.pool.nodes.len() && c.types.pool.get(elem).kind == TyKind.Option {
+            payload = c.types.pool.get(elem).inner
+        }
+        const ft = yieldPlaceTy(inout m, inout c, payload)
+        if ft == NO_TY {
+            return NO_TY
+        }
+        fields.push(ft)
+    }
+    return plainStructTyOf(inout m, 0, fields)
 }
 
 export func declInner(c: LCtx, id: TyId): TyId {
@@ -650,7 +695,7 @@ export func registerMonoMethod(
     let retTy = NO_TY
     let sretStruct = NO_TY
     let optSret = false
-    if (it.fxFlags & FXF_YIELD_METHOD) != 0 {
+    if (it.fxFlags & FXF_YIELD_METHOD) != 0 && (it.fxFlags & FXF_YIELD_VALUE) == 0 && (it.fxFlags & FXF_YIELD_DUAL) == 0 {
         const inner = valueTyKir(inout m, inout c, subRetSema, 0)
         if inner == NO_TY {
             c.types.activeSubst.clear()
@@ -665,6 +710,17 @@ export func registerMonoMethod(
         } else {
             internPtr(inout m, inner, true)
         }
+    } else if (it.fxFlags & FXF_YIELD_DUAL) != 0 {
+        sretStruct = dualYieldStructTy(inout m, inout c, subRetSema)
+        if sretStruct == NO_TY {
+            c.types.activeSubst.clear()
+            const savSlD = savedSubst.asSlice()
+            for kD in 0..savSlD.len {
+                c.types.activeSubst.push(savSlD[kD])
+            }
+            return NONE_MONO
+        }
+        retTy = voidOf(c)
     } else if shape == RS_SRET {
         const inner = valueTyKir(inout m, inout c, subRetSema, 0)
         sretStruct = pointeeOf(m, inner)

@@ -9,10 +9,13 @@ import hir.types {
     FN_INIT,
     FN_PROP_GET,
     FN_PROP_YIELD,
+    FXF_YIELD_DUAL,
     FXF_YIELD_METHOD,
+    FXF_YIELD_VALUE,
     HirItemKind,
     LAYOUT_BITFIELD
 }
+import kir.ctrl_trap { ensureRetValue }
 import sema.model { ATTR_ITEM_DPS_OP }
 import sema.ty { TY_NONE, TY_VOID }
 import kir.ctx_eval {
@@ -36,6 +39,7 @@ import kir.ctx {
 import kir.ctx_types {
     i32Of,
     isAggregateKir,
+    fieldCountOf,
     fieldDefaultLambdaOf,
     fieldTypeAt,
     lambdaSigOf,
@@ -72,7 +76,8 @@ import kir.emit_inst {
     endRegion,
     optionIsSome,
     optionUnwrap,
-    setResults2
+    setResults2,
+    zeroOf
 }
 import kir.emit_mem { boolNot }
 import kir.emit_flow {
@@ -347,6 +352,26 @@ export func lowerFunctionBodyWithPlan(
     c.slots.curItem = itemIdx
     if nodeIdx < mv.nodes.len && retFlagNeededNode(mv, nodeIdx.toU32()) {
         ensureRetFlag(inout m, inout c)
+    }
+    if itemIdx.toUsize() < c.module.items.len && (c.module.items[itemIdx.toUsize()].fxFlags & FXF_YIELD_VALUE) != 0 {
+        ensureRetFlag(inout m, inout c)
+        ensureRetValue(inout m, inout c)
+        if c.flow.retVal != NO_SLOT {
+            slotStoreE(inout m, inout c, c.flow.retVal, valE(retTy, zeroOf(inout m, inout c, retTy)))
+        }
+    }
+    if itemIdx.toUsize() < c.module.items.len && (c.module.items[itemIdx.toUsize()].fxFlags & FXF_YIELD_DUAL) != 0 && c.flow.sretVal != NO_VAL {
+        const dualSretTy = pointeeOf(m, valueType(m, c.flow.sretVal))
+        if dualSretTy != NO_TY {
+            const fcountD = fieldCountOf(m, dualSretTy)
+            for fiD in 0..fcountD {
+                const ftyD = fieldTypeAt(m, dualSretTy, fiD.toU32())
+                const fptrD = fieldPtr(inout m, inout c, c.flow.sretVal, fiD.toU32(), true)
+                if fptrD != NO_VAL && ftyD != NO_TY {
+                    memStore(inout m, inout c, fptrD, zeroOf(inout m, inout c, ftyD))
+                }
+            }
+        }
     }
     c.init.fnOptSret = optSret
     c.defers.errTy = errTy
@@ -840,7 +865,7 @@ export func lowerOneFunction(
     const lam = c.itemInfo.itemLambda.asSlice()[idx]
     const sretStruct = sretOf(c, itemIdx)
     const thisTy = thisOf(c, itemIdx)
-    const optSret = (it.fxFlags & FXF_YIELD_METHOD) == 0 && returnShape(c, it.retTy) == RS_OPTION_SRET
+    const optSret = ((it.fxFlags & FXF_YIELD_METHOD) == 0 || (it.fxFlags & FXF_YIELD_VALUE) != 0) && returnShape(c, it.retTy) == RS_OPTION_SRET
     lowerFunctionBodyWithPlan(
         inout m,
         inout c,
