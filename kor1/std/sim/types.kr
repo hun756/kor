@@ -1,0 +1,858 @@
+module std.sim.types
+
+import std.alloc {
+    AllocBlock,
+    AllocErr,
+    HeapAlloc,
+    MemLayout,
+    checkedBytes,
+    trapAllocErr
+}
+import std.list { List, dropRange }
+
+// =============================================================================
+// Deterministic simulation core types, clocks, RNG, bounded ring, assertions,
+// and flight-recorder trace ring.
+// =============================================================================
+
+export realm SimStepRealm = allow { Alloc.Frame, Alloc.Heap, Reclaim.Local, Reclaim.Memory, Diag }
+export realm SimCheckRealm = allow {}
+
+export type ProbabilityBps = u16 in 0..=10000
+export type NodeIndex = u8 in 0..=63
+export type AssertId = u16 in 0..=1023
+export type DriftPpm = i32 in -50000..=50000
+
+export meta const MAX_NODES: usize = 64
+export meta const MAX_ASSERTS: usize = 1024
+export meta const BPS_SCALE: u64 = 10000
+export meta const NS_PER_US: u64 = 1000
+export meta const NS_PER_MS: u64 = 1000000
+export meta const NS_PER_SEC: u64 = 1000000000
+export meta const ACTOR_NONE_RAW: u64 = 0xFFFFFFFFFFFFFFFF
+export meta const ASSERT_NONE_ID: u16 = 0xFFFF
+
+export enum SimErr: u8 {
+    None,
+    Overflow,
+    QueueFull,
+    InvalidArg,
+    OutOfBounds,
+    BadSector,
+    CorruptRead,
+    TornWrite,
+    Partitioned,
+    TimedOut,
+    InvariantFailed,
+    AssertFailed,
+    NotSupported
+}
+
+export enum SimOrdering: i8 {
+    Less = -1,
+    Equal = 0,
+    Greater = 1
+}
+
+@inline(.always)
+pure func cmpU64(a: u64, b: u64): SimOrdering {
+    if a < b {
+        return SimOrdering.Less
+    }
+    if a > b {
+        return SimOrdering.Greater
+    }
+    return SimOrdering.Equal
+}
+
+@inline(.always)
+pure func cmpI64(a: i64, b: i64): SimOrdering {
+    if a < b {
+        return SimOrdering.Less
+    }
+    if a > b {
+        return SimOrdering.Greater
+    }
+    return SimOrdering.Equal
+}
+
+// -----------------------------------------------------------------------------
+// Strongly-typed identifiers and time primitives
+// -----------------------------------------------------------------------------
+
+export struct Seed {
+    export value: u64
+
+    @inline(.always)
+    export static func of(value: u64): Seed => Seed { value }
+
+    @inline(.always)
+    export pure func cmp(in other: Seed): SimOrdering => cmpU64(this.value, other.value)
+}
+
+export pure func (in a: Seed) == (in b: Seed): bool => a.value == b.value
+
+@reject("Seed does not support addition; use fork() or splitMix64()")
+export pure func (in a: Seed) + (in b: Seed): Seed
+
+export struct ActorId {
+    export value: u64
+
+    @inline(.always)
+    export static func none(): ActorId => ActorId { value: ACTOR_NONE_RAW }
+
+    @inline(.always)
+    export static func of(value: u64): ActorId => ActorId { value }
+
+    @inline(.always)
+    export pure func isNone(): bool => this.value == ACTOR_NONE_RAW
+
+    @inline(.always)
+    export pure func cmp(in other: ActorId): SimOrdering => cmpU64(this.value, other.value)
+}
+
+export pure func (in a: ActorId) == (in b: ActorId): bool => a.value == b.value
+
+@reject("ActorId does not support addition; identifiers are opaque")
+export pure func (in a: ActorId) + (in b: ActorId): ActorId
+
+export struct NodeId {
+    export index: NodeIndex
+
+    @inline(.always)
+    export static func of(index: NodeIndex): NodeId => NodeId { index }
+
+    @inline(.always)
+    export pure func asUsize(): usize => this.index.toUsize()
+
+    @inline(.always)
+    export pure func cmp(in other: NodeId): SimOrdering => cmpU64(this.index.toU64(), other.index.toU64())
+}
+
+export pure func (in a: NodeId) == (in b: NodeId): bool => a.index == b.index
+
+@reject("NodeId does not support addition; node indices are opaque")
+export pure func (in a: NodeId) + (in b: NodeId): NodeId
+
+export struct SimDuration {
+    export ns: u64
+
+    @inline(.always)
+    export static func zero(): SimDuration => SimDuration { ns: 0 }
+
+    @inline(.always)
+    export static func fromNs(ns: u64): SimDuration => SimDuration { ns }
+
+    @inline(.always)
+    export static func fromUs(us: u64): SimDuration => SimDuration { ns: us * NS_PER_US }
+
+    @inline(.always)
+    export static func fromMs(ms: u64): SimDuration => SimDuration { ns: ms * NS_PER_MS }
+
+    @inline(.always)
+    export static func fromSec(sec: u64): SimDuration => SimDuration { ns: sec * NS_PER_SEC }
+
+    @inline(.always)
+    export pure func cmp(in other: SimDuration): SimOrdering => cmpU64(this.ns, other.ns)
+
+    @inline(.always)
+    export pure func checkedAdd(in other: SimDuration): SimDuration? {
+        const maxU64: u64 = 0xFFFFFFFFFFFFFFFF
+        if this.ns > maxU64 - other.ns {
+            return null
+        }
+        return SimDuration { ns: this.ns + other.ns }
+    }
+
+    @inline(.always)
+    export pure func checkedSub(in other: SimDuration): SimDuration? {
+        if this.ns < other.ns {
+            return null
+        }
+        return SimDuration { ns: this.ns - other.ns }
+    }
+}
+
+export pure func (in a: SimDuration) == (in b: SimDuration): bool => a.ns == b.ns
+
+export pure func (in a: SimDuration) +? (in b: SimDuration): SimDuration?=> a.checkedAdd(in b)
+
+export pure func (in a: SimDuration) -? (in b: SimDuration): SimDuration?=> a.checkedSub(in b)
+
+export struct SimInstant {
+    export ns: u64
+
+    @inline(.always)
+    export static func epoch(): SimInstant => SimInstant { ns: 0 }
+
+    @inline(.always)
+    export static func fromNs(ns: u64): SimInstant => SimInstant { ns }
+
+    @inline(.always)
+    export pure func cmp(in other: SimInstant): SimOrdering => cmpU64(this.ns, other.ns)
+
+    @inline(.always)
+    export pure func checkedAdd(d: SimDuration): SimInstant? {
+        const maxU64: u64 = 0xFFFFFFFFFFFFFFFF
+        if this.ns > maxU64 - d.ns {
+            return null
+        }
+        return SimInstant { ns: this.ns + d.ns }
+    }
+
+    @inline(.always)
+    export pure func checkedSub(d: SimDuration): SimInstant? {
+        if this.ns < d.ns {
+            return null
+        }
+        return SimInstant { ns: this.ns - d.ns }
+    }
+
+    @inline(.always)
+    export pure func elapsedSince(in earlier: SimInstant): SimDuration {
+        if this.ns <= earlier.ns {
+            return SimDuration.zero()
+        }
+        return SimDuration { ns: this.ns - earlier.ns }
+    }
+}
+
+export pure func (in a: SimInstant) == (in b: SimInstant): bool => a.ns == b.ns
+
+export pure func (in a: SimInstant) +? (d: SimDuration): SimInstant?=> a.checkedAdd(d)
+
+export pure func (in a: SimInstant) -? (d: SimDuration): SimInstant?=> a.checkedSub(d)
+
+@reject("SimInstant does not support +; use +? with SimDuration")
+export pure func (in a: SimInstant) + (in b: SimInstant): SimInstant
+
+export struct WallInstant {
+    export ns: i64
+
+    @inline(.always)
+    export static func fromNs(ns: i64): WallInstant => WallInstant { ns }
+
+    @inline(.always)
+    export pure func cmp(in other: WallInstant): SimOrdering => cmpI64(this.ns, other.ns)
+
+    @inline(.always)
+    export pure func checkedAdd(deltaNs: i64): WallInstant? {
+        const maxI64: i64 = 0x7FFFFFFFFFFFFFFF
+        const minI64: i64 = -9223372036854775807 - 1
+        if deltaNs > 0 && this.ns > maxI64 - deltaNs {
+            return null
+        }
+        if deltaNs < 0 && this.ns < minI64 - deltaNs {
+            return null
+        }
+        return WallInstant { ns: this.ns + deltaNs }
+    }
+
+    @inline(.always)
+    export pure func checkedSub(deltaNs: i64): WallInstant? {
+        const maxI64: i64 = 0x7FFFFFFFFFFFFFFF
+        const minI64: i64 = -9223372036854775807 - 1
+        if deltaNs < 0 && this.ns > maxI64 + deltaNs {
+            return null
+        }
+        if deltaNs > 0 && this.ns < minI64 + deltaNs {
+            return null
+        }
+        return WallInstant { ns: this.ns - deltaNs }
+    }
+}
+
+export pure func (in a: WallInstant) == (in b: WallInstant): bool => a.ns == b.ns
+
+export pure func (in a: WallInstant) +? (deltaNs: i64): WallInstant?=> a.checkedAdd(deltaNs)
+
+export pure func (in a: WallInstant) -? (deltaNs: i64): WallInstant?=> a.checkedSub(deltaNs)
+
+@reject("WallInstant does not support +; use +? with a signed nanosecond delta")
+export pure func (in a: WallInstant) + (in b: WallInstant): WallInstant
+
+// -----------------------------------------------------------------------------
+// Per-node clock with monotonic drift and NTP wall-clock jumps
+// -----------------------------------------------------------------------------
+
+export struct NodeClock {
+    export monoOffsetNs: i64
+    export wallOffsetNs: i64
+    export driftPpm: DriftPpm
+    export wallEpochNs: i64
+
+    export static func synced(wallEpochNs: i64 = 1700000000000000000): NodeClock {
+        return NodeClock {
+            monoOffsetNs: 0,
+            wallOffsetNs: 0,
+            driftPpm: 0,
+            wallEpochNs
+        }
+    }
+
+    // Apply signed ppm drift to elapsed virtual nanoseconds without wrapping.
+    @inline(.always)
+    pure func driftedNs(virtNs: u64): i64 {
+        const base: i128 = virtNs as i128
+        const drift: i128 = (base * (this.driftPpm as i128)) / 1000000
+        return (base + drift) as i64
+    }
+
+    export pure func monoAt(virtNs: u64): SimInstant {
+        const adjusted = this.driftedNs(virtNs) + this.monoOffsetNs
+        if adjusted <= 0 {
+            return SimInstant.epoch()
+        }
+        return SimInstant { ns: adjusted as u64 }
+    }
+
+    export pure func wallAt(virtNs: u64): WallInstant {
+        const mono = this.driftedNs(virtNs) + this.monoOffsetNs
+        return WallInstant { ns: this.wallEpochNs + mono + this.wallOffsetNs }
+    }
+
+    export inout func setDrift(ppm: DriftPpm) {
+        this.driftPpm = ppm
+    }
+
+    // Shifts wall clock (e.g., negative delta for backward NTP jump) while
+    // leaving monoAt untouched and strictly monotonic.
+    export inout func jumpWall(deltaNs: i64) {
+        this.wallOffsetNs += deltaNs
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Deterministic hashing & Xoshiro256** PRNG with Lemire unbiased range
+// -----------------------------------------------------------------------------
+
+@inline(.always)
+export pure func rotl64(x: u64, k: u64): u64 {
+    const s = k & 63
+    if s == 0 {
+        return x
+    }
+    return (x << s) | (x >> (64 - s))
+}
+
+@inline(.always)
+export func splitMix64(inout state: u64): u64 {
+    state = state +% 0x9E3779B97F4A7C15
+    let z = state
+    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB
+    return z ^ (z >> 31)
+}
+
+@inline(.always)
+export pure func mixDigest(acc: u64, v: u64): u64 {
+    let h = acc ^ (v +% 0x9E3779B97F4A7C15 +% (acc << 6) +% (acc >> 2))
+    h = (h ^ (h >> 30)) *% 0xBF58476D1CE4E5B9
+    h = (h ^ (h >> 27)) *% 0x94D049BB133111EB
+    return h ^ (h >> 31)
+}
+
+export struct U64Stream {
+    export state: u64
+
+    export static func seeded(seed: Seed): U64Stream => U64Stream { state: seed.value }
+
+    export inout func nextU64(): u64 => splitMix64(inout this.state)
+}
+
+export struct SimRng {
+    export s0: u64
+    export s1: u64
+    export s2: u64
+    export s3: u64
+
+    export static func seeded(seed: Seed): SimRng {
+        let sm = seed.value
+        let a = splitMix64(inout sm)
+        let b = splitMix64(inout sm)
+        let c = splitMix64(inout sm)
+        let d = splitMix64(inout sm)
+        if (a | b | c | d) == 0 {
+            a = 0x9E3779B97F4A7C15
+        }
+        return SimRng { s0: a, s1: b, s2: c, s3: d }
+    }
+
+    export pure func fork(tag: u64): SimRng {
+        let sm = mixDigest(this.s0 ^ this.s2, tag ^ this.s1 ^ rotl64(this.s3, 17))
+        return SimRng.seeded(Seed.of(sm))
+    }
+
+    export inout func nextU64(): u64 {
+        const result = rotl64(this.s1 *% 5, 7) *% 9
+        const t = this.s1 << 17
+        this.s2 = this.s2 ^ this.s0
+        this.s3 = this.s3 ^ this.s1
+        this.s1 = this.s1 ^ this.s2
+        this.s0 = this.s0 ^ this.s3
+        this.s2 = this.s2 ^ t
+        this.s3 = rotl64(this.s3, 45)
+        return result
+    }
+
+    export inout func range(bound: u64): u64 => unbiasedRange(inout this, bound)
+
+    export inout func rangeInclusive(lo: u64, hi: u64): u64 {
+        if hi <= lo {
+            return lo
+        }
+        const maxU64: u64 = 0xFFFFFFFFFFFFFFFF
+        const span = hi - lo
+        if span == maxU64 {
+            return this.nextU64()
+        }
+        return lo + this.range(span + 1)
+    }
+
+    export inout func chance(bps: ProbabilityBps): bool {
+        if bps == 0 {
+            return false
+        }
+        if bps >= 10000 {
+            return true
+        }
+        return this.range(BPS_SCALE) < bps.toU64()
+    }
+
+    export inout func bool(): bool => (this.nextU64() & 1) == 1
+}
+
+// Lemire's nearly-divisionless unbiased range generation in [0, bound).
+export func unbiasedRange(inout rng: SimRng, bound: u64): u64 {
+    if bound <= 1 {
+        return 0
+    }
+    let x = rng.nextU64()
+    let m: u128 = (x as u128) * (bound as u128)
+    let l: u64 = (m & 0xFFFFFFFFFFFFFFFF) as u64
+    if l < bound {
+        const t: u64 = (0 -% bound) % bound
+        while l < t {
+            x = rng.nextU64()
+            m = (x as u128) * (bound as u128)
+            l = (m & 0xFFFFFFFFFFFFFFFF) as u64
+        }
+    }
+    return (m >> 64) as u64
+}
+
+// -----------------------------------------------------------------------------
+// Fixed-capacity power-of-two ring buffer with explicit back-pressure
+// -----------------------------------------------------------------------------
+
+export class BoundedRing<T> {
+    private ptr: T*
+    private head: usize
+    private lenVal: usize
+    private capVal: usize
+    private maskVal: usize
+    private alloc: HeapAlloc
+
+    static func sentinel(): T* => raw { ptrFromAddr<T>(alignOf<T>()) }
+
+    func layoutOf(cap: usize): MemLayout => MemLayout { size: cap * sizeOf<T>(), align: alignOf<T>() }
+
+    export static func tryWithPower(power: u8 in 2..=14): BoundedRing<T> ! AllocErr uses { Alloc.Heap } {
+        const cap: usize = (1 as usize) << power.toUsize()
+        const mask: usize = cap - 1
+        const elemSize = sizeOf<T>()
+        const elemAlign = alignOf<T>()
+        let alloc = HeapAlloc {}
+        if elemSize == 0 {
+            return BoundedRing<T> {
+                ptr: BoundedRing<T>.sentinel(),
+                head: 0,
+                lenVal: 0,
+                capVal: cap,
+                maskVal: mask,
+                alloc
+            }
+        }
+        const layout = try checkedBytes(cap, elemSize, elemAlign)
+        let a = alloc
+        const rawPtr = try a.allocate(layout)
+        const bufPtr = raw { ptrCast<T>(rawPtr) }
+        return BoundedRing<T> {
+            ptr: bufPtr,
+            head: 0,
+            lenVal: 0,
+            capVal: cap,
+            maskVal: mask,
+            alloc
+        }
+    }
+
+    export static func withPower(power: u8 in 2..=14): BoundedRing<T> uses { Alloc.Heap } {
+        return BoundedRing<T>.tryWithPower(power) catch (e) => trapAllocErr(e)
+    }
+
+    @inline(.always)
+    export func len(): usize => this.lenVal
+
+    @inline(.always)
+    export func capacity(): usize => this.capVal
+
+    @inline(.always)
+    export func isFull(): bool => this.lenVal >= this.capVal
+
+    @inline(.always)
+    export func isEmpty(): bool => this.lenVal == 0
+
+    export inout func tryPushBack(val: T): bool {
+        if this.lenVal >= this.capVal {
+            return false
+        }
+        if sizeOf<T>() > 0 {
+            const slot = (this.head + this.lenVal) & this.maskVal
+            raw {
+                ptrWrite(ptrAdd(this.ptr, slot), val)
+            }
+        }
+        this.lenVal += 1
+        return true
+    }
+
+    export inout func popFront(): T? {
+        if this.lenVal == 0 {
+            return null
+        }
+        const slot = this.head
+        this.head = (this.head + 1) & this.maskVal
+        this.lenVal -= 1
+        return raw {
+            ptrRead(ptrAdd(this.ptr, slot))
+        }
+    }
+
+    export inout func clear() {
+        while this.lenVal > 0 {
+            const _ = this.popFront()
+        }
+        this.head = 0
+    }
+
+    destroy uses { Reclaim.Memory } {
+        if needsDrop<T>() && sizeOf<T>() > 0 && this.lenVal > 0 {
+            if this.head + this.lenVal <= this.capVal {
+                dropRange<T>(raw { ptrAdd(this.ptr, this.head) }, this.lenVal)
+            } else {
+                const firstLen = this.capVal - this.head
+                const tailLen = this.lenVal - firstLen
+                dropRange<T>(this.ptr, tailLen)
+                dropRange<T>(raw { ptrAdd(this.ptr, this.head) }, firstLen)
+            }
+        }
+        this.lenVal = 0
+        this.head = 0
+        if sizeOf<T>() > 0 && this.capVal > 0 {
+            this.alloc.deallocate(raw { ptrCast<u8>(this.ptr) }, this.layoutOf(this.capVal))
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Deterministic simulation assertion registry (Always/Never/Sometimes/Reachable)
+// -----------------------------------------------------------------------------
+
+export enum AssertKind: u8 {
+    Always,
+    Never,
+    Sometimes,
+    Reachable
+}
+
+export struct AssertSlot {
+    export id: AssertId
+    export kind: AssertKind
+    export used: bool
+    export hitTrue: u64
+    export hitFalse: u64
+    export firstFailStep: u64
+}
+
+export struct AssertSummary {
+    export total: u32
+    export passed: u32
+    export failed: u32
+    export firstFailureId: u16
+    export firstFailureStep: u64
+}
+
+export class AssertRegistry {
+    private slots: List<AssertSlot>
+    private firstFailIdVal: u16
+    private firstFailStepVal: u64
+    private hasHardFailVal: bool
+
+    export static func new(): AssertRegistry uses { Alloc.Heap } {
+        let slots = List<AssertSlot>.withCapacity(MAX_ASSERTS)
+        for i in 0..MAX_ASSERTS {
+            slots.push(AssertSlot {
+                    id: i.toU16(),
+                    kind: AssertKind.Always,
+                    used: false,
+                    hitTrue: 0,
+                    hitFalse: 0,
+                    firstFailStep: ACTOR_NONE_RAW
+                })
+        }
+        return AssertRegistry {
+            slots,
+            firstFailIdVal: ASSERT_NONE_ID,
+            firstFailStepVal: ACTOR_NONE_RAW,
+            hasHardFailVal: false
+        }
+    }
+
+    export func hasHardFailure(): bool => this.hasHardFailVal
+
+    export func firstFailureId(): u16 => this.firstFailIdVal
+
+    export func firstFailureStep(): u64 => this.firstFailStepVal
+
+    private inout func noteHardFail(id: AssertId, step: u64) {
+        this.hasHardFailVal = true
+        if this.firstFailIdVal == ASSERT_NONE_ID || step < this.firstFailStepVal {
+            this.firstFailIdVal = id
+            this.firstFailStepVal = step
+        }
+    }
+
+    export inout func record(id: AssertId, kind: AssertKind, cond: bool, step: u64) {
+        const idx = id.toUsize()
+        let slot = this.slots.get(idx) ?? AssertSlot {
+            id,
+            kind,
+            used: false,
+            hitTrue: 0,
+            hitFalse: 0,
+            firstFailStep: ACTOR_NONE_RAW
+        }
+        if !slot.used {
+            slot.used = true
+            slot.kind = kind
+        }
+        if cond {
+            slot.hitTrue += 1
+        } else {
+            slot.hitFalse += 1
+        }
+        let hardFail = false
+        switch kind {
+            case.Always => {
+                if !cond {
+                    hardFail = true
+                }
+            }
+            case.Never => {
+                if cond {
+                    hardFail = true
+                }
+            }
+            case.Sometimes => {}
+            case.Reachable => {}
+        }
+        if hardFail && slot.firstFailStep == ACTOR_NONE_RAW {
+            slot.firstFailStep = step
+        }
+        if hardFail {
+            this.noteHardFail(id, step)
+        }
+        const _ = this.slots.set(idx, slot)
+    }
+
+    export func summarize(): AssertSummary {
+        let total: u32 = 0
+        let passed: u32 = 0
+        let failed: u32 = 0
+        let firstId: u16 = this.firstFailIdVal
+        let firstStep: u64 = this.firstFailStepVal
+        for i in 0..this.slots.len() {
+            const slotOpt = this.slots.get(i)
+            if slotOpt == null {
+                continue
+            }
+            const slot = slotOpt ?? AssertSlot {
+                id: i.toU16(),
+                kind: AssertKind.Always,
+                used: false,
+                hitTrue: 0,
+                hitFalse: 0,
+                firstFailStep: ACTOR_NONE_RAW
+            }
+            if !slot.used {
+                continue
+            }
+            total += 1
+            let ok = true
+            switch slot.kind {
+                case.Always => {
+                    ok = slot.hitFalse == 0
+                }
+                case.Never => {
+                    ok = slot.hitTrue == 0
+                }
+                case.Sometimes => {
+                    ok = slot.hitTrue > 0
+                }
+                case.Reachable => {
+                    ok = slot.hitTrue > 0
+                }
+            }
+            if ok {
+                passed += 1
+            } else {
+                failed += 1
+                if firstId == ASSERT_NONE_ID {
+                    firstId = slot.id
+                    firstStep = slot.firstFailStep
+                }
+            }
+        }
+        return AssertSummary {
+            total,
+            passed,
+            failed,
+            firstFailureId: firstId,
+            firstFailureStep: firstStep
+        }
+    }
+
+    export inout func mergeFrom(in other: AssertRegistry) {
+        for i in 0..other.slots.len() {
+            const osOpt = other.slots.get(i)
+            if osOpt == null {
+                continue
+            }
+            const os = osOpt ?? AssertSlot {
+                id: i.toU16(),
+                kind: AssertKind.Always,
+                used: false,
+                hitTrue: 0,
+                hitFalse: 0,
+                firstFailStep: ACTOR_NONE_RAW
+            }
+            if !os.used {
+                continue
+            }
+            const curOpt = this.slots.get(i)
+            if curOpt == null {
+                continue
+            }
+            let cur = curOpt ?? os
+            if !cur.used {
+                cur.used = true
+                cur.kind = os.kind
+            }
+            cur.hitTrue += os.hitTrue
+            cur.hitFalse += os.hitFalse
+            if os.firstFailStep != ACTOR_NONE_RAW {
+                if cur.firstFailStep == ACTOR_NONE_RAW || os.firstFailStep < cur.firstFailStep {
+                    cur.firstFailStep = os.firstFailStep
+                }
+            }
+            const _ = this.slots.set(i, cur)
+        }
+        if other.hasHardFailVal {
+            this.hasHardFailVal = true
+            if this.firstFailIdVal == ASSERT_NONE_ID || other.firstFailStepVal < this.firstFailStepVal {
+                this.firstFailIdVal = other.firstFailIdVal
+                this.firstFailStepVal = other.firstFailStepVal
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Flight recorder trace ring (power-of-two capacity, chronological access)
+// -----------------------------------------------------------------------------
+
+export enum TraceKind: u8 {
+    Step,
+    Send,
+    Recv,
+    Drop,
+    Duplicate,
+    DiskWrite,
+    DiskFsync,
+    DiskRead,
+    Crash,
+    Partition,
+    Heal,
+    ClockJump,
+    AssertFail,
+    InvariantFail,
+    Custom
+}
+
+export struct TraceEntry {
+    export step: u64
+    export timeNs: u64
+    export kind: TraceKind
+    export a: u64
+    export b: u64
+}
+
+export class TraceRing {
+    private entries: List<TraceEntry>
+    private capVal: usize
+    private maskVal: usize
+    private totalVal: u64
+
+    export static func withPower(power: u8 in 4..=14): TraceRing uses { Alloc.Heap } {
+        const cap: usize = (1 as usize) << power.toUsize()
+        let entries = List<TraceEntry>.withCapacity(cap)
+        const empty = TraceEntry {
+            step: 0,
+            timeNs: 0,
+            kind: TraceKind.Step,
+            a: 0,
+            b: 0
+        }
+        for _i in 0..cap {
+            entries.push(empty)
+        }
+        return TraceRing {
+            entries,
+            capVal: cap,
+            maskVal: cap - 1,
+            totalVal: 0
+        }
+    }
+
+    @inline(.always)
+    export func count(): u64 => this.totalVal
+
+    export func retained(): usize {
+        const capU64 = this.capVal.toU64()
+        if this.totalVal < capU64 {
+            return this.totalVal.toUsize()
+        }
+        return this.capVal
+    }
+
+    export inout func push(entry: TraceEntry) {
+        const slot = (this.totalVal.toUsize()) & this.maskVal
+        const _ = this.entries.set(slot, entry)
+        this.totalVal += 1
+    }
+
+    export func atChronological(idx: usize): TraceEntry? {
+        const ret = this.retained()
+        if idx >= ret {
+            return null
+        }
+        const capU64 = this.capVal.toU64()
+        let start: usize = 0
+        if this.totalVal >= capU64 {
+            start = (this.totalVal.toUsize()) & this.maskVal
+        }
+        const slot = (start + idx) & this.maskVal
+        return this.entries.get(slot)
+    }
+}
