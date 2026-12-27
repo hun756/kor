@@ -331,7 +331,7 @@ fn inline_poly_and_poly_list_run_bit_exact_native_and_wasm32() {
 }
 
 #[test]
-fn poly_inline_overflow_reports_e0290_with_sizes() {
+fn poly_inline_overflow_reports_e0291_with_sizes() {
     let root = kor1_root();
     let dir = stage_dir("inline-overflow");
     let entry = dir.join("overflow").join("main.kr");
@@ -342,7 +342,7 @@ fn poly_inline_overflow_reports_e0290_with_sizes() {
         "inline poly overflow must be rejected: {out} {err}"
     );
     let combined = format!("{out}{err}");
-    assert!(combined.contains("E0290"), "missing E0290: {combined}");
+    assert!(combined.contains("E0291"), "missing E0291: {combined}");
     assert!(
         combined.contains("48 B"),
         "missing concrete size: {combined}"

@@ -169,7 +169,9 @@ pub enum DiagCode {
     PublicEffectExpansion,
     /// E0289 (RFC-0001): Interface cannot be used behind 'poly<I>' because a method violates object safety.
     InterfaceNotObjectSafe,
-    /// E0290 (RFC-0001): Concrete type exceeds the inline capacity or alignment of 'poly<I, inline: N>'.
+    /// E0290 (RFC-0017): Method is not permitted by the projected capability slice of its receiver.
+    CapabilitySliceViolation,
+    /// E0291 (RFC-0001): Concrete type exceeds the inline capacity or alignment of 'poly<I, inline: N>'.
     PolyInlineCapacityExceeded,
     /// E0284 (RFC-0004): An interface forwarded by a field must be forwarded completely; partial manual override or conflicting member is forbidden.
     ForwardPartialOverride,
@@ -284,7 +286,8 @@ impl DiagCode {
             Self::RegionEscapeViolation => "E0365",
             Self::PublicEffectExpansion => "E0573",
             Self::InterfaceNotObjectSafe => "E0289",
-            Self::PolyInlineCapacityExceeded => "E0290",
+            Self::CapabilitySliceViolation => "E0290",
+            Self::PolyInlineCapacityExceeded => "E0291",
             Self::ForwardPartialOverride => "E0284",
             Self::ForwardWithoutInterface => "E0285",
             Self::ForwardSelfMethod => "E0286",
@@ -384,6 +387,7 @@ impl DiagCode {
             Self::RegionEscapeViolation => "RFC-0003",
             Self::PublicEffectExpansion => "RFC-0013",
             Self::InterfaceNotObjectSafe => "RFC-0001",
+            Self::CapabilitySliceViolation => "RFC-0017",
             Self::PolyInlineCapacityExceeded => "RFC-0001",
             Self::ForwardPartialOverride => "RFC-0004",
             Self::ForwardWithoutInterface => "RFC-0004",
@@ -484,6 +488,7 @@ impl DiagCode {
             Self::RegionEscapeViolation => "A pointer, slice, or region-allocated value escapes the 'with' allocation scope.",
             Self::PublicEffectExpansion => "Public module effect expansion exceeds the declared module or workspace capability ceiling.",
             Self::InterfaceNotObjectSafe => "Interface cannot be used behind 'poly<I>' because a method violates object safety.",
+            Self::CapabilitySliceViolation => "Method is not permitted by the projected capability slice of its receiver.",
             Self::PolyInlineCapacityExceeded => "Concrete type exceeds the inline capacity or alignment of 'poly<I, inline: N>'.",
             Self::ForwardPartialOverride => "An interface forwarded by a field must be forwarded completely; partial manual override or conflicting member is forbidden.",
             Self::ForwardWithoutInterface => "'forward' requires an explicit interface list (e.g. 'field: T forward IFoo').",
@@ -584,6 +589,7 @@ impl DiagCode {
             Self::RegionEscapeViolation => Severity::Error,
             Self::PublicEffectExpansion => Severity::Error,
             Self::InterfaceNotObjectSafe => Severity::Error,
+            Self::CapabilitySliceViolation => Severity::Error,
             Self::PolyInlineCapacityExceeded => Severity::Error,
             Self::ForwardPartialOverride => Severity::Error,
             Self::ForwardWithoutInterface => Severity::Error,
@@ -602,7 +608,7 @@ impl DiagCode {
     }
 
     pub const fn all() -> &'static [Self] {
-        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::CapabilityMismatch, Self::ArrayIndexOutOfBounds, Self::ArrayLengthMismatch, Self::NotIndexable, Self::IncompatibleUnitDimensions, Self::InvalidAffineUnitOp, Self::UnsatisfiedGenericBound, Self::InterfaceMethodMissing, Self::GenericArityMismatch, Self::NonConstantMetaExpr, Self::MetaConstEvalError, Self::ModuleNotFound, Self::SymbolNotExported, Self::CyclicModuleImport, Self::UseAfterMove, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::FieldProjectionViolation, Self::NonExhaustiveSwitch, Self::UnreachableSwitchArm, Self::PatternArityMismatch, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::IsolatedStateEscape, Self::CancelErrWildcardForbidden, Self::MainThreadAffinityBreach, Self::NonSendAcrossFiber, Self::NonShareAcrossThread, Self::MissingAtomicOrdering, Self::UnsupportedAtomicType, Self::InvalidAtomicOrdering, Self::InvalidThreadLocal, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::EscapingLocalSlice, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, Self::AsymmetricLinearBranch, Self::GuardElseMustDiverge, Self::BreakOrContinueOutsideLoop, Self::ExpectedOptionalType, Self::RedundantTry, Self::ControlFlowEscapesDefer, Self::RawOperationRequiresRawContext, Self::InvalidExternSignature, Self::InvalidPointerOp, Self::EffectPropertyForbidden, Self::EmptyUsesForbidden, Self::InvalidEffectOrProperty, Self::WithFamilyCapabilityDenied, Self::DestroyOnValueStruct, Self::RegionEscapeViolation, Self::PublicEffectExpansion, Self::InterfaceNotObjectSafe, Self::PolyInlineCapacityExceeded, Self::ForwardPartialOverride, Self::ForwardWithoutInterface, Self::ForwardSelfMethod, Self::ForwardMoveThis, Self::ClassFieldInValueStruct, Self::RefinementRangeViolation, Self::SealedInterfaceViolation, Self::InvalidIntrinsic, Self::UnsatisfiedWhereConstraint, Self::OrphanExtendViolation, Self::HoldEscapeViolation, Self::HoldAsymmetricRelease, Self::HoldConditionalOrigin, ]
+        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::CapabilityMismatch, Self::ArrayIndexOutOfBounds, Self::ArrayLengthMismatch, Self::NotIndexable, Self::IncompatibleUnitDimensions, Self::InvalidAffineUnitOp, Self::UnsatisfiedGenericBound, Self::InterfaceMethodMissing, Self::GenericArityMismatch, Self::NonConstantMetaExpr, Self::MetaConstEvalError, Self::ModuleNotFound, Self::SymbolNotExported, Self::CyclicModuleImport, Self::UseAfterMove, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::FieldProjectionViolation, Self::NonExhaustiveSwitch, Self::UnreachableSwitchArm, Self::PatternArityMismatch, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::IsolatedStateEscape, Self::CancelErrWildcardForbidden, Self::MainThreadAffinityBreach, Self::NonSendAcrossFiber, Self::NonShareAcrossThread, Self::MissingAtomicOrdering, Self::UnsupportedAtomicType, Self::InvalidAtomicOrdering, Self::InvalidThreadLocal, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::EscapingLocalSlice, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, Self::AsymmetricLinearBranch, Self::GuardElseMustDiverge, Self::BreakOrContinueOutsideLoop, Self::ExpectedOptionalType, Self::RedundantTry, Self::ControlFlowEscapesDefer, Self::RawOperationRequiresRawContext, Self::InvalidExternSignature, Self::InvalidPointerOp, Self::EffectPropertyForbidden, Self::EmptyUsesForbidden, Self::InvalidEffectOrProperty, Self::WithFamilyCapabilityDenied, Self::DestroyOnValueStruct, Self::RegionEscapeViolation, Self::PublicEffectExpansion, Self::InterfaceNotObjectSafe, Self::CapabilitySliceViolation, Self::PolyInlineCapacityExceeded, Self::ForwardPartialOverride, Self::ForwardWithoutInterface, Self::ForwardSelfMethod, Self::ForwardMoveThis, Self::ClassFieldInValueStruct, Self::RefinementRangeViolation, Self::SealedInterfaceViolation, Self::InvalidIntrinsic, Self::UnsatisfiedWhereConstraint, Self::OrphanExtendViolation, Self::HoldEscapeViolation, Self::HoldAsymmetricRelease, Self::HoldConditionalOrigin, ]
     }
 
     pub fn try_from_code(code: &str) -> Option<Self> {
@@ -688,7 +694,8 @@ impl DiagCode {
             "E0365" => Some(Self::RegionEscapeViolation),
             "E0573" => Some(Self::PublicEffectExpansion),
             "E0289" => Some(Self::InterfaceNotObjectSafe),
-            "E0290" => Some(Self::PolyInlineCapacityExceeded),
+            "E0290" => Some(Self::CapabilitySliceViolation),
+            "E0291" => Some(Self::PolyInlineCapacityExceeded),
             "E0284" => Some(Self::ForwardPartialOverride),
             "E0285" => Some(Self::ForwardWithoutInterface),
             "E0286" => Some(Self::ForwardSelfMethod),
