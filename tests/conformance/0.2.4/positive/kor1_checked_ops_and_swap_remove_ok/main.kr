@@ -1,0 +1,202 @@
+module main
+
+import std.list { List }
+import std.sim.types { SimDuration }
+import std.alloc { AllocErr, HeapAlloc, MemLayout }
+
+// 1. User-defined checked operators (+?, -?, *?, /?, %?) returning Option<T>
+struct Checked {
+    v: i64
+
+    static func of(v: i64): Checked => Checked { v }
+    pure func val(): i64 => this.v
+}
+
+pure func (in a: Checked) +? (in b: Checked): Checked? {
+    if a.v + b.v > 1000 {
+        return null
+    }
+    return Checked { v: a.v + b.v }
+}
+
+pure func (in a: Checked) -? (in b: Checked): Checked? {
+    if a.v < b.v {
+        return null
+    }
+    return Checked { v: a.v - b.v }
+}
+
+pure func (in a: Checked) *? (in b: Checked): Checked? {
+    if a.v * b.v > 1000 {
+        return null
+    }
+    return Checked { v: a.v * b.v }
+}
+
+pure func (in a: Checked) /? (in b: Checked): Checked? {
+    if b.v == 0 {
+        return null
+    }
+    return Checked { v: a.v / b.v }
+}
+
+pure func (in a: Checked) %? (in b: Checked): Checked? {
+    if b.v == 0 {
+        return null
+    }
+    return Checked { v: a.v % b.v }
+}
+
+// 2. Non-trivial class to detect double-drop in List.swapRemove
+class Tracked {
+    id: i32
+    drops: i32*
+
+    static func make(id: i32, drops: i32*): Tracked => Tracked { id, drops }
+
+    destroy {
+        raw {
+            const p = this.drops
+            const cur = ptrRead(p)
+            ptrWrite(p, cur + 1)
+        }
+    }
+}
+
+func checkOps(): i32 {
+    const a = Checked.of(20)
+    const b = Checked.of(6)
+    const z = Checked.of(0)
+    const big = Checked.of(995)
+
+    // Unannotated binding
+    const sumOpt = a +? b
+    if const s = sumOpt {
+        if s.val() != 26 {
+            return 1
+        }
+    } else {
+        return 2
+    }
+
+    // Annotated binding + None case
+    const ovOpt: Checked?= big +? a
+    if const _ov = ovOpt {
+        return 3
+    }
+
+    // Direct `if const` on binary expressions
+    if const d = a -? b {
+        if d.val() != 14 {
+            return 4
+        }
+    } else {
+        return 5
+    }
+    if const _ud = b -? a {
+        return 6
+    }
+
+    if const p = a *? b {
+        if p.val() != 120 {
+            return 7
+        }
+    } else {
+        return 8
+    }
+    if const _po = big *? b {
+        return 9
+    }
+
+    if const q = a /? b {
+        if q.val() != 3 {
+            return 10
+        }
+    } else {
+        return 11
+    }
+    if const _qz = a /? z {
+        return 12
+    }
+
+    if const r = a %? b {
+        if r.val() != 2 {
+            return 13
+        }
+    } else {
+        return 14
+    }
+    if const _rz = a %? z {
+        return 15
+    }
+
+    // Cross-module SimDuration +? / -?
+    const d0 = SimDuration.fromNs(10)
+    const d1 = SimDuration.fromNs(32)
+    if const ds = d0 +? d1 {
+        if ds.ns != 42 {
+            return 16
+        }
+    } else {
+        return 17
+    }
+    if const _du = d0 -? d1 {
+        return 18
+    }
+
+    return 0
+}
+
+func checkSwapRemove(): i32 ! AllocErr {
+    let alloc = HeapAlloc {}
+    const rawP = try alloc.allocate(MemLayout { size: 4, align: 4 })
+    const dp: i32* = raw { ptrCast<i32>(rawP) }
+    raw {
+        ptrWrite(dp, 0)
+    }
+    {
+        let xs = List<Tracked>.new()
+        xs.push(Tracked.make(1, dp))
+        xs.push(Tracked.make(2, dp))
+        xs.push(Tracked.make(3, dp))
+
+        // Removing index 0 swaps element 2 into index 0 via memMove (no double-drop)
+        const removed = xs.swapRemove(0)
+        if const r = removed {
+            if r.id != 1 {
+                return 20
+            }
+        } else {
+            return 21
+        }
+        // `removed` stays alive until the end of this block; swap itself must NOT drop element 2
+        const midDrops = raw { ptrRead(dp) }
+        if midDrops != 0 {
+            return 30 + midDrops
+        }
+        if xs.len() != 2 {
+            return 23
+        }
+        // Leaving block drops the remaining 2 items + removed (3 total, zero double-drop)
+    }
+    const finalDrops = raw { ptrRead(dp) }
+    alloc.deallocate(rawP, MemLayout { size: 4, align: 4 })
+    if finalDrops != 3 {
+        return 40 + finalDrops
+    }
+    return 0
+}
+
+export func main(): i32 {
+    const o = checkOps()
+    if o != 0 {
+        return o
+    }
+    const s = checkSwapRemove() catch (_e) => {
+        return 19
+    }
+    if s != 0 {
+        return s
+    }
+    return 42
+}
