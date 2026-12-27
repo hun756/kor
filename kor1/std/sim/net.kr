@@ -1,0 +1,319 @@
+module std.sim.net
+
+import std.list { List }
+import std.sim.disk { DiskFaultProfile }
+import std.sim.types {
+    BoundedRing,
+    DriftPpm,
+    MAX_NODES,
+    NS_PER_MS,
+    NodeId,
+    ProbabilityBps,
+    Seed,
+    SimDuration,
+    SimRng
+}
+
+// =============================================================================
+// Deterministic fault-injecting network fabric with directional partition
+// matrix, bounded per-node inbox rings, staging slots, and SwarmProfile.
+// =============================================================================
+
+export meta const DEFAULT_INBOX_POWER: u8 = 7 // 128 packets per node
+
+export struct NetFaultProfile {
+    export dropBps: ProbabilityBps
+    export duplicateBps: ProbabilityBps
+    export minLatencyNs: u64
+    export maxJitterNs: u64
+    export corruptBps: ProbabilityBps
+
+    export static func ideal(): NetFaultProfile {
+        return NetFaultProfile {
+            dropBps: 0,
+            duplicateBps: 0,
+            minLatencyNs: 0,
+            maxJitterNs: 0,
+            corruptBps: 0
+        }
+    }
+
+    export static func hostileLan(): NetFaultProfile {
+        return NetFaultProfile {
+            dropBps: 1500,
+            duplicateBps: 800,
+            minLatencyNs: 200000,
+            maxJitterNs: 5 * NS_PER_MS,
+            corruptBps: 150
+        }
+    }
+}
+
+export struct SwarmProfile {
+    export net: NetFaultProfile
+    export disk: DiskFaultProfile
+    export maxClockDriftPpm: DriftPpm
+    export clockJumpBps: ProbabilityBps
+    export crashBps: ProbabilityBps
+
+    export static func ideal(): SwarmProfile {
+        return SwarmProfile {
+            net: NetFaultProfile.ideal(),
+            disk: DiskFaultProfile.reliable(),
+            maxClockDriftPpm: 0,
+            clockJumpBps: 0,
+            crashBps: 0
+        }
+    }
+
+    // Deterministic fault profile randomized per seed ("swarm testing").
+    export static func fromSeed(seed: Seed): SwarmProfile {
+        let rng = SimRng.seeded(seed).fork(0x535741524D50524F)
+        const net = NetFaultProfile {
+            dropBps: rng.range(2501).toU16(),
+            duplicateBps: rng.range(1501).toU16(),
+            minLatencyNs: 50000 + rng.range(2 * NS_PER_MS),
+            maxJitterNs: rng.range(10 * NS_PER_MS),
+            corruptBps: rng.range(301).toU16()
+        }
+        const disk = DiskFaultProfile {
+            reorderBps: rng.range(4001).toU16(),
+            dropDirtyBps: rng.range(3001).toU16(),
+            tornWriteBps: rng.range(2501).toU16(),
+            bitrotBps: rng.range(401).toU16()
+        }
+        const driftMag = rng.range(5001).toI32()
+        const drift = if rng.bool() { driftMag } else { 0 - driftMag }
+        return SwarmProfile {
+            net,
+            disk,
+            maxClockDriftPpm: drift,
+            clockJumpBps: rng.range(601).toU16(),
+            crashBps: rng.range(301).toU16()
+        }
+    }
+}
+
+export struct SimPacket {
+    export fromNode: NodeId
+    export toNode: NodeId
+    export tag: u32
+    export seq: u64
+    export payload0: u64
+    export payload1: u64
+    export deliverAtNs: u64
+    export duplicated: bool
+}
+
+export struct NetStats {
+    export sent: u64
+    export delivered: u64
+    export droppedFault: u64
+    export droppedPartition: u64
+    export droppedOverflow: u64
+    export duplicated: u64
+    export corrupted: u64
+}
+
+export class SimNetwork {
+    private nodeCount: usize
+    private profile: NetFaultProfile
+    private blocked: List<bool>
+    private inboxes: List<BoundedRing<SimPacket>>
+    private staging: List<SimPacket>
+    private stagingUsed: List<bool>
+    private stats: NetStats
+
+    export static func create(
+        nodeCount: usize,
+        profile: NetFaultProfile,
+        inboxPower: u8 in 2..=14 = DEFAULT_INBOX_POWER
+    ): SimNetwork uses { Alloc.Heap } {
+        const clamped = if nodeCount > MAX_NODES { MAX_NODES } else { nodeCount }
+        let blocked = List<bool>.withCapacity(MAX_NODES * MAX_NODES)
+        for _i in 0..(MAX_NODES * MAX_NODES) {
+            blocked.push(false)
+        }
+        let inboxes = List<BoundedRing<SimPacket>>.withCapacity(clamped)
+        for _n in 0..clamped {
+            inboxes.push(BoundedRing<SimPacket>.withPower(inboxPower))
+        }
+        return SimNetwork {
+            nodeCount: clamped,
+            profile,
+            blocked,
+            inboxes,
+            staging: List<SimPacket>.new(),
+            stagingUsed: List<bool>.new(),
+            stats: NetStats {
+                sent: 0,
+                delivered: 0,
+                droppedFault: 0,
+                droppedPartition: 0,
+                droppedOverflow: 0,
+                duplicated: 0,
+                corrupted: 0
+            }
+        }
+    }
+
+    @inline(.always)
+    private func matrixIndex(fromIdx: usize, toIdx: usize): usize => fromIdx * MAX_NODES + toIdx
+
+    export func metrics(): NetStats => this.stats
+
+    export func isBlocked(fromNode: NodeId, toNode: NodeId): bool {
+        const idx = this.matrixIndex(fromNode.asUsize(), toNode.asUsize())
+        return this.blocked.get(idx) ?? false
+    }
+
+    export func inboxLen(node: NodeId): usize {
+        const idx = node.asUsize()
+        if idx >= this.inboxes.len() {
+            return 0
+        }
+        return (this.inboxes.asSlice()[idx]).len()
+    }
+
+    export inout func setProfile(profile: NetFaultProfile) {
+        this.profile = profile
+    }
+
+    export inout func blockOneWay(fromNode: NodeId, toNode: NodeId) {
+        const idx = this.matrixIndex(fromNode.asUsize(), toNode.asUsize())
+        const _ = this.blocked.set(idx, true)
+    }
+
+    export inout func partitionPair(a: NodeId, b: NodeId) {
+        this.blockOneWay(a, b)
+        this.blockOneWay(b, a)
+    }
+
+    export inout func isolateNode(node: NodeId) {
+        for other in 0..this.nodeCount {
+            const oId = NodeId.of(other.toU8())
+            if oId.index != node.index {
+                this.partitionPair(node, oId)
+            }
+        }
+    }
+
+    export inout func healPair(a: NodeId, b: NodeId) {
+        const ab = this.matrixIndex(a.asUsize(), b.asUsize())
+        const ba = this.matrixIndex(b.asUsize(), a.asUsize())
+        const _ = this.blocked.set(ab, false)
+        const _ = this.blocked.set(ba, false)
+    }
+
+    export inout func healAll() {
+        for i in 0..this.blocked.len() {
+            const _ = this.blocked.set(i, false)
+        }
+    }
+
+    export inout func clearInbox(node: NodeId) {
+        const idx = node.asUsize()
+        if idx >= this.inboxes.len() {
+            return
+        }
+        this.inboxes.atMut(idx).clear()
+    }
+
+    export inout func shouldDuplicate(inout rng: SimRng): bool {
+        return rng.chance(this.profile.duplicateBps)
+    }
+
+    export inout func markDuplicated() {
+        this.stats.duplicated += 1
+    }
+
+    // Stages a packet and returns its slot index, or null if dropped by
+    // partition or fault profile.
+    export inout func stagePacket(
+        pkt: SimPacket,
+        nowNs: u64,
+        inout rng: SimRng
+    ): usize? uses { Alloc.Heap } {
+        this.stats.sent += 1
+        if this.isBlocked(pkt.fromNode, pkt.toNode) {
+            this.stats.droppedPartition += 1
+            return null
+        }
+        if rng.chance(this.profile.dropBps) {
+            this.stats.droppedFault += 1
+            return null
+        }
+        let staged = pkt
+        if rng.chance(this.profile.corruptBps) {
+            const mask = (1 as u64) << rng.range(64)
+            staged.payload0 = staged.payload0 ^ mask
+            this.stats.corrupted += 1
+        }
+        const jitter = if this.profile.maxJitterNs > 0 {
+            rng.range(this.profile.maxJitterNs + 1)
+        } else {
+            0
+        }
+        staged.deliverAtNs = nowNs + this.profile.minLatencyNs + jitter
+        for i in 0..this.stagingUsed.len() {
+            const used = this.stagingUsed.get(i) ?? true
+            if !used {
+                const _ = this.staging.set(i, staged)
+                const _ = this.stagingUsed.set(i, true)
+                return i
+            }
+        }
+        const slot = this.staging.len()
+        this.staging.push(staged)
+        this.stagingUsed.push(true)
+        return slot
+    }
+
+    // Moves a staged packet into the destination node's bounded inbox ring.
+    // Returns false on back-pressure overflow (incrementing droppedOverflow).
+    export inout func deliverSlot(slot: usize): bool {
+        if slot >= this.stagingUsed.len() {
+            return false
+        }
+        const used = this.stagingUsed.get(slot) ?? false
+        if !used {
+            return false
+        }
+        const pktOpt = this.staging.get(slot)
+        if pktOpt == null {
+            return false
+        }
+        const pkt = pktOpt ?? SimPacket {
+            fromNode: NodeId.of(0),
+            toNode: NodeId.of(0),
+            tag: 0,
+            seq: 0,
+            payload0: 0,
+            payload1: 0,
+            deliverAtNs: 0,
+            duplicated: false
+        }
+        const _ = this.stagingUsed.set(slot, false)
+        const dst = pkt.toNode.asUsize()
+        if dst >= this.inboxes.len() {
+            this.stats.droppedOverflow += 1
+            return false
+        }
+        if !this.inboxes.atMut(dst).tryPushBack(pkt) {
+            this.stats.droppedOverflow += 1
+            return false
+        }
+        this.stats.delivered += 1
+        return true
+    }
+
+    export inout func recv(node: NodeId): SimPacket? {
+        const idx = node.asUsize()
+        if idx >= this.inboxes.len() {
+            return null
+        }
+        return this.inboxes.atMut(idx).popFront()
+    }
+
+    export pure func latencyRange(): SimDuration => SimDuration.fromNs(this.profile.minLatencyNs + this.profile.maxJitterNs)
+}

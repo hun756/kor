@@ -1,0 +1,259 @@
+// #expect_result(42)
+module conformance.std_sim_v2_ok
+
+import std.sim {
+    LocalSimBackend,
+    SimOutcome,
+    SimRuntime
+}
+import std.sim.disk {
+    CrashDiskStats,
+    DiskFaultProfile,
+    SECTOR_BYTES,
+    SimDisk
+}
+import std.sim.net {
+    NetFaultProfile,
+    SimNetwork,
+    SimPacket,
+    SwarmProfile
+}
+import std.sim.types {
+    AssertKind,
+    AssertRegistry,
+    BoundedRing,
+    NodeClock,
+    NodeId,
+    Seed,
+    SimDuration,
+    SimErr,
+    SimInstant,
+    SimOrdering,
+    SimRng,
+    TraceEntry,
+    TraceKind,
+    TraceRing,
+    WallInstant,
+    unbiasedRange
+}
+
+func checkClocks(): i32 {
+    let clk = NodeClock.synced(1700000000000000000)
+    clk.setDrift(10000) // +1%
+    const m0 = clk.monoAt(1000000000)
+    const m1 = clk.monoAt(2000000000)
+    if m0.cmp(in m1) != SimOrdering.Less {
+        return 1
+    }
+    if m0.ns != 1010000000 {
+        return 2
+    }
+    const wBefore = clk.wallAt(2000000000)
+    clk.jumpWall(-5000000000) // backward NTP jump of 5s
+    const wAfter = clk.wallAt(2000000000)
+    const mAfter = clk.monoAt(2000000000)
+    if wAfter.cmp(in wBefore) != SimOrdering.Less {
+        return 3
+    }
+    if mAfter.ns != m1.ns {
+        return 4
+    }
+    const d0 = SimDuration.fromMs(10)
+    const d1 = SimDuration.fromMs(25)
+    const dSum = d0.checkedAdd(in d1)
+    let dOk = false
+    if const _s = dSum {
+        dOk = true
+    }
+    if !dOk {
+        return 5
+    }
+    return 0
+}
+
+func checkRng(): i32 {
+    let r1 = SimRng.seeded(Seed.of(0x123456789ABCDEF0))
+    let r2 = SimRng.seeded(Seed.of(0x123456789ABCDEF0))
+    let r3 = SimRng.seeded(Seed.of(0x123456789ABCDEF1))
+    if r1.nextU64() != r2.nextU64() {
+        return 10
+    }
+    if r1.nextU64() == r3.nextU64() {
+        return 11
+    }
+    for _i in 0..64 {
+        const v = unbiasedRange(inout r1, 13)
+        if v >= 13 {
+            return 12
+        }
+    }
+    const f1 = r1.fork(99)
+    let f1a = f1
+    let f1b = r1.fork(99)
+    if f1a.nextU64() != f1b.nextU64() {
+        return 13
+    }
+    return 0
+}
+
+func checkBackPressure(): i32 uses { Alloc.Heap } {
+    // 128-cap inbox (power 7), send 500 packets -> exactly 372 droppedOverflow.
+    let net = SimNetwork.create(4, NetFaultProfile.ideal(), 7)
+    let rng = SimRng.seeded(Seed.of(77))
+    const src = NodeId.of(0)
+    const dst = NodeId.of(1)
+    for i in 0..500 {
+        const pkt = SimPacket {
+            fromNode: src,
+            toNode: dst,
+            tag: 1,
+            seq: i.toU64(),
+            payload0: i.toU64(),
+            payload1: 0,
+            deliverAtNs: i.toU64(),
+            duplicated: false
+        }
+        const slotOpt = net.stagePacket(pkt, 0, inout rng)
+        if slotOpt == null {
+            return 20
+        }
+        const slot = slotOpt ?? 0
+        const _ = net.deliverSlot(slot)
+    }
+    const stats = net.metrics()
+    if stats.sent != 500 {
+        return 21
+    }
+    if stats.delivered != 128 {
+        return 22
+    }
+    if stats.droppedOverflow != 372 {
+        return 23
+    }
+    if net.inboxLen(dst) != 128 {
+        return 24
+    }
+    const firstOpt = net.recv(dst)
+    if firstOpt == null {
+        return 25
+    }
+    const first = firstOpt ?? SimPacket {
+        fromNode: src,
+        toNode: dst,
+        tag: 0,
+        seq: 999,
+        payload0: 0,
+        payload1: 0,
+        deliverAtNs: 0,
+        duplicated: false
+    }
+    if first.seq != 0 {
+        return 26
+    }
+    return 0
+}
+
+func checkDisk(): i32 uses { Alloc.Heap } {
+    // Always torn write on power loss with zero dropDirty so we observe exact
+    // 512-byte subsector split behavior deterministically.
+    const prof = DiskFaultProfile {
+        reorderBps: 0,
+        dropDirtyBps: 0,
+        tornWriteBps: 10000,
+        bitrotBps: 0
+    }
+    let disk = SimDisk.create(4, prof)
+    let rng = SimRng.seeded(Seed.of(4242))
+    let bufA: u8[4096] = [0xAA; 4096]
+    let bufB: u8[4096] = [0xBB; 4096]
+    let out: u8[4096] = [0; 4096]
+    if disk.writeSector(0, bufA) != SimErr.None {
+        return 30
+    }
+    disk.fsync()
+    if disk.fsyncs() != 1 {
+        return 31
+    }
+    if disk.writeSector(0, bufB) != SimErr.None {
+        return 32
+    }
+    const crash: CrashDiskStats = disk.simulatePowerLoss(inout rng)
+    if crash.tornWrites != 1 {
+        return 33
+    }
+    if disk.tornWrites() != 1 {
+        return 34
+    }
+    if disk.readSector(0, inout out, inout rng) != SimErr.None {
+        return 35
+    }
+    // First 512 bytes must be new (0xBB), last 512 bytes must be durable (0xAA).
+    if out[0] != 0xBB || out[4095] != 0xAA {
+        return 36
+    }
+    return 0
+}
+
+func checkAssertions(): i32 uses { Alloc.Heap } {
+    let regA = AssertRegistry.new()
+    regA.record(1, AssertKind.Always, true, 1)
+    regA.record(2, AssertKind.Never, false, 2)
+    regA.record(3, AssertKind.Sometimes, false, 3)
+    regA.record(4, AssertKind.Reachable, false, 4)
+
+    let regB = AssertRegistry.new()
+    regB.record(3, AssertKind.Sometimes, true, 5)
+    regB.record(4, AssertKind.Reachable, true, 6)
+    regA.mergeFrom(in regB)
+
+    if regA.hasHardFailure() {
+        return 40
+    }
+    const sum = regA.summarize()
+    if sum.total != 4 || sum.passed != 4 || sum.failed != 0 {
+        return 41
+    }
+    return 0
+}
+
+func runSwarmHash(seedRaw: u64): u64 uses { Alloc.Heap } {
+    let rt = SimRuntime<LocalSimBackend>.swarm(Seed.of(seedRaw), 3)
+    const _n0 = rt.spawnNode(NodeId.of(0), 1000000)
+    const _n1 = rt.spawnNode(NodeId.of(1), 1500000)
+    const _nem = rt.spawnNemesis(2000000)
+    const rep = rt.run(32)
+    return rep.traceHash
+}
+
+export func main(): i32 uses { Alloc.Heap } {
+    let rc = checkClocks()
+    if rc != 0 {
+        return rc
+    }
+    rc = checkRng()
+    if rc != 0 {
+        return rc
+    }
+    rc = checkBackPressure()
+    if rc != 0 {
+        return rc
+    }
+    rc = checkDisk()
+    if rc != 0 {
+        return rc
+    }
+    rc = checkAssertions()
+    if rc != 0 {
+        return rc
+    }
+    const hA = runSwarmHash(0xCAFEBABE)
+    const hB = runSwarmHash(0xCAFEBABE)
+    const hC = runSwarmHash(0xDEADBEEF)
+    if hA != hB {
+        return 50
+    }
+    if hA == hC {
+        return 51
+    }
+    return 42
+}

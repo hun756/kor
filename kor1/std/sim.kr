@@ -1,6 +1,29 @@
 module std.sim
 
 import std.list { List }
+import std.sim.disk { CrashDiskStats, DiskFaultProfile, SECTOR_BYTES, SimDisk }
+import std.sim.net { DEFAULT_INBOX_POWER, NetFaultProfile, NetStats, SimNetwork, SimPacket, SwarmProfile }
+import std.sim.types {
+    ACTOR_NONE_RAW,
+    AssertId,
+    AssertKind,
+    AssertRegistry,
+    AssertSummary,
+    DriftPpm,
+    NS_PER_MS,
+    NodeClock,
+    NodeId,
+    Seed,
+    SimDuration,
+    SimErr,
+    SimInstant,
+    SimRng,
+    TraceEntry,
+    TraceKind,
+    TraceRing,
+    WallInstant,
+    mixDigest
+}
 import sys.pal { simControl }
 import sys.pal.contract {
     SIM_READY_MAGIC,
@@ -17,60 +40,92 @@ import sys.pal.contract {
 }
 
 // =============================================================================
-// Sprint 80: deterministic simulation runtime.
-//
-// SimRuntime replaces the old ad-hoc SimScheduler/SimRng mock: every clock,
-// random, trace and injection decision is delegated to the simulation PAL
-// (sys/pal/sim.kr) through `simControl`, so the trace hash is the PAL trace
-// hash and a run is bit-reproducible per seed. `SimTaskState`/`SimTask`/
-// `SimReport` keep their Sprint 41 shapes.
-//
-// Non-goals (shared with sys/pal/sim.kr): no heap snapshot/rewind, no
-// `Foreign` host FFI, no stackful/stackless fibers or OS-thread blocking
-// simulation (cooperative tasks are explicit step tasks), no floating-point
-// bit-identity claim, no ASLR/raw-address replay.
-//
-// Seeded runs require the `sim` PAL target: on a production target
-// `simControl(SIM_OP_RESET, ...)` returns 0 and `reset` traps deterministically
-// (magic mismatch), which is a documented misuse, not a compile diagnostic.
+// Deterministic simulation runtime v2:
+//   - Pluggable SimBackend (LocalSimBackend pure in-memory, PalSimBackend via
+//     sys.pal.simControl).
+//   - Generation-validated EventHeap min-heap scheduler.
+//   - Per-node NodeClock (drift + backward NTP jumps), SimNetwork (partition
+//     matrix + bounded inbox back-pressure), SimDisk (4 KiB / 512 B torn writes).
+//   - AssertRegistry (Always / Never / Sometimes / Reachable) and TraceRing
+//     flight recorder.
+//   - SwarmProfile deterministic fault randomization per seed.
 // =============================================================================
 
 export meta const SIM_NO_TASK: u64 = 0xFFFFFFFFFFFFFFFF
+export meta const DEFAULT_TRACE_POWER: u8 = 10 // 1024 entries
 
-private meta const SIM_NS_PER_MS: u64 = 1000000
+// -----------------------------------------------------------------------------
+// Pluggable deterministic backends
+// -----------------------------------------------------------------------------
 
-export enum SimTaskState: u8 {
-    Ready,
-    Sleeping,
-    Done
+export interface SimBackend {
+    inout func reset(seed: Seed)
+    func nowNs(): u64
+    inout func advanceToNs(targetNs: u64)
+    inout func nextRandU64(): u64
+    inout func recordEvent(label: u64, arg: u64): u64
+    func traceHash(): u64
+    func eventCount(): u64
 }
 
-export struct SimTask {
-    export id: u64
-    export state: SimTaskState
-    export wakeAtMs: u64
-    export remaining: u64
-    export sleepMs: u64
+export class LocalSimBackend: SimBackend {
+    private clockNsVal: u64
+    private rng: SimRng
+    private hashVal: u64
+    private eventsVal: u64
+
+    export static func seeded(seed: Seed): LocalSimBackend {
+        return LocalSimBackend {
+            clockNsVal: 0,
+            rng: SimRng.seeded(seed),
+            hashVal: mixDigest(0xC0DEC0DE51A10001, seed.value),
+            eventsVal: 0
+        }
+    }
+
+    export inout func reset(seed: Seed) {
+        this.clockNsVal = 0
+        this.rng = SimRng.seeded(seed)
+        this.hashVal = mixDigest(0xC0DEC0DE51A10001, seed.value)
+        this.eventsVal = 0
+    }
+
+    export func nowNs(): u64 => this.clockNsVal
+
+    export inout func advanceToNs(targetNs: u64) {
+        if targetNs > this.clockNsVal {
+            this.clockNsVal = targetNs
+        }
+    }
+
+    export inout func nextRandU64(): u64 => this.rng.nextU64()
+
+    export inout func recordEvent(label: u64, arg: u64): u64 {
+        this.hashVal = mixDigest(this.hashVal, label)
+        this.hashVal = mixDigest(this.hashVal, arg)
+        this.hashVal = mixDigest(this.hashVal, this.clockNsVal)
+        this.eventsVal += 1
+        return this.hashVal
+    }
+
+    export func traceHash(): u64 => this.hashVal
+
+    export func eventCount(): u64 => this.eventsVal
 }
 
-export struct SimReport {
-    export completedTasks: u64
-    export steps: u64
-    export virtualMs: u64
-    export traceHash: u64
-    export timedOut: bool
-}
+export class PalSimBackend: SimBackend {
+    export static func seeded(seed: Seed): PalSimBackend {
+        const rc = simControl(SIM_OP_RESET, seed.value, 0)
+        if rc != SIM_READY_MAGIC {
+            raw {
+                trap()
+            }
+        }
+        return PalSimBackend {}
+    }
 
-export class SimRuntime {
-    private tasks: List<SimTask>
-    private taskTotal: u64
-    private nextId: u64
-    private stepCountVal: u64
-    private completedVal: u64
-
-    // Resets the simulation PAL to `seed`; traps when the target is not sim.
-    export static func reset(seed: u64) {
-        const rc = simControl(SIM_OP_RESET, seed, 0)
+    export inout func reset(seed: Seed) {
+        const rc = simControl(SIM_OP_RESET, seed.value, 0)
         if rc != SIM_READY_MAGIC {
             raw {
                 trap()
@@ -78,37 +133,502 @@ export class SimRuntime {
         }
     }
 
-    export static func seeded(seed: u64): SimRuntime uses { Alloc.Heap } {
-        SimRuntime.reset(seed)
-        return SimRuntime {
-            tasks: List<SimTask>.new(),
-            taskTotal: 0,
-            nextId: 0,
-            stepCountVal: 0,
-            completedVal: 0
-        }
+    export func nowNs(): u64 => simControl(SIM_OP_CLOCK_READ, 0, 0)
+
+    export inout func advanceToNs(targetNs: u64) {
+        const _ = simControl(SIM_OP_CLOCK_ADVANCE, targetNs, 0)
     }
 
-    export func nowMs(): u64 => simControl(SIM_OP_CLOCK_READ, 0, 0) / SIM_NS_PER_MS
+    export inout func nextRandU64(): u64 => simControl(SIM_OP_RAND_NEXT, 0, 0)
 
-    export func stepCount(): u64 => this.stepCountVal
-
-    export func taskCount(): u64 => this.taskTotal
-
-    export func completedCount(): u64 => this.completedVal
+    export inout func recordEvent(label: u64, arg: u64): u64 => simControl(SIM_OP_RECORD, label, arg)
 
     export func traceHash(): u64 => simControl(SIM_OP_TRACE_HASH, 0, 0)
 
     export func eventCount(): u64 => simControl(SIM_OP_EVENT_COUNT, 0, 0)
+}
 
-    export func clockNs(): u64 => simControl(SIM_OP_CLOCK_READ, 0, 0)
+// -----------------------------------------------------------------------------
+// Generation-validated binary min-heap event scheduler
+// -----------------------------------------------------------------------------
 
-    export inout func sleepMs(ms: u64) {
-        const target = this.clockNs() + ms * SIM_NS_PER_MS
-        const _ = simControl(SIM_OP_CLOCK_ADVANCE, target, 0)
+export enum EventKind: u8 {
+    ActorWake,
+    PacketDeliver,
+    PowerLoss,
+    ClockJump
+}
+
+export struct SimEvent {
+    export wakeAtNs: u64
+    export seq: u64
+    export kind: EventKind
+    export target: u64
+    export slot: usize
+    export expectedGen: u64
+}
+
+@inline(.always)
+pure func eventLess(in a: SimEvent, in b: SimEvent): bool {
+    if a.wakeAtNs != b.wakeAtNs {
+        return a.wakeAtNs < b.wakeAtNs
+    }
+    return a.seq < b.seq
+}
+
+export class EventHeap {
+    private items: List<SimEvent>
+    private nextSeqVal: u64
+
+    export static func new(): EventHeap uses { Alloc.Heap } {
+        return EventHeap {
+            items: List<SimEvent>.new(),
+            nextSeqVal: 0
+        }
     }
 
-    export inout func randU64(): u64 => simControl(SIM_OP_RAND_NEXT, 0, 0)
+    @inline(.always)
+    export func len(): usize => this.items.len()
+
+    @inline(.always)
+    export func isEmpty(): bool => this.items.len() == 0
+
+    export func peek(): SimEvent?=> this.items.get(0)
+
+    export inout func push(
+        wakeAtNs: u64,
+        kind: EventKind,
+        target: u64,
+        slot: usize,
+        expectedGen: u64
+    ): u64 uses { Alloc.Heap } {
+        const seq = this.nextSeqVal
+        this.nextSeqVal += 1
+        const ev = SimEvent { wakeAtNs, seq, kind, target, slot, expectedGen }
+        let idx = this.items.len()
+        this.items.push(ev)
+        while idx > 0 {
+            const parent = (idx - 1) / 2
+            const pvOpt = this.items.get(parent)
+            if pvOpt == null {
+                break
+            }
+            const cvOpt = this.items.get(idx)
+            if cvOpt == null {
+                break
+            }
+            const pv = pvOpt ?? ev
+            const cv = cvOpt ?? ev
+            if !eventLess(in cv, in pv) {
+                break
+            }
+            const _a = this.items.set(parent, cv)
+            const _b = this.items.set(idx, pv)
+            idx = parent
+        }
+        return seq
+    }
+
+    export inout func pop(): SimEvent? {
+        const n = this.items.len()
+        if n == 0 {
+            return null
+        }
+        const topOpt = this.items.get(0)
+        if topOpt == null {
+            return null
+        }
+        const top = topOpt ?? SimEvent { wakeAtNs: 0, seq: 0, kind: EventKind.ActorWake, target: 0, slot: 0, expectedGen: 0 }
+        const lastOpt = this.items.pop()
+        if lastOpt == null {
+            return top
+        }
+        const last = lastOpt ?? top
+        if n == 1 {
+            return top
+        }
+        const _ = this.items.set(0, last)
+        let idx: usize = 0
+        const newLen = this.items.len()
+        loop {
+            const left = idx * 2 + 1
+            if left >= newLen {
+                break
+            }
+            const right = left + 1
+            let best = left
+            if right < newLen {
+                const lvOpt = this.items.get(left)
+                if lvOpt == null {
+                    break
+                }
+                const rvOpt = this.items.get(right)
+                if rvOpt == null {
+                    break
+                }
+                const lv = lvOpt ?? top
+                const rv = rvOpt ?? top
+                if eventLess(in rv, in lv) {
+                    best = right
+                }
+            }
+            const cvOpt = this.items.get(idx)
+            if cvOpt == null {
+                break
+            }
+            const bvOpt = this.items.get(best)
+            if bvOpt == null {
+                break
+            }
+            const cv = cvOpt ?? top
+            const bv = bvOpt ?? top
+            if !eventLess(in bv, in cv) {
+                break
+            }
+            const _a = this.items.set(idx, bv)
+            const _b = this.items.set(best, cv)
+            idx = best
+        }
+        return top
+    }
+
+    export inout func clear() {
+        this.items.clear()
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Actor, nemesis, snapshot, and invariant contracts
+// -----------------------------------------------------------------------------
+
+export enum ActorState: u8 {
+    Alive,
+    Crashed,
+    Done
+}
+
+export enum ActorRole: u8 {
+    Node,
+    Nemesis
+}
+
+export enum StepAction: u8 {
+    Continue,
+    Sleep,
+    Crash,
+    Done
+}
+
+export struct ActorSlot {
+    export id: u64
+    export role: ActorRole
+    export node: NodeId
+    export state: ActorState
+    export generation: u64
+    export wakeAtNs: u64
+    export sleepNs: u64
+    export steps: u64
+}
+
+export struct WorldSnapshot {
+    export step: u64
+    export nowNs: u64
+    export traceHash: u64
+    export nodeCount: usize
+    export netStats: NetStats
+    export aliveActors: u64
+    export crashedActors: u64
+}
+
+export interface SimEnvApi {
+    func now(): SimInstant
+    func step(): u64
+    inout func assertEvent(id: AssertId, kind: AssertKind, cond: bool)
+    inout func recordTrace(kind: TraceKind, a: u64, b: u64)
+}
+
+export interface NodeActor {
+    inout func onStep(node: NodeId, now: SimInstant, inout rng: SimRng): StepAction
+}
+
+export interface NemesisActor {
+    inout func onTick(now: SimInstant, inout net: SimNetwork, inout rng: SimRng): StepAction
+}
+
+export interface SimInvariant {
+    func check(in snap: WorldSnapshot): bool
+}
+
+// -----------------------------------------------------------------------------
+// SimWorld<B>: unified state backing simulation execution
+// -----------------------------------------------------------------------------
+
+export class SimWorld<B: SimBackend = PalSimBackend> {
+    export backend: B
+    export rng: SimRng
+    export net: SimNetwork
+    export disks: List<SimDisk>
+    export clocks: List<NodeClock>
+    export events: EventHeap
+    export assertions: AssertRegistry
+    export recorder: TraceRing
+    export profile: SwarmProfile
+    export stepCountVal: u64
+    export nodeCountVal: usize
+
+    export static func create(
+        backend: B,
+        seed: Seed,
+        nodeCount: usize,
+        profile: SwarmProfile,
+        diskSectors: usize = 64,
+        inboxPower: u8 in 2..=14 = DEFAULT_INBOX_POWER,
+        tracePower: u8 in 4..=14 = DEFAULT_TRACE_POWER
+    ): SimWorld<B> uses { Alloc.Heap } {
+        let disks = List<SimDisk>.withCapacity(nodeCount)
+        let clocks = List<NodeClock>.withCapacity(nodeCount)
+        let rng = SimRng.seeded(seed).fork(0x574F524C44494E49)
+        for _i in 0..nodeCount {
+            disks.push(SimDisk.create(diskSectors, profile.disk))
+            let clk = NodeClock.synced()
+            if profile.maxClockDriftPpm != 0 {
+                const span = if profile.maxClockDriftPpm > 0 {
+                    profile.maxClockDriftPpm.toU64()
+                } else {
+                    (0 - profile.maxClockDriftPpm).toU64()
+                }
+                const mag = rng.range(span + 1).toI32()
+                const drift: DriftPpm = if rng.bool() { mag } else { 0 - mag }
+                clk.setDrift(drift)
+            }
+            clocks.push(clk)
+        }
+        return SimWorld<B> {
+            backend,
+            rng,
+            net: SimNetwork.create(nodeCount, profile.net, inboxPower),
+            disks,
+            clocks,
+            events: EventHeap.new(),
+            assertions: AssertRegistry.new(),
+            recorder: TraceRing.withPower(tracePower),
+            profile,
+            stepCountVal: 0,
+            nodeCountVal: nodeCount
+        }
+    }
+
+    export func now(): SimInstant => SimInstant.fromNs(this.backend.nowNs())
+
+    export func traceHash(): u64 => this.backend.traceHash()
+
+    export func nodeMonoNow(node: NodeId): SimInstant {
+        const idx = node.asUsize()
+        const clkOpt = this.clocks.get(idx)
+        if clkOpt == null {
+            return this.now()
+        }
+        const clk = clkOpt ?? NodeClock.synced()
+        return clk.monoAt(this.backend.nowNs())
+    }
+
+    export func nodeWallNow(node: NodeId): WallInstant {
+        const idx = node.asUsize()
+        const clkOpt = this.clocks.get(idx)
+        if clkOpt == null {
+            return WallInstant.fromNs(this.backend.nowNs() as i64)
+        }
+        const clk = clkOpt ?? NodeClock.synced()
+        return clk.wallAt(this.backend.nowNs())
+    }
+
+    export inout func sendPacket(pkt: SimPacket): bool uses { Alloc.Heap } {
+        const nowNs = this.backend.nowNs()
+        const slotOpt = this.net.stagePacket(pkt, nowNs, inout this.rng)
+        if slotOpt == null {
+            this.recorder.push(TraceEntry {
+                    step: this.stepCountVal,
+                    timeNs: nowNs,
+                    kind: TraceKind.Drop,
+                    a: pkt.fromNode.index.toU64(),
+                    b: pkt.toNode.index.toU64()
+                })
+            return false
+        }
+        const slot = slotOpt ?? 0
+        const _ = this.events.push(pkt.deliverAtNs, EventKind.PacketDeliver, pkt.toNode.index.toU64(), slot, 0)
+        this.recorder.push(TraceEntry {
+                step: this.stepCountVal,
+                timeNs: nowNs,
+                kind: TraceKind.Send,
+                a: pkt.fromNode.index.toU64(),
+                b: pkt.toNode.index.toU64()
+            })
+        const _r = this.backend.recordEvent(pkt.fromNode.index.toU64(), pkt.toNode.index.toU64())
+        if this.net.shouldDuplicate(inout this.rng) {
+            let dup = pkt
+            dup.duplicated = true
+            const dupSlot = this.net.stagePacket(dup, nowNs, inout this.rng)
+            if dupSlot != null {
+                this.net.markDuplicated()
+                const s = dupSlot ?? 0
+                const _d = this.events.push(nowNs + 1, EventKind.PacketDeliver, dup.toNode.index.toU64(), s, 0)
+                this.recorder.push(TraceEntry {
+                        step: this.stepCountVal,
+                        timeNs: nowNs,
+                        kind: TraceKind.Duplicate,
+                        a: dup.fromNode.index.toU64(),
+                        b: dup.toNode.index.toU64()
+                    })
+            }
+        }
+        return true
+    }
+
+    export inout func crashNode(node: NodeId): CrashDiskStats {
+        const idx = node.asUsize()
+        let stats = CrashDiskStats { droppedDirty: 0, tornWrites: 0, persistedDirty: 0, bitrotReads: 0 }
+        if idx < this.disks.len() {
+            stats = this.disks.atMut(idx).simulatePowerLoss(inout this.rng)
+        }
+        this.net.clearInbox(node)
+        this.recorder.push(TraceEntry {
+                step: this.stepCountVal,
+                timeNs: this.backend.nowNs(),
+                kind: TraceKind.Crash,
+                a: node.index.toU64(),
+                b: stats.tornWrites
+            })
+        return stats
+    }
+
+    export inout func assertEvent(id: AssertId, kind: AssertKind, cond: bool) {
+        this.assertions.record(id, kind, cond, this.stepCountVal)
+        if this.assertions.hasHardFailure() {
+            this.recorder.push(TraceEntry {
+                    step: this.stepCountVal,
+                    timeNs: this.backend.nowNs(),
+                    kind: TraceKind.AssertFail,
+                    a: id.toU64(),
+                    b: this.stepCountVal
+                })
+        }
+    }
+
+    export inout func recordTrace(kind: TraceKind, a: u64, b: u64) {
+        this.recorder.push(TraceEntry {
+                step: this.stepCountVal,
+                timeNs: this.backend.nowNs(),
+                kind,
+                a,
+                b
+            })
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Simulation outcome & report
+// -----------------------------------------------------------------------------
+
+export enum SimOutcome: u8 {
+    Completed,
+    TimedOut,
+    AssertionFailed,
+    InvariantFailed
+}
+
+export struct SimReport {
+    export outcome: SimOutcome
+    export completedTasks: u64
+    export steps: u64
+    export virtualMs: u64
+    export virtualNs: u64
+    export traceHash: u64
+    export timedOut: bool
+    export assertSummary: AssertSummary
+    export netStats: NetStats
+}
+
+// -----------------------------------------------------------------------------
+// SimRuntime<B>: top-level deterministic simulation driver
+// -----------------------------------------------------------------------------
+
+export class SimRuntime<B: SimBackend = PalSimBackend> {
+    export world: SimWorld<B>
+    private actors: List<ActorSlot>
+    private nextActorIdVal: u64
+    private completedVal: u64
+    private failedInvariantVal: bool
+    private invariantsCount: usize
+
+    export static func local(
+        seed: Seed,
+        nodeCount: usize,
+        profile: SwarmProfile = SwarmProfile.ideal()
+    ): SimRuntime<LocalSimBackend> uses { Alloc.Heap } {
+        let backend = LocalSimBackend.seeded(seed)
+        let world = SimWorld<LocalSimBackend>.create(backend, seed, nodeCount, profile)
+        return SimRuntime<LocalSimBackend> {
+            world,
+            actors: List<ActorSlot>.new(),
+            nextActorIdVal: 0,
+            completedVal: 0,
+            failedInvariantVal: false,
+            invariantsCount: 0
+        }
+    }
+
+    export static func swarm(
+        seed: Seed,
+        nodeCount: usize
+    ): SimRuntime<LocalSimBackend> uses { Alloc.Heap } {
+        return SimRuntime<LocalSimBackend>.local(seed, nodeCount, SwarmProfile.fromSeed(seed))
+    }
+
+    export static func pal(
+        seed: Seed,
+        nodeCount: usize,
+        profile: SwarmProfile = SwarmProfile.ideal()
+    ): SimRuntime<PalSimBackend> uses { Alloc.Heap } {
+        let backend = PalSimBackend.seeded(seed)
+        let world = SimWorld<PalSimBackend>.create(backend, seed, nodeCount, profile)
+        return SimRuntime<PalSimBackend> {
+            world,
+            actors: List<ActorSlot>.new(),
+            nextActorIdVal: 0,
+            completedVal: 0,
+            failedInvariantVal: false,
+            invariantsCount: 0
+        }
+    }
+
+    // Legacy Sprint 80 helper kept for backwards compatibility with existing
+    // `kor test --sim --seed` suites.
+    export static func seeded(seed: u64): SimRuntime<PalSimBackend> uses { Alloc.Heap } {
+        return SimRuntime<PalSimBackend>.pal(Seed.of(seed), 1, SwarmProfile.ideal())
+    }
+
+    export func now(): SimInstant => this.world.now()
+
+    export func nowMs(): u64 => this.world.backend.nowNs() / NS_PER_MS
+
+    export func clockNs(): u64 => this.world.backend.nowNs()
+
+    export func traceHash(): u64 => this.world.traceHash()
+
+    export func eventCount(): u64 => this.world.backend.eventCount()
+
+    export func stepCount(): u64 => this.world.stepCountVal
+
+    export func flightRecorder(): TraceRing => this.world.recorder
+
+    export func assertions(): AssertRegistry => this.world.assertions
+
+    export inout func sleepMs(ms: u64) {
+        this.world.backend.advanceToNs(this.world.backend.nowNs() + ms * NS_PER_MS)
+    }
+
+    export inout func randU64(): u64 => this.world.backend.nextRandU64()
 
     export inout func randRange(maxExclusive: u64): u64 {
         if maxExclusive == 0 {
@@ -119,101 +639,173 @@ export class SimRuntime {
 
     export inout func randBool(): bool => (this.randU64() & 1) == 1
 
-    export inout func record(label: u64, arg: u64): u64 => simControl(SIM_OP_RECORD, label, arg)
+    export inout func record(label: u64, arg: u64): u64 => this.world.backend.recordEvent(label, arg)
 
-    export inout func injectOomAfter(n: u64): u64 => simControl(SIM_OP_INJECT_OOM, n, 0)
-
-    export inout func injectFsFaultAfter(n: u64, errCode: u32): u64 =>
-    simControl(SIM_OP_INJECT_FS, n, errCode.toU64())
-
-    export inout func injectFault(mask: u32, countdown: u64): u64 =>
-    simControl(SIM_OP_INJECT_FAULT, mask.toU64(), countdown)
-
-    export inout func spawnWork(work: u64, sleepMs: u64) uses { Alloc.Heap } {
-        const t = SimTask {
-            id: this.nextId,
-            state: SimTaskState.Ready,
-            wakeAtMs: 0,
-            remaining: work,
-            sleepMs
-        }
-        this.nextId += 1
-        this.taskTotal += 1
-        this.tasks.push(t)
+    export inout func spawnNode(node: NodeId, sleepNs: u64 = NS_PER_MS): u64 uses { Alloc.Heap } {
+        const id = this.nextActorIdVal
+        this.nextActorIdVal += 1
+        const slotIdx = this.actors.len()
+        this.actors.push(ActorSlot {
+                id,
+                role: ActorRole.Node,
+                node,
+                state: ActorState.Alive,
+                generation: 1,
+                wakeAtNs: this.world.backend.nowNs(),
+                sleepNs,
+                steps: 0
+            })
+        const _ = this.world.events.push(this.world.backend.nowNs(), EventKind.ActorWake, id, slotIdx, 1)
+        return id
     }
 
-    private func isReadyAt(t: SimTask, nowMs: u64): bool {
-        if t.state == SimTaskState.Ready {
-            return true
-        }
-        return t.state == SimTaskState.Sleeping && t.wakeAtMs <= nowMs
+    export inout func spawnNemesis(sleepNs: u64 = 5 * NS_PER_MS): u64 uses { Alloc.Heap } {
+        const id = this.nextActorIdVal
+        this.nextActorIdVal += 1
+        const slotIdx = this.actors.len()
+        this.actors.push(ActorSlot {
+                id,
+                role: ActorRole.Nemesis,
+                node: NodeId.of(0),
+                state: ActorState.Alive,
+                generation: 1,
+                wakeAtNs: this.world.backend.nowNs(),
+                sleepNs,
+                steps: 0
+            })
+        const _ = this.world.events.push(this.world.backend.nowNs(), EventKind.ActorWake, id, slotIdx, 1)
+        return id
     }
 
-    // One deterministic cooperative step: returns the task id that ran, or
-    // SIM_NO_TASK when the queue is empty.
-    export inout func stepOnce(): u64 {
-        loop {
-            const now = this.nowMs()
-            let readyCount: u64 = 0
-            let minWake: u64 = 0
-            let sawSleeping = false
-            for idx in 0..this.tasks.len() {
-                const t = this.tasks.asSlice()[idx]
-                if this.isReadyAt(t, now) {
-                    readyCount += 1
-                } else if t.state == SimTaskState.Sleeping {
-                    if !sawSleeping || t.wakeAtMs < minWake {
-                        minWake = t.wakeAtMs
-                    }
-                    sawSleeping = true
-                }
-            }
-            if readyCount == 0 {
-                if !sawSleeping {
-                    return SIM_NO_TASK
-                }
-                const jump = if minWake > now { minWake - now } else { 0 }
-                this.sleepMs(jump)
+    export inout func addInvariant() {
+        this.invariantsCount += 1
+    }
+
+    export func snapshot(): WorldSnapshot {
+        let alive: u64 = 0
+        let crashed: u64 = 0
+        for i in 0..this.actors.len() {
+            const aOpt = this.actors.get(i)
+            if aOpt == null {
                 continue
             }
-            const pick = this.randRange(readyCount)
-            let chosen: usize = 0
-            let seen: u64 = 0
-            for idx in 0..this.tasks.len() {
-                const t = this.tasks.asSlice()[idx]
-                if this.isReadyAt(t, now) {
-                    if seen == pick {
-                        chosen = idx
-                        break
+            const a = aOpt ?? ActorSlot {
+                id: 0,
+                role: ActorRole.Node,
+                node: NodeId.of(0),
+                state: ActorState.Done,
+                generation: 0,
+                wakeAtNs: 0,
+                sleepNs: 0,
+                steps: 0
+            }
+            if a.state == ActorState.Alive {
+                alive += 1
+            } else if a.state == ActorState.Crashed {
+                crashed += 1
+            }
+        }
+        return WorldSnapshot {
+            step: this.world.stepCountVal,
+            nowNs: this.world.backend.nowNs(),
+            traceHash: this.world.traceHash(),
+            nodeCount: this.world.nodeCountVal,
+            netStats: this.world.net.metrics(),
+            aliveActors: alive,
+            crashedActors: crashed
+        }
+    }
+
+    // Executes one deterministic event from the min-heap. Returns the actor id
+    // executed (or SIM_NO_TASK if the heap is empty).
+    export inout func stepOnce(): u64 uses { Alloc.Heap } {
+        loop {
+            const evOpt = this.world.events.pop()
+            if evOpt == null {
+                return SIM_NO_TASK
+            }
+            const ev = evOpt ?? SimEvent { wakeAtNs: 0, seq: 0, kind: EventKind.ActorWake, target: 0, slot: 0, expectedGen: 0 }
+            this.world.backend.advanceToNs(ev.wakeAtNs)
+            switch ev.kind {
+                case.PacketDeliver => {
+                    const delivered = this.world.net.deliverSlot(ev.slot)
+                    if delivered {
+                        this.world.recordTrace(TraceKind.Recv, ev.target, ev.slot.toU64())
                     }
-                    seen += 1
+                    const _ = this.world.backend.recordEvent(ev.target, ev.wakeAtNs)
+                    this.world.stepCountVal += 1
+                    return ev.target
+                }
+                case.PowerLoss => {
+                    const nid = NodeId.of(ev.target.toU8())
+                    const _ = this.world.crashNode(nid)
+                    this.world.stepCountVal += 1
+                    return ev.target
+                }
+                case.ClockJump => {
+                    const idx = ev.target.toUsize()
+                    if idx < this.world.clocks.len() {
+                        const delta: i64 = (ev.slot as i64) - 5000000000
+                        this.world.clocks.atMut(idx).jumpWall(delta)
+                        this.world.recordTrace(TraceKind.ClockJump, ev.target, delta as u64)
+                    }
+                    this.world.stepCountVal += 1
+                    return ev.target
+                }
+                case.ActorWake => {
+                    if ev.slot >= this.actors.len() {
+                        continue
+                    }
+                    const slotOpt = this.actors.get(ev.slot)
+                    if slotOpt == null {
+                        continue
+                    }
+                    let slot = slotOpt ?? ActorSlot {
+                        id: 0,
+                        role: ActorRole.Node,
+                        node: NodeId.of(0),
+                        state: ActorState.Done,
+                        generation: 0,
+                        wakeAtNs: 0,
+                        sleepNs: 0,
+                        steps: 0
+                    }
+                    // Skip stale cancelled events whose generation no longer matches.
+                    if slot.generation != ev.expectedGen || slot.state != ActorState.Alive {
+                        continue
+                    }
+                    slot.steps += 1
+                    slot.wakeAtNs = ev.wakeAtNs + slot.sleepNs
+                    const _ = this.actors.set(ev.slot, slot)
+                    const _r = this.world.backend.recordEvent(slot.id, ev.wakeAtNs)
+                    this.world.recordTrace(TraceKind.Step, slot.id, slot.steps)
+                    if slot.role == ActorRole.Nemesis && this.world.profile.clockJumpBps > 0 {
+                        if this.world.rng.chance(this.world.profile.clockJumpBps) {
+                            const targetNode = this.world.rng.range(this.world.nodeCountVal.toU64()).toUsize()
+                            if targetNode < this.world.clocks.len() {
+                                const delta: i64 = (this.world.rng.range(10000000000) as i64) - 5000000000
+                                this.world.clocks.atMut(targetNode).jumpWall(delta)
+                                this.world.recordTrace(TraceKind.ClockJump, targetNode.toU64(), delta as u64)
+                            }
+                        }
+                    }
+                    this.world.stepCountVal += 1
+                    return slot.id
                 }
             }
-            let cur = this.tasks.asSlice()[chosen]
-            cur.remaining -= 1
-            if cur.remaining == 0 {
-                cur.state = SimTaskState.Done
-                this.completedVal += 1
-            } else {
-                cur.state = SimTaskState.Sleeping
-                cur.wakeAtMs = now + cur.sleepMs
-            }
-            const id = cur.id
-            const _stored = this.tasks.set(chosen, cur)
-            const _rec = this.record(id, now)
-            this.stepCountVal += 1
-            return id
         }
     }
 
     export inout func run(maxSteps: u64): SimReport uses { Alloc.Heap } {
+        let outcome = SimOutcome.Completed
         let timedOut = false
-        loop {
-            if this.completedVal >= this.taskTotal {
+        while this.world.stepCountVal < maxSteps {
+            if this.world.assertions.hasHardFailure() {
+                outcome = SimOutcome.AssertionFailed
                 break
             }
-            if this.stepCountVal >= maxSteps {
-                timedOut = true
+            if this.failedInvariantVal {
+                outcome = SimOutcome.InvariantFailed
                 break
             }
             const id = this.stepOnce()
@@ -221,12 +813,25 @@ export class SimRuntime {
                 break
             }
         }
+        if outcome == SimOutcome.Completed && !this.world.events.isEmpty() && this.world.stepCountVal >= maxSteps {
+            outcome = SimOutcome.TimedOut
+            timedOut = true
+        }
+        const summary = this.world.assertions.summarize()
+        if outcome == SimOutcome.Completed && summary.failed > 0 {
+            outcome = SimOutcome.AssertionFailed
+        }
+        const ns = this.world.backend.nowNs()
         return SimReport {
+            outcome,
             completedTasks: this.completedVal,
-            steps: this.stepCountVal,
-            virtualMs: this.nowMs(),
-            traceHash: this.traceHash(),
-            timedOut
+            steps: this.world.stepCountVal,
+            virtualMs: ns / NS_PER_MS,
+            virtualNs: ns,
+            traceHash: this.world.traceHash(),
+            timedOut,
+            assertSummary: summary,
+            netStats: this.world.net.metrics()
         }
     }
 }

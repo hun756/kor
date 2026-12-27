@@ -1,0 +1,209 @@
+module std.sim.disk
+
+import std.list { List }
+import std.sim.types {
+    ProbabilityBps,
+    SimErr,
+    SimRng
+}
+
+// =============================================================================
+// Crash-consistent simulated block device with 4 KiB sectors, 512 B atomic
+// subsector torn writes, silent bitrot on read, and power-loss simulation.
+// =============================================================================
+
+export meta const SECTOR_BYTES: usize = 4096
+export meta const ATOMIC_SUBSECTOR: usize = 512
+export meta const SUBSECTORS_PER_SECTOR: usize = 8
+
+export struct DiskFaultProfile {
+    export reorderBps: ProbabilityBps
+    export dropDirtyBps: ProbabilityBps
+    export tornWriteBps: ProbabilityBps
+    export bitrotBps: ProbabilityBps
+
+    export static func reliable(): DiskFaultProfile {
+        return DiskFaultProfile {
+            reorderBps: 0,
+            dropDirtyBps: 0,
+            tornWriteBps: 0,
+            bitrotBps: 0
+        }
+    }
+
+    export static func hostileNvme(): DiskFaultProfile {
+        return DiskFaultProfile {
+            reorderBps: 3500,
+            dropDirtyBps: 2500,
+            tornWriteBps: 2000,
+            bitrotBps: 250
+        }
+    }
+}
+
+export struct CrashDiskStats {
+    export droppedDirty: u64
+    export tornWrites: u64
+    export persistedDirty: u64
+    export bitrotReads: u64
+}
+
+export class SimDisk {
+    private sectorCount: usize
+    private durable: List<u8>
+    private pending: List<u8>
+    private dirty: List<bool>
+    private profile: DiskFaultProfile
+    private writesVal: u64
+    private fsyncsVal: u64
+    private tornWritesVal: u64
+    private bitrotReadsVal: u64
+
+    export static func create(sectorCount: usize, profile: DiskFaultProfile): SimDisk uses { Alloc.Heap } {
+        const totalBytes = sectorCount * SECTOR_BYTES
+        let durable = List<u8>.withCapacity(totalBytes)
+        let pending = List<u8>.withCapacity(totalBytes)
+        for _i in 0..totalBytes {
+            durable.push(0)
+            pending.push(0)
+        }
+        let dirty = List<bool>.withCapacity(sectorCount)
+        for _s in 0..sectorCount {
+            dirty.push(false)
+        }
+        return SimDisk {
+            sectorCount,
+            durable,
+            pending,
+            dirty,
+            profile,
+            writesVal: 0,
+            fsyncsVal: 0,
+            tornWritesVal: 0,
+            bitrotReadsVal: 0
+        }
+    }
+
+    @inline(.always)
+    export func sectors(): usize => this.sectorCount
+
+    @inline(.always)
+    export func writes(): u64 => this.writesVal
+
+    @inline(.always)
+    export func fsyncs(): u64 => this.fsyncsVal
+
+    @inline(.always)
+    export func tornWrites(): u64 => this.tornWritesVal
+
+    export inout func setProfile(profile: DiskFaultProfile) {
+        this.profile = profile
+    }
+
+    export inout func readSector(sector: usize, inout out: u8[], inout rng: SimRng): SimErr {
+        if sector >= this.sectorCount {
+            return SimErr.BadSector
+        }
+        if out.len < SECTOR_BYTES {
+            return SimErr.OutOfBounds
+        }
+        const base = sector * SECTOR_BYTES
+        for i in 0..SECTOR_BYTES {
+            const b = this.pending.get(base + i) ?? 0
+            out[i] = b
+        }
+        if this.profile.bitrotBps > 0 && rng.chance(this.profile.bitrotBps) {
+            const off = rng.range(SECTOR_BYTES.toU64()).toUsize()
+            const bit = (1 as u8) << (rng.range(8).toU8())
+            out[off] = out[off] ^ bit
+            this.bitrotReadsVal += 1
+        }
+        return SimErr.None
+    }
+
+    export inout func writeSector(sector: usize, data: u8[]): SimErr {
+        if sector >= this.sectorCount {
+            return SimErr.BadSector
+        }
+        if data.len < SECTOR_BYTES {
+            return SimErr.OutOfBounds
+        }
+        const base = sector * SECTOR_BYTES
+        for i in 0..SECTOR_BYTES {
+            const _ = this.pending.set(base + i, data[i])
+        }
+        const _ = this.dirty.set(sector, true)
+        this.writesVal += 1
+        return SimErr.None
+    }
+
+    export inout func fsync() {
+        for s in 0..this.sectorCount {
+            const isDirty = this.dirty.get(s) ?? false
+            if !isDirty {
+                continue
+            }
+            const base = s * SECTOR_BYTES
+            for i in 0..SECTOR_BYTES {
+                const b = this.pending.get(base + i) ?? 0
+                const _ = this.durable.set(base + i, b)
+            }
+            const _ = this.dirty.set(s, false)
+        }
+        this.fsyncsVal += 1
+    }
+
+    // Simulates sudden power loss: dirty sectors may be dropped (reverting to
+    // durable), torn at a 512-byte atomic subsector boundary (prefix from
+    // pending, suffix from durable), or flushed to durable.
+    export inout func simulatePowerLoss(inout rng: SimRng): CrashDiskStats {
+        let droppedDirty: u64 = 0
+        let tornNow: u64 = 0
+        let persistedDirty: u64 = 0
+
+        for s in 0..this.sectorCount {
+            const isDirty = this.dirty.get(s) ?? false
+            if !isDirty {
+                continue
+            }
+            const base = s * SECTOR_BYTES
+            if rng.chance(this.profile.dropDirtyBps) {
+                // Revert pending to durable.
+                for i in 0..SECTOR_BYTES {
+                    const b = this.durable.get(base + i) ?? 0
+                    const _ = this.pending.set(base + i, b)
+                }
+                droppedDirty += 1
+            } else if rng.chance(this.profile.tornWriteBps) {
+                // Commit 1..7 atomic 512 B subsectors, leave the rest durable.
+                const keepSub = (1 + rng.range((SUBSECTORS_PER_SECTOR - 1).toU64())).toUsize()
+                const split = keepSub * ATOMIC_SUBSECTOR
+                for i in 0..split {
+                    const b = this.pending.get(base + i) ?? 0
+                    const _ = this.durable.set(base + i, b)
+                }
+                for i in split..SECTOR_BYTES {
+                    const b = this.durable.get(base + i) ?? 0
+                    const _ = this.pending.set(base + i, b)
+                }
+                tornNow += 1
+                this.tornWritesVal += 1
+            } else {
+                // Dirty sector happened to reach non-volatile media before loss.
+                for i in 0..SECTOR_BYTES {
+                    const b = this.pending.get(base + i) ?? 0
+                    const _ = this.durable.set(base + i, b)
+                }
+                persistedDirty += 1
+            }
+            const _ = this.dirty.set(s, false)
+        }
+
+        return CrashDiskStats {
+            droppedDirty,
+            tornWrites: tornNow,
+            persistedDirty,
+            bitrotReads: this.bitrotReadsVal
+        }
+    }
+}
