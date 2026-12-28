@@ -1,0 +1,90 @@
+// #expect_result(42)
+module conformance.kor1_fntype_realm_and_maps_ok
+
+import core.atomic {
+    Atomic,
+    Ordering
+}
+import std.flat_map { newU64 }
+import std.frozen_map { FrozenMap }
+import std.map { IntMap, StrMap, SymMap }
+import std.string { String }
+import sys.sync { CancelErr, Mutex }
+
+// A fn-type realm ceiling: callbacks passed here may only use the declared
+// realm, and both closures and named functions are checked at the coercion
+// point.
+export func runAtomicCallback(op: fn(): void realm AtomicOnly) uses { Atomic } {
+    op()
+}
+
+func atomicTick() uses { Atomic } {
+    let a = Atomic<u64>.new(40)
+    const _ = a.fetchAdd(1, Ordering.Relaxed)
+}
+
+func withMutex(inout m: Mutex<i32>): i32 ! CancelErr uses { Suspend, Lock, Alloc.Heap } {
+    try Mutex.withLock(inout m, fn(inout v: i32) {
+            let scratch = String.fromStr("ok")
+            v += scratch.asStr().len.toI32()
+        })
+    return 0
+}
+
+export func main(): i32 uses { Alloc.Heap, Atomic, Suspend, Lock } {
+    // Named function passed through the fn-type realm.
+    runAtomicCallback(atomicTick)
+    // Closure passed through the same fn-type realm.
+    runAtomicCallback(fn() { atomicTick() })
+    let atom = Atomic<u64>.new(40)
+    if atom.fetchAdd(1, Ordering.Acquire) != 40 {
+        return 1
+    }
+
+    // Legacy std.map types stay usable alongside the RFC-0017 map surfaces.
+    let sm = SymMap<i32>.new()
+    const _ = sm.insert(1, 40)
+    if sm.get(1).unwrap() != 40 {
+        return 2
+    }
+    let im = IntMap<i32>.new()
+    const _ = im.insert(7, 41)
+    if im.get(7).unwrap() != 41 {
+        return 3
+    }
+    let stm = StrMap<i32>.new()
+    const _ = stm.insert("key", 41)
+    if stm.get("key").unwrap() != 41 {
+        return 4
+    }
+
+    // FlatMap leaseRef (`yield in V?`) and FrozenMap snapshot queries.
+    let fm = newU64<i32>(8)
+    const k: u64 = 9
+    fm.insert(k, 40)
+    if const v = fm.leaseRef(k) {
+        if v != 40 {
+            return 5
+        }
+    } else {
+        return 6
+    }
+    if fm.leaseRef(12345) != null {
+        return 7
+    }
+    let fz = FrozenMap<u64, i32>.fromFlatMap(inout fm)
+    if fz.len() != 1 || !fz.contains(k) || fz.get(k).unwrap() != 40 {
+        return 8
+    }
+
+    // sys.sync callback realm (LockBody) with a heap-using callback.
+    let m = Mutex<i32>.new(40)
+    const rc = withMutex(inout m) catch 1
+    if rc != 0 {
+        return 9
+    }
+    if m.borrow() != 42 {
+        return 10
+    }
+    return 42
+}
