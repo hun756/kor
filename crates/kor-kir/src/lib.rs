@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
-//! Universal RVSDG intermediate representation, verifier, and KBC2 codec.
+//! KOR-native RVSDG intermediate representation, verifier, and KBC2/KBC3 codec.
 //!
 //! This crate is L3: it must only depend on L0 crates and L3 siblings. It never
 //! imports syntax, HIR, semantic-analysis, or query-database types.
+//! See RFC-0014 Rev 5 for the current structural audit and KBC4 two-tier roadmap.
 
 pub mod builder;
 pub mod ir;
