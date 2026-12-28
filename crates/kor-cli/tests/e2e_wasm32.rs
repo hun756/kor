@@ -12,7 +12,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use kor_kir::{CallingConv, KirBuilder, KirOp, KirType, KirTypeId, KirValId, Omega, emit_kbc};
+use kor_kir::{
+    CallingConv, KirBuilder, KirOp, KirRegionId, KirType, KirTypeId, KirValId, Omega, emit_kbc,
+};
 
 fn kor() -> &'static str {
     env!("CARGO_BIN_EXE_kor")
@@ -1040,4 +1042,610 @@ fn wasm32_rejects_unsupported_native_os_import_cleanly() {
     );
     assert!(!wasm.exists(), "no wasm output may be written on rejection");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn finish_wide_lambda(
+    builder: &mut KirBuilder,
+    name: &str,
+    params: Vec<KirTypeId>,
+    results: Vec<KirTypeId>,
+    region: KirRegionId,
+) {
+    let sig = builder.ty_fn_sig(params, results);
+    let draft = builder.begin_lambda(name, sig, CallingConv::Kor);
+    builder.finish_lambda(draft, region);
+}
+
+fn cast(builder: &mut KirBuilder, val: KirValId, dst_ty: KirTypeId) -> KirValId {
+    builder
+        .emit_op(KirOp::IntCast { val, dst_ty }, vec![dst_ty])
+        .unwrap()[0]
+}
+
+fn construct_u128(
+    builder: &mut KirBuilder,
+    lo: KirValId,
+    hi: KirValId,
+    wide_ty: KirTypeId,
+) -> KirValId {
+    let lo128 = cast(builder, lo, wide_ty);
+    let hi128 = cast(builder, hi, wide_ty);
+    let shift = builder.emit_const_int(wide_ty, 64).unwrap();
+    let shifted = builder
+        .emit_op(KirOp::ShlExact(hi128, shift), vec![wide_ty])
+        .unwrap()[0];
+    builder
+        .emit_op(KirOp::BitOr(lo128, shifted), vec![wide_ty])
+        .unwrap()[0]
+}
+
+fn fold_u128(
+    builder: &mut KirBuilder,
+    value: KirValId,
+    wide_ty: KirTypeId,
+    u64_ty: KirTypeId,
+) -> KirValId {
+    let mask = builder.emit_const_int(wide_ty, u64::MAX as i128).unwrap();
+    let lo = builder
+        .emit_op(KirOp::BitAnd(value, mask), vec![wide_ty])
+        .unwrap()[0];
+    let shift = builder.emit_const_int(wide_ty, 64).unwrap();
+    let hi = builder
+        .emit_op(KirOp::ShrExact(value, shift), vec![wide_ty])
+        .unwrap()[0];
+    let lo64 = cast(builder, lo, u64_ty);
+    let hi64 = cast(builder, hi, u64_ty);
+    builder
+        .emit_op(KirOp::BitXor(lo64, hi64), vec![u64_ty])
+        .unwrap()[0]
+}
+
+fn add_bin_u128_export(builder: &mut KirBuilder, name: &str, kind: &str) {
+    let wide_ty = builder.ty(KirType::U128);
+    let u64_ty = builder.ty(KirType::U64);
+    let a = builder.alloc_value(u64_ty);
+    let b = builder.alloc_value(u64_ty);
+    let region = builder.begin_region(vec![a, b]).unwrap();
+    let wa = cast(builder, a, wide_ty);
+    let wb = cast(builder, b, wide_ty);
+    let value = match kind {
+        "add_exact" => builder
+            .emit_op(KirOp::AddExact(wa, wb), vec![wide_ty])
+            .unwrap()[0],
+        "add_wrap" => builder
+            .emit_op(KirOp::AddWrap(wa, wb), vec![wide_ty])
+            .unwrap()[0],
+        "sub_exact" => builder
+            .emit_op(KirOp::SubExact(wa, wb), vec![wide_ty])
+            .unwrap()[0],
+        "sub_wrap" => builder
+            .emit_op(KirOp::SubWrap(wa, wb), vec![wide_ty])
+            .unwrap()[0],
+        "mul_exact" => builder
+            .emit_op(KirOp::MulExact(wa, wb), vec![wide_ty])
+            .unwrap()[0],
+        "mul_wrap" => builder
+            .emit_op(KirOp::MulWrap(wa, wb), vec![wide_ty])
+            .unwrap()[0],
+        "div" => builder
+            .emit_op(KirOp::DivExact(wa, wb), vec![wide_ty])
+            .unwrap()[0],
+        "rem" => builder
+            .emit_op(KirOp::RemExact(wa, wb), vec![wide_ty])
+            .unwrap()[0],
+        "and" => builder
+            .emit_op(KirOp::BitAnd(wa, wb), vec![wide_ty])
+            .unwrap()[0],
+        "or" => builder
+            .emit_op(KirOp::BitOr(wa, wb), vec![wide_ty])
+            .unwrap()[0],
+        "xor" => builder
+            .emit_op(KirOp::BitXor(wa, wb), vec![wide_ty])
+            .unwrap()[0],
+        _ => panic!("unknown kind {kind}"),
+    };
+    let folded = fold_u128(builder, value, wide_ty, u64_ty);
+    builder.finish_region(region, vec![folded]).unwrap();
+    finish_wide_lambda(
+        builder,
+        &format!("__kabi_export__{name}"),
+        vec![u64_ty, u64_ty],
+        vec![u64_ty],
+        region,
+    );
+}
+
+fn add_shift_export(
+    builder: &mut KirBuilder,
+    name: &str,
+    left: bool,
+    signed: bool,
+    narrow_rhs: bool,
+) {
+    let wide_ty = builder.ty(if signed { KirType::I128 } else { KirType::U128 });
+    let u64_ty = builder.ty(KirType::U64);
+    let u32_ty = builder.ty(KirType::U32);
+    let a = builder.alloc_value(u64_ty);
+    let b = builder.alloc_value(u64_ty);
+    let s = builder.alloc_value(u64_ty);
+    let region = builder.begin_region(vec![a, b, s]).unwrap();
+    let wide = construct_u128(builder, a, b, wide_ty);
+    let s32 = cast(builder, s, u32_ty);
+    let shift = if narrow_rhs {
+        s32
+    } else {
+        cast(builder, s32, wide_ty)
+    };
+    let value = if left {
+        builder
+            .emit_op(KirOp::ShlExact(wide, shift), vec![wide_ty])
+            .unwrap()[0]
+    } else {
+        builder
+            .emit_op(KirOp::ShrExact(wide, shift), vec![wide_ty])
+            .unwrap()[0]
+    };
+    let folded = if signed {
+        let u128_ty = builder.ty(KirType::U128);
+        let as_u128 = cast(builder, value, u128_ty);
+        fold_u128(builder, as_u128, u128_ty, u64_ty)
+    } else {
+        fold_u128(builder, value, wide_ty, u64_ty)
+    };
+    builder.finish_region(region, vec![folded]).unwrap();
+    finish_wide_lambda(
+        builder,
+        &format!("__kabi_export__{name}"),
+        vec![u64_ty, u64_ty, u64_ty],
+        vec![u64_ty],
+        region,
+    );
+}
+
+fn add_cmp_export(builder: &mut KirBuilder, name: &str, signed: bool, op: &str) {
+    let wide_ty = builder.ty(if signed { KirType::I128 } else { KirType::U128 });
+    let arg_ty = builder.ty(if signed { KirType::I64 } else { KirType::U64 });
+    let bool_ty = builder.ty_bool();
+    let a = builder.alloc_value(arg_ty);
+    let b = builder.alloc_value(arg_ty);
+    let region = builder.begin_region(vec![a, b]).unwrap();
+    let wa = cast(builder, a, wide_ty);
+    let wb = cast(builder, b, wide_ty);
+    let op_node = match op {
+        "eq" => KirOp::CmpEq(wa, wb),
+        "ne" => KirOp::CmpNe(wa, wb),
+        "lt" => KirOp::CmpSlt(wa, wb),
+        "le" => KirOp::CmpSle(wa, wb),
+        "gt" => KirOp::CmpSgt(wa, wb),
+        "ge" => KirOp::CmpSge(wa, wb),
+        _ => panic!("unknown cmp {op}"),
+    };
+    let cmp = builder.emit_op(op_node, vec![bool_ty]).unwrap()[0];
+    builder.finish_region(region, vec![cmp]).unwrap();
+    finish_wide_lambda(
+        builder,
+        &format!("__kabi_export__{name}"),
+        vec![arg_ty, arg_ty],
+        vec![bool_ty],
+        region,
+    );
+}
+
+fn add_signed_div_export(builder: &mut KirBuilder, name: &str, is_rem: bool) {
+    let wide_ty = builder.ty(KirType::I128);
+    let i64_ty = builder.ty(KirType::I64);
+    let a = builder.alloc_value(i64_ty);
+    let b = builder.alloc_value(i64_ty);
+    let region = builder.begin_region(vec![a, b]).unwrap();
+    let wa = cast(builder, a, wide_ty);
+    let wb = cast(builder, b, wide_ty);
+    let op = if is_rem {
+        KirOp::RemExact(wa, wb)
+    } else {
+        KirOp::DivExact(wa, wb)
+    };
+    let value = builder.emit_op(op, vec![wide_ty]).unwrap()[0];
+    let narrowed = cast(builder, value, i64_ty);
+    builder.finish_region(region, vec![narrowed]).unwrap();
+    finish_wide_lambda(
+        builder,
+        &format!("__kabi_export__{name}"),
+        vec![i64_ty, i64_ty],
+        vec![i64_ty],
+        region,
+    );
+}
+
+fn add_not_export(builder: &mut KirBuilder) {
+    let wide_ty = builder.ty(KirType::U128);
+    let u64_ty = builder.ty(KirType::U64);
+    let a = builder.alloc_value(u64_ty);
+    let region = builder.begin_region(vec![a]).unwrap();
+    let wa = cast(builder, a, wide_ty);
+    let value = builder.emit_op(KirOp::BitNot(wa), vec![wide_ty]).unwrap()[0];
+    let folded = fold_u128(builder, value, wide_ty, u64_ty);
+    builder.finish_region(region, vec![folded]).unwrap();
+    finish_wide_lambda(
+        builder,
+        "__kabi_export__not",
+        vec![u64_ty],
+        vec![u64_ty],
+        region,
+    );
+}
+
+fn add_const_export(builder: &mut KirBuilder) {
+    let wide_ty = builder.ty(KirType::U128);
+    let u64_ty = builder.ty(KirType::U64);
+    let region = builder.begin_region(Vec::new()).unwrap();
+    let value = builder
+        .emit_const_int(
+            wide_ty,
+            0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128 as i128,
+        )
+        .unwrap();
+    let folded = fold_u128(builder, value, wide_ty, u64_ty);
+    builder.finish_region(region, vec![folded]).unwrap();
+    finish_wide_lambda(
+        builder,
+        "__kabi_export__const_wide",
+        Vec::new(),
+        vec![u64_ty],
+        region,
+    );
+}
+
+fn add_mem_export(builder: &mut KirBuilder) {
+    let wide_ty = builder.ty(KirType::U128);
+    let u64_ty = builder.ty(KirType::U64);
+    let state_ty = builder.ty_state_mem();
+    let ptr_ty = builder.ty(KirType::Ptr {
+        pointee: wide_ty,
+        mutable: true,
+    });
+    let st0 = builder.alloc_value(state_ty);
+    let a = builder.alloc_value(u64_ty);
+    let b = builder.alloc_value(u64_ty);
+    let region = builder.begin_region(vec![st0, a, b]).unwrap();
+    let wide = construct_u128(builder, a, b, wide_ty);
+    let slot = builder
+        .emit_op(KirOp::StackSlot { elem_ty: wide_ty }, vec![ptr_ty])
+        .unwrap()[0];
+    let st1 = builder
+        .emit_op(
+            KirOp::MemStore {
+                mem: st0,
+                ptr: slot,
+                value: wide,
+            },
+            vec![state_ty],
+        )
+        .unwrap()[0];
+    let loaded = builder
+        .emit_op(
+            KirOp::MemLoad {
+                mem: st1,
+                ptr: slot,
+            },
+            vec![wide_ty, state_ty],
+        )
+        .unwrap();
+    builder
+        .emit_op(KirOp::Consume(loaded[1]), Vec::new())
+        .unwrap();
+    let folded = fold_u128(builder, loaded[0], wide_ty, u64_ty);
+    builder.finish_region(region, vec![folded]).unwrap();
+    finish_wide_lambda(
+        builder,
+        "__kabi_export__mem_roundtrip",
+        vec![state_ty, u64_ty, u64_ty],
+        vec![u64_ty],
+        region,
+    );
+}
+
+fn add_mul4_export(builder: &mut KirBuilder, name: &str, kind: &str) {
+    let wide_ty = builder.ty(KirType::U128);
+    let u64_ty = builder.ty(KirType::U64);
+    let a = builder.alloc_value(u64_ty);
+    let b = builder.alloc_value(u64_ty);
+    let c = builder.alloc_value(u64_ty);
+    let d = builder.alloc_value(u64_ty);
+    let region = builder.begin_region(vec![a, b, c, d]).unwrap();
+    let x = construct_u128(builder, a, b, wide_ty);
+    let y = construct_u128(builder, c, d, wide_ty);
+    let op = match kind {
+        "add_exact" => KirOp::AddExact(x, y),
+        "add_wrap" => KirOp::AddWrap(x, y),
+        "sub_exact" => KirOp::SubExact(x, y),
+        "sub_wrap" => KirOp::SubWrap(x, y),
+        "mul_exact" => KirOp::MulExact(x, y),
+        "mul_wrap" => KirOp::MulWrap(x, y),
+        _ => panic!("unknown kind {kind}"),
+    };
+    let value = builder.emit_op(op, vec![wide_ty]).unwrap()[0];
+    let folded = fold_u128(builder, value, wide_ty, u64_ty);
+    builder.finish_region(region, vec![folded]).unwrap();
+    finish_wide_lambda(
+        builder,
+        &format!("__kabi_export__{name}"),
+        vec![u64_ty, u64_ty, u64_ty, u64_ty],
+        vec![u64_ty],
+        region,
+    );
+}
+
+fn add_wide_call_export(builder: &mut KirBuilder) {
+    let wide_ty = builder.ty(KirType::U128);
+    let u64_ty = builder.ty(KirType::U64);
+    // Private helper taking/returning u128 values through the ABI.
+    let x = builder.alloc_value(wide_ty);
+    let y = builder.alloc_value(wide_ty);
+    let helper_region = builder.begin_region(vec![x, y]).unwrap();
+    let sum = builder
+        .emit_op(KirOp::AddWrap(x, y), vec![wide_ty])
+        .unwrap()[0];
+    builder.finish_region(helper_region, vec![sum]).unwrap();
+    let helper_sig = builder.ty_fn_sig(vec![wide_ty, wide_ty], vec![wide_ty]);
+    let helper_draft = builder.begin_lambda("wide_helper", helper_sig, CallingConv::Kor);
+    let helper = builder.finish_lambda(helper_draft, helper_region);
+
+    let a = builder.alloc_value(u64_ty);
+    let b = builder.alloc_value(u64_ty);
+    let region = builder.begin_region(vec![a, b]).unwrap();
+    let wa = construct_u128(builder, a, b, wide_ty);
+    let wb = construct_u128(builder, b, a, wide_ty);
+    let called = builder
+        .emit_call(helper, vec![wa, wb], vec![wide_ty])
+        .unwrap();
+    let folded = fold_u128(builder, called[0], wide_ty, u64_ty);
+    builder.finish_region(region, vec![folded]).unwrap();
+    finish_wide_lambda(
+        builder,
+        "__kabi_export__wide_call",
+        vec![u64_ty, u64_ty],
+        vec![u64_ty],
+        region,
+    );
+}
+
+fn wide_module() -> Omega {
+    let mut builder = KirBuilder::new("wasm-wide");
+    for (name, kind) in [
+        ("add_exact", "add_exact"),
+        ("add_wrap", "add_wrap"),
+        ("sub_exact", "sub_exact"),
+        ("sub_wrap", "sub_wrap"),
+        ("mul_exact", "mul_exact"),
+        ("mul_wrap", "mul_wrap"),
+        ("div", "div"),
+        ("rem", "rem"),
+        ("and", "and"),
+        ("or", "or"),
+        ("xor", "xor"),
+    ] {
+        add_bin_u128_export(&mut builder, name, kind);
+    }
+    add_shift_export(&mut builder, "shl", true, false, false);
+    add_shift_export(&mut builder, "shr_u", false, false, false);
+    add_shift_export(&mut builder, "shr_s", false, true, false);
+    add_shift_export(&mut builder, "shl_u32", true, false, true);
+    add_shift_export(&mut builder, "shr_s_u32", false, true, true);
+    for (signed, prefix) in [(false, "u"), (true, "i")] {
+        for op in ["eq", "ne", "lt", "le", "gt", "ge"] {
+            add_cmp_export(&mut builder, &format!("cmp_{prefix}_{op}"), signed, op);
+        }
+    }
+    add_signed_div_export(&mut builder, "sdiv", false);
+    add_signed_div_export(&mut builder, "srem", true);
+    add_not_export(&mut builder);
+    add_const_export(&mut builder);
+    add_mul4_export(&mut builder, "add4_exact", "add_exact");
+    add_mul4_export(&mut builder, "add4_wrap", "add_wrap");
+    add_mul4_export(&mut builder, "sub4_exact", "sub_exact");
+    add_mul4_export(&mut builder, "sub4_wrap", "sub_wrap");
+    add_mul4_export(&mut builder, "mul4_exact", "mul_exact");
+    add_mul4_export(&mut builder, "mul4_wrap", "mul_wrap");
+    add_mem_export(&mut builder);
+    add_wide_call_export(&mut builder);
+    builder.finish()
+}
+
+const DRIVER_JS: &str = r##"
+const fs = require('fs');
+const bytes = fs.readFileSync(process.argv[2]);
+(async () => {
+  const { instance } = await WebAssembly.instantiate(bytes, {});
+  const e = instance.exports;
+  const U64 = (1n << 64n) - 1n;
+  const U128 = (1n << 128n) - 1n;
+  const u128 = (x) => BigInt.asUintN(128, x);
+  const i128 = (x) => BigInt.asIntN(128, x);
+  const fold = (x) => BigInt.asUintN(64, u128(x) ^ (u128(x) >> 64n));
+  const fails = [];
+  const norm = (v) => typeof v === 'bigint' ? BigInt.asUintN(64, v) : v;
+  const check = (name, got, want) => {
+    got = norm(got);
+    want = norm(want);
+    const ok = got === want;
+    console.log((ok ? 'ok   ' : 'FAIL ') + name + ' got=' + got + ' want=' + want);
+    if (!ok) fails.push(name);
+  };
+  const bins = [
+    ['add_exact', (a, b) => a + b],
+    ['add_wrap', (a, b) => u128(a + b)],
+    ['sub_exact', (a, b) => a - b],
+    ['sub_wrap', (a, b) => u128(a - b)],
+    ['mul_exact', (a, b) => a * b],
+    ['mul_wrap', (a, b) => u128(a * b)],
+    ['div', (a, b) => a / b],
+    ['rem', (a, b) => a % b],
+    ['and', (a, b) => a & b],
+    ['or', (a, b) => a | b],
+    ['xor', (a, b) => a ^ b],
+  ];
+  const pairs = [
+    [0n, 0n],
+    [1n, 1n],
+    [0xFFFFFFFFFFFFFFFFn, 0x123456789ABCDEF0n],
+    [0x9E3779B97F4A7C15n, 0xBF58476D1CE4E5B9n],
+  ];
+  for (const [name, fn] of bins) {
+    for (const [a, b] of pairs) {
+      if ((name === 'div' || name === 'rem') && b === 0n) continue;
+      if (name === 'sub_exact' && a < b) continue;
+      check(name + '(' + a + ',' + b + ')', e[name](a, b), fold(fn(a, b)));
+    }
+  }
+  for (const [a, b] of [[100n, 7n], [-100n, 7n], [100n, -7n], [-100n, -7n], [-1n, 2n]]) {
+    check('sdiv ' + a + ' ' + b, e.sdiv(a, b), a / b);
+    check('srem ' + a + ' ' + b, e.srem(a, b), a % b);
+  }
+  check('not(0)', e.not(0n), fold(~0n));
+  check('not(1)', e.not(1n), fold(~1n));
+  check('not(u64max)', e.not(U64), fold(~U64));
+  check('const_wide', e.const_wide(), fold(0x0123456789abcdeffedcba9876543210n));
+
+  const shift_pairs = [
+    [0xFFFFFFFFFFFFFFFFn, 0x0123456789ABCDEFn, 0n],
+    [0xFFFFFFFFFFFFFFFFn, 0x0123456789ABCDEFn, 1n],
+    [0xFFFFFFFFFFFFFFFFn, 0x0123456789ABCDEFn, 63n],
+    [0xFFFFFFFFFFFFFFFFn, 0x0123456789ABCDEFn, 64n],
+    [0xFFFFFFFFFFFFFFFFn, 0x0123456789ABCDEFn, 65n],
+    [0xFFFFFFFFFFFFFFFFn, 0x0123456789ABCDEFn, 127n],
+    [0x8000000000000000n, 0x8000000000000000n, 7n],
+    [0x7FFFFFFFFFFFFFFFn, 0x7FFFFFFFFFFFFFFFn, 9n],
+  ];
+  for (const [lo, hi, s] of shift_pairs) {
+    const x = (hi << 64n) | lo;
+    check('shl ' + x + ' << ' + s, e.shl(lo, hi, s), fold(u128(x << BigInt(s))));
+    check('shl_u32 ' + x + ' << ' + s, e.shl_u32(lo, hi, s), fold(u128(x << BigInt(s))));
+    check('shr_u ' + x + ' >> ' + s, e.shr_u(lo, hi, s), fold(u128(x) >> BigInt(s)));
+    const sx = i128(x);
+    check('shr_s ' + sx + ' >> ' + s, e.shr_s(lo, hi, s), fold(u128(sx >> BigInt(s))));
+    check('shr_s_u32 ' + sx + ' >> ' + s, e.shr_s_u32(lo, hi, s), fold(u128(sx >> BigInt(s))));
+  }
+
+  const cmp_pairs_u = [
+    [0n, 0n],
+    [1n, 2n],
+    [2n, 1n],
+    [0xFFFFFFFFFFFFFFFFn, 0xFFFFFFFFFFFFFFFFn],
+    [0xFFFFFFFFFFFFFFFFn, 1n],
+  ];
+  for (const [a, b] of cmp_pairs_u) {
+    check('cmp_u_eq', e.cmp_u_eq(a, b), (a === b ? 1 : 0));
+    check('cmp_u_ne', e.cmp_u_ne(a, b), (a !== b ? 1 : 0));
+    check('cmp_u_lt', e.cmp_u_lt(a, b), (a < b ? 1 : 0));
+    check('cmp_u_le', e.cmp_u_le(a, b), (a <= b ? 1 : 0));
+    check('cmp_u_gt', e.cmp_u_gt(a, b), (a > b ? 1 : 0));
+    check('cmp_u_ge', e.cmp_u_ge(a, b), (a >= b ? 1 : 0));
+  }
+  const cmp_pairs_i = [
+    [0n, 0n],
+    [1n, -1n],
+    [-1n, 1n],
+    [BigInt.asIntN(64, 0x8000000000000000n), BigInt.asIntN(64, 0x7FFFFFFFFFFFFFFFn)],
+    [BigInt.asIntN(64, 0xFFFFFFFFFFFFFFFFn), BigInt.asIntN(64, 0xFFFFFFFFFFFFFFFEn)],
+  ];
+  for (const [a, b] of cmp_pairs_i) {
+    check('cmp_i_eq', e.cmp_i_eq(a, b), (a === b ? 1 : 0));
+    check('cmp_i_ne', e.cmp_i_ne(a, b), (a !== b ? 1 : 0));
+    check('cmp_i_lt', e.cmp_i_lt(a, b), (a < b ? 1 : 0));
+    check('cmp_i_le', e.cmp_i_le(a, b), (a <= b ? 1 : 0));
+    check('cmp_i_gt', e.cmp_i_gt(a, b), (a > b ? 1 : 0));
+    check('cmp_i_ge', e.cmp_i_ge(a, b), (a >= b ? 1 : 0));
+  }
+
+  const mul4_cases = [
+    [0n, 0x8000000000000000n, 1n, 0n],
+    [0xFFFFFFFFFFFFFFFFn, 0xFFFFFFFFFFFFFFFFn, 1n, 0n],
+    [0n, 1n, 0x8000000000000000n, 0n],
+    [0x123456789ABCDEF0n, 0x7EDCBA9876543210n, 2n, 0n],
+  ];
+  for (const [a, b, c, d] of mul4_cases) {
+    const x = (b << 64n) | a;
+    const y = (d << 64n) | c;
+    check('mul4_exact', e.mul4_exact(a, b, c, d), fold(u128(x * y)));
+    check('mul4_wrap', e.mul4_wrap(a, b, c, d), fold(u128(x * y)));
+  }
+  check('mul4_wrap overflow', e.mul4_wrap(0n, 1n, 0n, 1n), 0n);
+  check('mul4_wrap max', e.mul4_wrap(0xFFFFFFFFFFFFFFFFn, 0xFFFFFFFFFFFFFFFFn, 0xFFFFFFFFFFFFFFFFn, 0xFFFFFFFFFFFFFFFFn), 1n);
+  const lo = 0x1122334455667788n;
+  const hi = 0x99AABBCCDDEEFF00n;
+  const x = (hi << 64n) | lo;
+  const y = (hi << 64n) | lo;
+  check('add4_wrap cross carry', e.add4_wrap(lo, hi, lo, hi), fold(u128(x + y)));
+  check('add4_wrap max+1', e.add4_wrap(0xFFFFFFFFFFFFFFFFn, 0xFFFFFFFFFFFFFFFFn, 1n, 0n), 0n);
+  check('sub4_wrap cross borrow', e.sub4_wrap(lo, hi, lo, hi), 0n);
+  check('sub4_wrap underflow', e.sub4_wrap(0n, 0n, 1n, 0n), 0n);
+  check('sub4_wrap high borrow', e.sub4_wrap(0n, 1n, 1n, 0n), 0xFFFFFFFFFFFFFFFFn);
+  const traps = (name, fn) => {
+    let trapped = false;
+    try { fn(); } catch (err) { trapped = true; }
+    check(name + ' traps', trapped, true);
+  };
+  traps('add4_exact overflow', () => e.add4_exact(0xFFFFFFFFFFFFFFFFn, 0xFFFFFFFFFFFFFFFFn, 1n, 0n));
+  traps('sub4_exact underflow', () => e.sub4_exact(0n, 0n, 1n, 0n));
+  traps('mul4_exact overflow', () => e.mul4_exact(0n, 1n, 0n, 1n));
+  check('mem_roundtrip', e.mem_roundtrip(0x1122334455667788n, 0x99AABBCCDDEEFF00n), fold(0x99AABBCCDDEEFF001122334455667788n));
+  check('wide_call', e.wide_call(0x1122334455667788n, 0x99AABBCCDDEEFF00n), fold(0x99AABBCCDDEEFF001122334455667788n + 0x112233445566778899AABBCCDDEEFF00n));
+  if (fails.length) { console.log('FAILURES:', fails.join(',')); process.exit(1); }
+  console.log('ALL_OK');
+})().catch((err) => { console.log('ERR', err.stack || err.message); process.exit(2); });
+"##;
+
+#[test]
+fn wasm32_wide_integer_ops_run_live_in_node() {
+    if !node_available() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("kor-e2e-wasm32-wide-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let kbc = dir.join("wide.kbc");
+    let wasm = dir.join("wide.wasm");
+    let omega = wide_module();
+    assert!(kor_kir::verify_module(&omega, u64::MAX).is_ok());
+    std::fs::write(&kbc, emit_kbc(&omega, u64::MAX).unwrap()).unwrap();
+    let built = Command::new(kor())
+        .args([
+            "ir",
+            "build",
+            kbc.to_str().unwrap(),
+            "-o",
+            wasm.to_str().unwrap(),
+            "--target",
+            "wasm32",
+            "--lib",
+        ])
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "kor ir build --target wasm32 --lib failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&built.stdout),
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let driver = dir.join("driver.js");
+    std::fs::write(&driver, DRIVER_JS).unwrap();
+    let out = Command::new("node")
+        .arg(&driver)
+        .arg(&wasm)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out.status.code(), Some(0), "node driver failed: {text}");
+    assert!(
+        text.contains("ALL_OK"),
+        "driver output missing ALL_OK: {text}"
+    );
 }

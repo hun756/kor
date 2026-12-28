@@ -30,6 +30,7 @@ fn single(results: &[KirValId]) -> WResult<KirValId> {
 
 mod ops;
 mod simd;
+mod wide;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WasmMode {
@@ -70,6 +71,23 @@ struct ScalarInfo {
     bits: u16,
     signed: bool,
     float: bool,
+}
+
+impl ScalarInfo {
+    /// 128-bit integers are represented by a pair of `i64` components
+    /// `(lo, hi)` in the wasm32 backend.
+    fn is_wide(self) -> bool {
+        self.wt == ValType::I64 && self.bits == 128
+    }
+}
+
+/// Wasm value types of one scalar. 128-bit integers expand to `(lo, hi)`.
+fn scalar_components(info: ScalarInfo) -> Vec<ValType> {
+    if info.is_wide() {
+        vec![ValType::I64, ValType::I64]
+    } else {
+        vec![info.wt]
+    }
 }
 
 fn scalar_info(omega: &Omega, ty: KirTypeId) -> Option<ScalarInfo> {
@@ -125,6 +143,18 @@ fn scalar_info(omega: &Omega, ty: KirTypeId) -> Option<ScalarInfo> {
         Some(KirType::U64) => Some(ScalarInfo {
             wt: ValType::I64,
             bits: 64,
+            signed: false,
+            float: false,
+        }),
+        Some(KirType::I128) => Some(ScalarInfo {
+            wt: ValType::I64,
+            bits: 128,
+            signed: true,
+            float: false,
+        }),
+        Some(KirType::U128) => Some(ScalarInfo {
+            wt: ValType::I64,
+            bits: 128,
             signed: false,
             float: false,
         }),
@@ -202,10 +232,15 @@ fn runtime_components(omega: &Omega, ty: KirTypeId) -> WResult<Vec<ValType>> {
         Some(KirType::Result { ok, err }) => {
             let mut out = vec![ValType::I32];
             if let Some(info) = scalar_info(omega, *ok) {
-                out.push(info.wt);
+                out.extend(scalar_components(info));
             }
             let err_info = scalar_info(omega, *err)
                 .ok_or_else(|| unsupported_op("Result error type is not a runtime type"))?;
+            if err_info.is_wide() {
+                return Err(unsupported_op(
+                    "128-bit Result error types are not supported on wasm32",
+                ));
+            }
             out.push(err_info.wt);
             Ok(out)
         }
@@ -221,7 +256,7 @@ fn runtime_components(omega: &Omega, ty: KirTypeId) -> WResult<Vec<ValType>> {
                 return Err(err);
             }
             match scalar_info(omega, ty) {
-                Some(info) => Ok(vec![info.wt]),
+                Some(info) => Ok(scalar_components(info)),
                 None => Err(unsupported_op("type is not a runtime type")),
             }
         }
@@ -237,7 +272,7 @@ fn option_payload_components(omega: &Omega, inner: KirTypeId) -> WResult<Vec<Val
         _ => {
             let info = scalar_info(omega, inner)
                 .ok_or_else(|| unsupported_op("Option payload is not a runtime type"))?;
-            Ok(vec![info.wt])
+            Ok(scalar_components(info))
         }
     }
 }
@@ -249,7 +284,7 @@ fn abi_components(omega: &Omega, ty: KirTypeId) -> WResult<Vec<ValType>> {
         Some(KirType::Result { ok, .. }) => {
             let mut out = vec![ValType::I64];
             if let Some(info) = scalar_info(omega, *ok) {
-                out.push(info.wt);
+                out.extend(scalar_components(info));
             }
             Ok(out)
         }
@@ -265,7 +300,7 @@ fn abi_components(omega: &Omega, ty: KirTypeId) -> WResult<Vec<ValType>> {
                 return Err(err);
             }
             match scalar_info(omega, ty) {
-                Some(info) => Ok(vec![info.wt]),
+                Some(info) => Ok(scalar_components(info)),
                 None => Err(unsupported_op("type is not a runtime type")),
             }
         }
@@ -367,7 +402,7 @@ fn extern_call_sigs(omega: &Omega, sig: KirTypeId) -> WResult<(Vec<ValType>, Vec
                 _ => {
                     let info = scalar_info(omega, *ty)
                         .ok_or_else(|| unsupported_op("extern signature type is not scalar"))?;
-                    out.push(info.wt);
+                    out.extend(scalar_components(info));
                 }
             }
         }
@@ -399,6 +434,7 @@ struct Ctx<'a> {
     extern_lambdas: &'a [Option<usize>],
     delta_offsets: &'a [u32],
     indirect_sigs: &'a HashMap<KirTypeId, u32>,
+    runtime_base: u32,
 }
 
 impl<'a> Ctx<'a> {
@@ -444,6 +480,30 @@ impl<'a> Ctx<'a> {
             return Err(unsupported_op("value used as a scalar operand"));
         }
         self.get_comp(v, 0)
+    }
+
+    /// Push every runtime component of a value in component order.
+    fn push_all_comps(&mut self, v: KirValId) -> WResult<()> {
+        let n = self.comps(v)?.len();
+        if n == 0 {
+            return Err(unsupported_op("value has no runtime components"));
+        }
+        for i in 0..n {
+            self.get_comp(v, i)?;
+        }
+        Ok(())
+    }
+
+    /// Pop every runtime component of a value in reverse component order.
+    fn pop_all_comps(&mut self, v: KirValId) -> WResult<()> {
+        let n = self.comps(v)?.len();
+        if n == 0 {
+            return Err(unsupported_op("value has no runtime components"));
+        }
+        for i in (0..n).rev() {
+            self.set_comp(v, i)?;
+        }
+        Ok(())
     }
 
     fn copy_comps(&mut self, dst: KirValId, src: KirValId) -> WResult<()> {
@@ -594,7 +654,7 @@ impl<'a> Ctx<'a> {
     fn push_abi(&mut self, v: KirValId) -> WResult<()> {
         let ty = self.value_ty(v)?;
         match self.omega.types.get(ty).cloned() {
-            Some(KirType::Result { ok, err }) => {
+            Some(KirType::Result { err, .. }) => {
                 let err_info = scalar_info(self.omega, err)
                     .ok_or_else(|| unsupported_op("result error type is not scalar"))?;
                 // tag = (err64 << 1) | (is_ok & 1)
@@ -613,8 +673,8 @@ impl<'a> Ctx<'a> {
                 i64_const(&mut self.code, 1);
                 self.code.push(0x83); // i64.and
                 self.code.push(0x84); // i64.or
-                if scalar_info(self.omega, ok).is_some() {
-                    self.get_comp(v, 1)?;
+                for i in 1..err_idx {
+                    self.get_comp(v, i)?;
                 }
                 Ok(())
             }
@@ -632,15 +692,15 @@ impl<'a> Ctx<'a> {
     fn pop_abi(&mut self, v: KirValId) -> WResult<()> {
         let ty = self.value_ty(v)?;
         match self.omega.types.get(ty).cloned() {
-            Some(KirType::Result { ok, err }) => {
-                if scalar_info(self.omega, ok).is_some() {
-                    self.set_comp(v, 1)?;
-                }
+            Some(KirType::Result { err, .. }) => {
                 // tag in scratch i64[0]
+                let err_idx = self.comps(v)?.len() - 1;
+                for i in (1..err_idx).rev() {
+                    self.set_comp(v, i)?;
+                }
                 self.set_scratch(ValType::I64, 0)?;
                 let err_info = scalar_info(self.omega, err)
                     .ok_or_else(|| unsupported_op("result error type is not scalar"))?;
-                let err_idx = self.comps(v)?.len() - 1;
                 // is_ok = wrap(tag & 1)
                 self.get_scratch(ValType::I64, 0)?;
                 i64_const(&mut self.code, 1);
@@ -890,7 +950,7 @@ impl<'a> Ctx<'a> {
                             self.get_comp(*arg, i)?;
                         }
                     }
-                    _ => self.push_scalar(*arg)?,
+                    _ => self.push_all_comps(*arg)?,
                 }
             }
             call(&mut self.code, lambda_idx as u32);
@@ -903,7 +963,7 @@ impl<'a> Ctx<'a> {
                         self.set_comp(*result, 1)?;
                         self.set_comp(*result, 0)?;
                     }
-                    _ => self.set_comp(*result, 0)?,
+                    _ => self.pop_all_comps(*result)?,
                 }
             }
             return Ok(false);
@@ -1003,7 +1063,7 @@ impl<'a> Ctx<'a> {
                     }
                 }
                 _ => {
-                    self.push_scalar(*arg)?;
+                    self.push_all_comps(*arg)?;
                 }
             }
         }
@@ -1019,7 +1079,7 @@ impl<'a> Ctx<'a> {
                     self.set_comp(*result, 0)?;
                 }
                 _ => {
-                    self.set_comp(*result, 0)?;
+                    self.pop_all_comps(*result)?;
                 }
             }
         }
@@ -1034,6 +1094,7 @@ struct Shared<'a> {
     extern_lambdas: &'a [Option<usize>],
     delta_offsets: &'a [u32],
     indirect_sigs: &'a HashMap<KirTypeId, u32>,
+    runtime_base: u32,
 }
 
 fn lower_lambda(omega: &Omega, lambda_id: KirLambdaId, shared: &Shared<'_>) -> WResult<Vec<u8>> {
@@ -1066,6 +1127,7 @@ fn lower_lambda(omega: &Omega, lambda_id: KirLambdaId, shared: &Shared<'_>) -> W
         extern_lambdas: shared.extern_lambdas,
         delta_offsets: shared.delta_offsets,
         indirect_sigs: shared.indirect_sigs,
+        runtime_base: shared.runtime_base,
     };
     ctx.collect_region(lambda.root_region)?;
     ctx.frame = ctx.locals.len() as u32;
@@ -1090,16 +1152,13 @@ fn lower_lambda(omega: &Omega, lambda_id: KirLambdaId, shared: &Shared<'_>) -> W
             Some(KirType::Result { ok, err }) => {
                 let tag_local = cursor as u32;
                 cursor += 1;
-                let ok_param = if scalar_info(omega, ok).is_some() {
-                    let p = cursor as u32;
+                let ok_count = scalar_info(omega, ok)
+                    .map(|info| if info.is_wide() { 2 } else { 1 })
+                    .unwrap_or(0);
+                for i in 0..ok_count {
+                    local_get(&mut ctx.code, cursor as u32);
                     cursor += 1;
-                    Some(p)
-                } else {
-                    None
-                };
-                if let Some(ok_local) = ok_param {
-                    local_get(&mut ctx.code, ok_local);
-                    ctx.set_comp(*rval, 1)?;
+                    ctx.set_comp(*rval, 1 + i)?;
                 }
                 local_get(&mut ctx.code, tag_local);
                 ctx.set_scratch(ValType::I64, 0)?;
@@ -1375,6 +1434,7 @@ pub(crate) fn build_wasm(omega: &Omega, mode: WasmMode) -> WResult<Vec<u8>> {
         extern_lambdas: &extern_lambdas,
         delta_offsets: &delta_offsets,
         indirect_sigs: &indirect_sigs,
+        runtime_base,
     };
     let mut bodies: Vec<Vec<u8>> = Vec::new();
     for (lambda_id, _) in omega.lambdas.iter() {

@@ -25,6 +25,9 @@ pub(crate) const IDX_REALLOC: usize = 2;
 pub(crate) const IDX_CTX_PUSH: usize = 3;
 pub(crate) const IDX_CTX_POP: usize = 4;
 pub(crate) const IDX_CTX_CUR: usize = 5;
+/// High 64 bits of the unsigned 64×64-bit product (used by wide `i128`/`u128`
+/// multiplication lowering).
+pub(crate) const IDX_UMULHI: usize = 6;
 
 // Sprint 51: fixed-depth KorContext handler stack mirroring the native TLS
 // stack (channel + u64 handle per entry). Layout inside `[512, 1024)`:
@@ -73,6 +76,7 @@ pub(crate) fn runtime_signatures() -> Vec<(Vec<ValType>, Vec<ValType>)> {
         (vec![I32, I64], vec![I32]),           // ctx_push(channel, handle) -> depth
         (vec![I32], vec![]),                   // ctx_pop(channel)
         (vec![I32], vec![I64]),                // ctx_cur(channel) -> handle
+        (vec![I64, I64], vec![I64]),           // umulhi(x, y) -> high 64 bits of x*y
     ]
 }
 
@@ -86,6 +90,7 @@ pub(crate) fn runtime_bodies(base: u32) -> Vec<Vec<u8>> {
         ctx_push_body(),
         ctx_pop_body(),
         ctx_cur_body(),
+        umulhi_body(),
     ]
 }
 
@@ -431,6 +436,89 @@ fn ctx_cur_body() -> Vec<u8> {
     end(&mut c);
     end(&mut c);
     i64_const(&mut c, 0);
+    function_body(&locals, &c)
+}
+
+fn umulhi_body() -> Vec<u8> {
+    // params: 0 x(i64), 1 y(i64)
+    // locals: 2 xl, 3 xh, 4 yl, 5 yh, 6 t1, 7 t2, 8 phi, 9 s, 10 s2 (i64)
+    //         11 c1, 12 c2 (i32)
+    use ValType::{I32, I64};
+    let locals = [I64, I64, I64, I64, I64, I64, I64, I64, I64, I32, I32];
+    let mut c: Vec<u8> = Vec::new();
+    // xl = x & 0xffff_ffff
+    local_get(&mut c, 0);
+    i64_const(&mut c, 0xffff_ffff);
+    c.push(0x83);
+    local_set(&mut c, 2);
+    // xh = x >> 32
+    local_get(&mut c, 0);
+    i64_const(&mut c, 32);
+    c.push(0x88);
+    local_set(&mut c, 3);
+    // yl = y & 0xffff_ffff
+    local_get(&mut c, 1);
+    i64_const(&mut c, 0xffff_ffff);
+    c.push(0x83);
+    local_set(&mut c, 4);
+    // yh = y >> 32
+    local_get(&mut c, 1);
+    i64_const(&mut c, 32);
+    c.push(0x88);
+    local_set(&mut c, 5);
+    // t1 = xh * yl
+    local_get(&mut c, 3);
+    local_get(&mut c, 4);
+    c.push(0x7e);
+    local_set(&mut c, 6);
+    // t2 = xl * yh
+    local_get(&mut c, 2);
+    local_get(&mut c, 5);
+    c.push(0x7e);
+    local_set(&mut c, 7);
+    // phi = (xl * yl) >> 32
+    local_get(&mut c, 2);
+    local_get(&mut c, 4);
+    c.push(0x7e);
+    i64_const(&mut c, 32);
+    c.push(0x88);
+    local_set(&mut c, 8);
+    // s = t1 + t2
+    local_get(&mut c, 6);
+    local_get(&mut c, 7);
+    c.push(0x7c);
+    local_set(&mut c, 9);
+    // c1 = s < t1 (unsigned carry)
+    local_get(&mut c, 9);
+    local_get(&mut c, 6);
+    c.push(0x54);
+    local_set(&mut c, 11);
+    // s2 = s + phi
+    local_get(&mut c, 9);
+    local_get(&mut c, 8);
+    c.push(0x7c);
+    local_set(&mut c, 10);
+    // c2 = s2 < s (unsigned carry)
+    local_get(&mut c, 10);
+    local_get(&mut c, 9);
+    c.push(0x54);
+    local_set(&mut c, 12);
+    // ((c1 + c2) << 32) | (s2 >> 32)
+    local_get(&mut c, 11);
+    local_get(&mut c, 12);
+    c.push(0x6a); // i32.add
+    c.push(0xad); // i64.extend_i32_u
+    i64_const(&mut c, 32);
+    c.push(0x86); // i64.shl
+    local_get(&mut c, 10);
+    i64_const(&mut c, 32);
+    c.push(0x88); // i64.shr_u
+    c.push(0x84); // i64.or
+    // + xh * yh
+    local_get(&mut c, 3);
+    local_get(&mut c, 5);
+    c.push(0x7e);
+    c.push(0x7c);
     function_body(&locals, &c)
 }
 

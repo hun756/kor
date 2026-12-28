@@ -21,6 +21,11 @@ impl<'a> Ctx<'a> {
         b: KirValId,
         info: ScalarInfo,
     ) -> WResult<()> {
+        if info.is_wide() {
+            return Err(unsupported_op(
+                "saturating/checked arithmetic is not implemented for 128-bit values",
+            ));
+        }
         let flag = self.scratch(ValType::I32, 0)?;
         if info.bits < 64 {
             // Widen both operands to i64.
@@ -198,6 +203,11 @@ impl<'a> Ctx<'a> {
     fn lower_div_checked(&mut self, a: KirValId, b: KirValId, results: &[KirValId]) -> WResult<()> {
         let result = single(results)?;
         let info = self.info_of(a)?;
+        if info.is_wide() {
+            return Err(unsupported_op(
+                "checked division is not implemented for 128-bit values",
+            ));
+        }
         let flag = self.scratch(ValType::I32, 0)?;
         // invalid = (b == 0)
         self.push_scalar(b)?;
@@ -257,6 +267,11 @@ impl<'a> Ctx<'a> {
     ) -> WResult<()> {
         let result = single(results)?;
         let info = self.info_of(a)?;
+        if info.is_wide() {
+            return Err(unsupported_op(
+                "saturating arithmetic is not implemented for 128-bit values",
+            ));
+        }
         if info.bits == 0 {
             return Err(unsupported_op("saturating arithmetic on non-int"));
         }
@@ -388,6 +403,9 @@ impl<'a> Ctx<'a> {
         }
         let info = scalar_info(self.omega, result_ty)
             .ok_or_else(|| unsupported_op("MemLoad result is not a runtime type"))?;
+        if info.is_wide() {
+            return self.lower_wide_load(ptr, results[0]);
+        }
         self.push_addr(ptr)?;
         self.emit_load(info, 0)?;
         self.set_comp(results[0], 0)
@@ -407,6 +425,9 @@ impl<'a> Ctx<'a> {
             return Ok(());
         }
         let info = self.info_of(value)?;
+        if info.is_wide() {
+            return self.lower_wide_store(ptr, value);
+        }
         self.push_addr(ptr)?;
         self.push_scalar(value)?;
         self.emit_store(info, 0)
@@ -478,6 +499,9 @@ impl<'a> Ctx<'a> {
         let src = self.info_of(val)?;
         let dst = scalar_info(self.omega, dst_ty)
             .ok_or_else(|| unsupported_op("int cast target is not a runtime type"))?;
+        if src.is_wide() || dst.is_wide() {
+            return self.lower_wide_int_cast(src, dst, val, result);
+        }
         self.push_scalar(val)?;
         match (src.wt, dst.wt) {
             (ValType::F32, ValType::F64) => self.code.push(0xbb),
@@ -530,7 +554,7 @@ impl<'a> Ctx<'a> {
         self.set_comp(result, 0)
     }
 
-    fn emit_narrow_i32(&mut self, dst: ScalarInfo) {
+    pub(super) fn emit_narrow_i32(&mut self, dst: ScalarInfo) {
         let shift = 32 - u32::from(dst.bits);
         if dst.signed {
             i32_const(&mut self.code, i64::from(shift));
@@ -595,6 +619,9 @@ impl<'a> Ctx<'a> {
     ) -> WResult<()> {
         let result = single(results)?;
         let info = self.info_of(a)?;
+        if info.is_wide() {
+            return Err(unsupported_op("128-bit binary op reached narrow lowering"));
+        }
         self.push_scalar(a)?;
         self.push_scalar(b)?;
         self.code.push(Self::bin_opcode(kind, info));
@@ -653,8 +680,12 @@ impl<'a> Ctx<'a> {
                 let info = scalar_info(self.omega, *ty)
                     .or_else(|| self.info_of(result).ok())
                     .ok_or_else(|| unsupported_op("ConstInt result is not a runtime type"))?;
-                self.push_const_int(info, *value as i64);
-                self.set_comp(result, 0)?;
+                if info.is_wide() {
+                    self.lower_wide_const(result, *value)?;
+                } else {
+                    self.push_const_int(info, *value as i64);
+                    self.set_comp(result, 0)?;
+                }
                 Ok(false)
             }
             KirOp::ConstBool(value) => {
@@ -674,24 +705,68 @@ impl<'a> Ctx<'a> {
                 self.set_comp(result, 0)?;
                 Ok(false)
             }
-            KirOp::AddExact(a, b) | KirOp::AddWrap(a, b) => {
-                self.lower_bin_int("add", *a, *b, results)?;
+            KirOp::AddExact(a, b) => {
+                if self.info_of(*a)?.is_wide() {
+                    self.lower_wide_arith("add", true, *a, *b, results)?;
+                } else {
+                    self.lower_bin_int("add", *a, *b, results)?;
+                }
                 Ok(false)
             }
-            KirOp::SubExact(a, b) | KirOp::SubWrap(a, b) => {
-                self.lower_bin_int("sub", *a, *b, results)?;
+            KirOp::AddWrap(a, b) => {
+                if self.info_of(*a)?.is_wide() {
+                    self.lower_wide_arith("add", false, *a, *b, results)?;
+                } else {
+                    self.lower_bin_int("add", *a, *b, results)?;
+                }
                 Ok(false)
             }
-            KirOp::MulExact(a, b) | KirOp::MulWrap(a, b) => {
-                self.lower_bin_int("mul", *a, *b, results)?;
+            KirOp::SubExact(a, b) => {
+                if self.info_of(*a)?.is_wide() {
+                    self.lower_wide_arith("sub", true, *a, *b, results)?;
+                } else {
+                    self.lower_bin_int("sub", *a, *b, results)?;
+                }
+                Ok(false)
+            }
+            KirOp::SubWrap(a, b) => {
+                if self.info_of(*a)?.is_wide() {
+                    self.lower_wide_arith("sub", false, *a, *b, results)?;
+                } else {
+                    self.lower_bin_int("sub", *a, *b, results)?;
+                }
+                Ok(false)
+            }
+            KirOp::MulExact(a, b) => {
+                if self.info_of(*a)?.is_wide() {
+                    self.lower_wide_arith("mul", true, *a, *b, results)?;
+                } else {
+                    self.lower_bin_int("mul", *a, *b, results)?;
+                }
+                Ok(false)
+            }
+            KirOp::MulWrap(a, b) => {
+                if self.info_of(*a)?.is_wide() {
+                    self.lower_wide_arith("mul", false, *a, *b, results)?;
+                } else {
+                    self.lower_bin_int("mul", *a, *b, results)?;
+                }
                 Ok(false)
             }
             KirOp::DivExact(a, b) => {
-                self.lower_bin_int("div", *a, *b, results)?;
+                if self.info_of(*a)?.is_wide() {
+                    self.lower_wide_div(*a, *b, false, results)?;
+                } else {
+                    self.lower_bin_int("div", *a, *b, results)?;
+                }
                 Ok(false)
             }
             KirOp::RemExact(a, b) => {
-                self.lower_bin_int("rem", *a, *b, results)?;
+                if self.info_of(*a)?.is_wide() {
+                    self.lower_wide_div(*a, *b, true, results)?;
+                } else {
+                    self.lower_bin_int("rem", *a, *b, results)?;
+                }
                 Ok(false)
             }
             KirOp::AddSat(a, b) => {
@@ -723,20 +798,36 @@ impl<'a> Ctx<'a> {
                 Ok(false)
             }
             KirOp::BitAnd(a, b) => {
-                self.lower_bin_int("and", *a, *b, results)?;
+                if self.info_of(*a)?.is_wide() {
+                    self.lower_wide_arith("and", false, *a, *b, results)?;
+                } else {
+                    self.lower_bin_int("and", *a, *b, results)?;
+                }
                 Ok(false)
             }
             KirOp::BitOr(a, b) => {
-                self.lower_bin_int("or", *a, *b, results)?;
+                if self.info_of(*a)?.is_wide() {
+                    self.lower_wide_arith("or", false, *a, *b, results)?;
+                } else {
+                    self.lower_bin_int("or", *a, *b, results)?;
+                }
                 Ok(false)
             }
             KirOp::BitXor(a, b) => {
-                self.lower_bin_int("xor", *a, *b, results)?;
+                if self.info_of(*a)?.is_wide() {
+                    self.lower_wide_arith("xor", false, *a, *b, results)?;
+                } else {
+                    self.lower_bin_int("xor", *a, *b, results)?;
+                }
                 Ok(false)
             }
             KirOp::BitNot(value) => {
                 let result = single(results)?;
                 let info = self.info_of(*value)?;
+                if info.is_wide() {
+                    self.lower_wide_bitnot(*value, results)?;
+                    return Ok(false);
+                }
                 self.push_scalar(*value)?;
                 if info.wt == ValType::I64 {
                     i64_const(&mut self.code, -1);
@@ -753,6 +844,11 @@ impl<'a> Ctx<'a> {
             KirOp::ShlExact(a, b) | KirOp::ShrExact(a, b) => {
                 let result = single(results)?;
                 let info = self.info_of(*a)?;
+                if info.is_wide() {
+                    let is_shl = matches!(&node.op, KirOp::ShlExact(..));
+                    self.lower_wide_shift(is_shl, *a, *b, results)?;
+                    return Ok(false);
+                }
                 let rhs_info = self.info_of(*b)?;
                 self.push_scalar(*a)?;
                 self.push_scalar(*b)?;
@@ -790,7 +886,11 @@ impl<'a> Ctx<'a> {
             | KirOp::CmpSle(a, b)
             | KirOp::CmpSgt(a, b)
             | KirOp::CmpSge(a, b) => {
-                self.lower_cmp_int(&node.op, *a, *b, results)?;
+                if self.info_of(*a)?.is_wide() {
+                    self.lower_wide_cmp(&node.op, *a, *b, results)?;
+                } else {
+                    self.lower_cmp_int(&node.op, *a, *b, results)?;
+                }
                 Ok(false)
             }
             KirOp::FAdd(a, b) => {
@@ -1083,16 +1183,23 @@ impl<'a> Ctx<'a> {
                 let ncomps = self.comps(result)?.len();
                 i32_const(&mut self.code, 1);
                 self.set_comp(result, 0)?;
-                if let Some(ok_ty) = result_ok_ty(self.omega, *result_ty)
-                    && scalar_info(self.omega, ok_ty).is_some()
-                    && ncomps > 1
-                {
+                let ok_comp_count = result_ok_ty(self.omega, *result_ty)
+                    .and_then(|ok_ty| scalar_info(self.omega, ok_ty))
+                    .map(|info| if info.is_wide() { 2 } else { 1 })
+                    .unwrap_or(0);
+                if ok_comp_count > 0 && ncomps > 1 {
                     match ok_val {
                         Some(v) => {
-                            self.get_comp(*v, 0)?;
-                            self.set_comp(result, 1)?;
+                            for i in 0..ok_comp_count {
+                                self.get_comp(*v, i)?;
+                                self.set_comp(result, 1 + i)?;
+                            }
                         }
-                        None => self.set_zero_comp(result, 1)?,
+                        None => {
+                            for i in 0..ok_comp_count {
+                                self.set_zero_comp(result, 1 + i)?;
+                            }
+                        }
                     }
                 }
                 self.set_zero_comp(result, ncomps - 1)?;
@@ -1103,8 +1210,8 @@ impl<'a> Ctx<'a> {
                 let ncomps = self.comps(result)?.len();
                 i32_const(&mut self.code, 0);
                 self.set_comp(result, 0)?;
-                if ncomps > 2 {
-                    self.set_zero_comp(result, 1)?;
+                for i in 1..ncomps - 1 {
+                    self.set_zero_comp(result, i)?;
                 }
                 self.get_comp(*err_val, 0)?;
                 self.set_comp(result, ncomps - 1)?;
@@ -1118,9 +1225,12 @@ impl<'a> Ctx<'a> {
             }
             KirOp::ResultUnwrapOk(value) => {
                 let result = single(results)?;
-                if self.comps(result)?.len() == 1 {
-                    self.get_comp(*value, 1)?;
-                    self.set_comp(result, 0)?;
+                let n = self.comps(result)?.len();
+                if n > 0 && self.comps(*value)?.len() > n {
+                    for i in 0..n {
+                        self.get_comp(*value, 1 + i)?;
+                        self.set_comp(result, i)?;
+                    }
                 }
                 Ok(false)
             }
