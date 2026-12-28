@@ -48,6 +48,13 @@ export struct ComputeDim3 {
     @inline(.always) export pure static func d2(x: u32, y: u32): ComputeDim3 =>
     ComputeDim3 { x: x, y: y, z: 1 }
 
+    // Zero-based coordinate constructors for blockId / threadId.
+    @inline(.always) export pure static func coord(x: u32, y: u32, z: u32): ComputeDim3 =>
+    ComputeDim3 { x: x, y: y, z: z }
+
+    @inline(.always) export pure static func coord1(x: u32): ComputeDim3 =>
+    ComputeDim3 { x: x, y: 0, z: 0 }
+
     @inline(.always) export pure func isZero(): bool =>
     this.x == 0 || this.y == 0 || this.z == 0
 
@@ -214,5 +221,114 @@ export pure func checkAlignment(offset: u64, align: u64): void ! ComputeErr {
 // ------------------------------------------------------------------
 
 export interface ComputeKernel {
-    export inout func run(id: LaunchId) ! ComputeErr
+    export inout func run(id: LaunchId)
+}
+
+// ------------------------------------------------------------------
+// Deterministic CPU fallback executor
+// ------------------------------------------------------------------
+// Every (block, thread) pair is visited in canonical row-major order:
+// blockId (z, y, x) outer, threadId (z, y, x) inner, x fastest. No OS
+// clock, thread pool, RNG or allocation is used by the executor itself,
+// so repeated dispatches of the same grid produce bit-identical traces.
+
+// Grid of `ceil(count / blockSize)` blocks, each with `blockSize` threads.
+export pure func gridFor1D(count: u32, blockSize: u32): GridConfig ! ComputeErr {
+    if count == 0 || blockSize == 0 {
+        throw ComputeErr.ZeroDim
+    }
+    if blockSize.toU64() > MAX_WORKGROUP_THREADS {
+        throw ComputeErr.InvalidWorkgroup
+    }
+    const blocks = (count.toU64() + blockSize.toU64() - 1) / blockSize.toU64()
+    if blocks > U32_MAX {
+        throw ComputeErr.Overflow
+    }
+    return GridConfig.d1(blocks.toU32(), blockSize)
+}
+
+export func dispatchCpu(
+    config: GridConfig,
+    inout kernel: poly<ComputeKernel, inline: 64>
+): usize ! ComputeErr uses { Alloc.Heap } {
+    try config.validate()
+    const totalOpt = config.totalThreads()
+    if totalOpt == null {
+        throw ComputeErr.Overflow
+    }
+    const gx = config.grid.x.toU64()
+    const gy = config.grid.y.toU64()
+    const gz = config.grid.z.toU64()
+    const bx = config.block.x.toU64()
+    const by = config.block.y.toU64()
+    const bz = config.block.z.toU64()
+    let bzIdx: u64 = 0
+    while bzIdx < gz {
+        let byIdx: u64 = 0
+        while byIdx < gy {
+            let bxIdx: u64 = 0
+            while bxIdx < gx {
+                const blockId = ComputeDim3.coord(bxIdx.toU32(), byIdx.toU32(), bzIdx.toU32())
+                let tzIdx: u64 = 0
+                while tzIdx < bz {
+                    let tyIdx: u64 = 0
+                    while tyIdx < by {
+                        let txIdx: u64 = 0
+                        while txIdx < bx {
+                            const threadId = ComputeDim3.coord(txIdx.toU32(), tyIdx.toU32(), tzIdx.toU32())
+                            const id = try LaunchId.of(config, blockId, threadId)
+                            kernel.run(id)
+                            txIdx += 1
+                        }
+                        tyIdx += 1
+                    }
+                    tzIdx += 1
+                }
+                bxIdx += 1
+            }
+            byIdx += 1
+        }
+        bzIdx += 1
+    }
+    return (totalOpt ?? 0).toUsize()
+}
+
+export func dispatchCpu1D(
+    count: u32,
+    blockSize: u32,
+    inout kernel: poly<ComputeKernel, inline: 64>
+): usize ! ComputeErr uses { Alloc.Heap } {
+    const config = try gridFor1D(count, blockSize)
+    return try dispatchCpu(config, inout kernel)
+}
+
+// Tiled 1D dispatch with clean tail handling: grid covers ceil(count /
+// blockSize) blocks, but threads whose globalId.x >= count are never run,
+// so kernels receive only in-range indices without per-thread bounds guards.
+export func dispatch1D(
+    count: u32,
+    blockSize: u32,
+    inout kernel: poly<ComputeKernel, inline: 64>
+): usize ! ComputeErr uses { Alloc.Heap } {
+    const config = try gridFor1D(count, blockSize)
+    try config.validate()
+    const limit = count.toU64()
+    const gx = config.grid.x.toU64()
+    const bx = config.block.x.toU64()
+    let bxIdx: u64 = 0
+    while bxIdx < gx {
+        let txIdx: u64 = 0
+        while txIdx < bx {
+            const globalX = bxIdx * bx + txIdx
+            if globalX < limit {
+                const blockId = ComputeDim3.coord1(bxIdx.toU32())
+                const threadId = ComputeDim3.coord1(txIdx.toU32())
+                const id = try LaunchId.of(config, blockId, threadId)
+                kernel.run(id)
+            }
+            txIdx += 1
+        }
+        bxIdx += 1
+    }
+    return limit.toUsize()
 }
