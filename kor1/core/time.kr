@@ -6,12 +6,15 @@ module core.time
 // domain tags, unit constants and value types. OS clocks live in sys.pal
 // and are wired up by std.time. Target spec: docs/plans/target-time-api.kr.
 //
-// Items from the target spec that kor1 cannot express today (each has an
-// honest equivalent below, or is left to std.time):
+// Items from the target spec and their kor1 forms:
 //   - `meta const` aggregate members (Duration.ZERO/MAX, UtcTime.UNIX_EPOCH):
 //     kor1 folds scalar meta expressions only, so these are static funcs.
-//   - `meta func dur(str[])` tagged templates: meta functions are not
-//     implemented; std.time.parseDuration is the runtime equivalent.
+//   - `dur"..."` / `iso"..."`: kor1 parses tagged templates as ordinary calls
+//     with a one-element `str[]` part list; core.time exposes the pure
+//     `parseDurationLiteral` / `parseIso8601Literal` parsers (returning
+//     TimeErr) plus the `dur` / `iso` tag functions. Compile-time meta-func
+//     evaluation remains blocked by the i64-only meta VM (no string/aggregate
+//     meta values), so invalid literals report TimeErr at the call site.
 //   - `formatHuman<S: IStringSink>`: `human()` exposes the unit-selection
 //     logic and std.time formats it.
 //   - `Deadline.after/remaining/isExpired` over `C: IClock<Domain = D>`:
@@ -319,4 +322,456 @@ export interface IClock {
 
 export interface IWallClock {
     export in func wallNow(): UtcTime ! _ uses _
+}
+
+// ------------------------------------------------------------------
+// Duration / ISO-8601 literal parsers
+// ------------------------------------------------------------------
+//
+// The KOR1 parser already lowers `dur"..."` / `iso"..."` to ordinary calls
+// of the tag with a one-element `str[]` argument, but the meta evaluator is
+// i64-only and cannot hold `Duration`/`UtcTime` aggregates; these are pure,
+// effect-free runtime parsers usable in `forbids { Clock }` contexts.
+
+private pure func isAsciiDigitByte(b: u8): bool => b >= b'0' && b <= b'9'
+
+// Parses `<decimal><unit>` parts ("1h30m", "16ms", "250_us") into a Duration.
+// Unknown units/malformed text throw TimeErr.InvalidLiteral; numeric overflow
+// throws TimeErr.Overflow.
+export pure func parseDurationLiteral(s: str): Duration ! TimeErr {
+    let total: u64 = 0
+    let i: usize = 0
+    let sawAny = false
+    while i < s.bytes.len {
+        while i < s.bytes.len && (s.bytes[i] == b' ' || s.bytes[i] == b'_') {
+            i += 1
+        }
+        if i >= s.bytes.len {
+            break
+        }
+        if !isAsciiDigitByte(s.bytes[i]) {
+            throw TimeErr.InvalidLiteral
+        }
+        let val: u64 = 0
+        while i < s.bytes.len {
+            const b = s.bytes[i]
+            if b == b'_' {
+                i += 1
+                continue
+            }
+            if !isAsciiDigitByte(b) {
+                break
+            }
+            if const next = val *? 10 {
+                if const acc = next +? (b - b'0').toU64() {
+                    val = acc
+                } else {
+                    throw TimeErr.Overflow
+                }
+            } else {
+                throw TimeErr.Overflow
+            }
+            i += 1
+        }
+        const unitStart = i
+        while i < s.bytes.len && ((s.bytes[i] >= b'a' && s.bytes[i] <= b'z') || (s.bytes[i] >= b'A' && s.bytes[i] <= b'Z')) {
+            i += 1
+        }
+        if i == unitStart {
+            throw TimeErr.InvalidLiteral
+        }
+        const unitText = s.bytes[unitStart..i]
+        let mult: u64 = 0
+        if unitText == "ns" {
+            mult = 1
+        } else if unitText == "us" {
+            mult = NS_PER_US
+        } else if unitText == "ms" {
+            mult = NS_PER_MS
+        } else if unitText == "s" {
+            mult = NS_PER_SEC
+        } else if unitText == "m" {
+            mult = NS_PER_MIN
+        } else if unitText == "h" {
+            mult = NS_PER_HOUR
+        } else if unitText == "d" {
+            mult = NS_PER_DAY
+        } else {
+            throw TimeErr.InvalidLiteral
+        }
+        if const term = val *? mult {
+            if const sum = total +? term {
+                total = sum
+            } else {
+                throw TimeErr.Overflow
+            }
+        } else {
+            throw TimeErr.Overflow
+        }
+        sawAny = true
+    }
+    if !sawAny {
+        throw TimeErr.InvalidLiteral
+    }
+    return Duration.fromNanos(total)
+}
+
+private pure func isoLeapYear(y: i64): bool =>
+(y % 4 == 0) && ((y % 100 != 0) || (y % 400 == 0))
+
+private pure func isoDaysInMonth(y: i64, m: i64): i64 => switch m {
+    1, 3, 5, 7, 8, 10, 12 => 31
+    4, 6, 9, 11 => 30
+    2 => if isoLeapYear(y) { 29 } else { 28 }
+    _ => 0
+}
+
+private pure func isoFloorDiv(a: i64, b: i64): i64 {
+    const q = a / b
+    const r = a % b
+    return if r < 0 { q - 1 } else { q }
+}
+
+private pure func isoDaysFromUnix(y: i64, m: i64, d: i64): i64 {
+    const y0: i64 = y - (if m <= 2 { 1 } else { 0 })
+    const era = isoFloorDiv(y0, 400)
+    const yoe = y0 - era * 400
+    const mAdj: i64 = m + (if m > 2 { -3 } else { 9 })
+    const doy = (153 * mAdj + 2) / 5 + d - 1
+    const doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return era * 146_097 + doe - 719_468
+}
+
+private pure func isoDigitsOk(s: str, from: usize, count: usize): bool {
+    if from + count > s.bytes.len {
+        return false
+    }
+    let i = from
+    while i < from + count {
+        if !isAsciiDigitByte(s.bytes[i]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+private pure func isoU32(s: str, from: usize, count: usize): u32 {
+    let v: u32 = 0
+    let i = from
+    while i < from + count {
+        v = v * 10 + (s.bytes[i] - b'0').toU32()
+        i += 1
+    }
+    return v
+}
+
+// Parses ISO-8601 UTC instants:
+//   YYYY-MM-DD
+//   YYYY-MM-DDTHH:MM:SS[.fraction][Z]
+// Structural errors throw TimeErr.InvalidLiteral; bad calendar dates throw
+// TimeErr.InvalidDate; out-of-range clock fields throw TimeErr.InvalidTime.
+export pure func parseIso8601Literal(s: str): UtcTime ! TimeErr {
+    if s.bytes.len < 10 {
+        throw TimeErr.InvalidLiteral
+    }
+    if s.bytes[4] != b'-' || s.bytes[7] != b'-' {
+        throw TimeErr.InvalidLiteral
+    }
+    if !isoDigitsOk(s, 0, 4) || !isoDigitsOk(s, 5, 2) || !isoDigitsOk(s, 8, 2) {
+        throw TimeErr.InvalidLiteral
+    }
+    const year = isoU32(s, 0, 4).toI64()
+    const month = isoU32(s, 5, 2).toI64()
+    const day = isoU32(s, 8, 2).toI64()
+    if month < 1 || month > 12 || day < 1 || day > isoDaysInMonth(year, month) {
+        throw TimeErr.InvalidDate
+    }
+    let hour: u32 = 0
+    let minute: u32 = 0
+    let second: u32 = 0
+    let nanos: u32 = 0
+    let pos: usize = 10
+    if pos < s.bytes.len {
+        if s.bytes[pos] != b'T' && s.bytes[pos] != b't' {
+            throw TimeErr.InvalidLiteral
+        }
+        pos += 1
+        if pos + 8 > s.bytes.len {
+            throw TimeErr.InvalidLiteral
+        }
+        if s.bytes[pos + 2] != b':' || s.bytes[pos + 5] != b':' {
+            throw TimeErr.InvalidLiteral
+        }
+        if !isoDigitsOk(s, pos, 2) || !isoDigitsOk(s, pos + 3, 2) || !isoDigitsOk(s, pos + 6, 2) {
+            throw TimeErr.InvalidLiteral
+        }
+        hour = isoU32(s, pos, 2)
+        minute = isoU32(s, pos + 3, 2)
+        second = isoU32(s, pos + 6, 2)
+        pos += 8
+        if pos < s.bytes.len && s.bytes[pos] == b'.' {
+            pos += 1
+            const fracStart = pos
+            let digits: usize = 0
+            let frac: u64 = 0
+            while pos < s.bytes.len && isAsciiDigitByte(s.bytes[pos]) {
+                if digits >= 9 {
+                    throw TimeErr.InvalidTime
+                }
+                frac = frac * 10 + (s.bytes[pos] - b'0').toU64()
+                digits += 1
+                pos += 1
+            }
+            if pos == fracStart {
+                throw TimeErr.InvalidLiteral
+            }
+            while digits < 9 {
+                frac = frac * 10
+                digits += 1
+            }
+            nanos = frac.toU32()
+        }
+        if pos < s.bytes.len && (s.bytes[pos] == b'Z' || s.bytes[pos] == b'z') {
+            pos += 1
+        }
+        if pos != s.bytes.len {
+            throw TimeErr.InvalidLiteral
+        }
+        if hour > 23 || minute > 59 || second > 59 {
+            throw TimeErr.InvalidTime
+        }
+    }
+    const days = isoDaysFromUnix(year, month, day)
+    const secs = days * 86_400 + hour.toI64() * 3_600 + minute.toI64() * 60 + second.toI64()
+    return UtcTime.fromUnix(secs, nanos as SubsecNanos)
+}
+
+// Tagged-template entry points (`dur"1h30m"`, `iso"2024-02-29T12:34:56Z"`).
+// The parser supplies the literal parts as a one-element `str[]`; invalid
+// literals report TimeErr at the call site.
+export func dur(parts: str[]): Duration ! TimeErr {
+    if parts.len != 1 {
+        throw TimeErr.InvalidLiteral
+    }
+    const out = try parseDurationLiteral(parts[0])
+    return out
+}
+
+export func iso(parts: str[]): UtcTime ! TimeErr {
+    if parts.len != 1 {
+        throw TimeErr.InvalidLiteral
+    }
+    const out = try parseIso8601Literal(parts[0])
+    return out
+}
+
+// ------------------------------------------------------------------
+// Deterministic simulation clock + timer handle
+// ------------------------------------------------------------------
+
+// A deterministic controllable clock over all three monotonic domains plus
+// UTC wall time. It performs zero syscalls and carries no `Clock` effect, so
+// it is usable inside `forbids { Clock }` code and under the `SimVirtual`
+// domain model. `advance` moves all domains; `suspend` models a suspend gap
+// (Boottime/SimVirtual/wall move, Monotonic does not); `ntpBackwardJump` steps
+// wall time backwards without moving any monotonic domain.
+export class SimClock: IClock, IWallClock {
+    type Domain: IClockDomain = SimVirtual
+    private monoNs: u64
+    private bootNs: u64
+    private simNs: u64
+    private wallNs: i64
+    private driftPpmVal: i32
+
+    export static func new(): SimClock => SimClock {
+        monoNs: 0,
+        bootNs: 0,
+        simNs: 0,
+        wallNs: 0,
+        driftPpmVal: 0
+    }
+
+    export static func from(startNs: u64, wallUnixNs: i64): SimClock => SimClock {
+        monoNs: startNs,
+        bootNs: startNs,
+        simNs: startNs,
+        wallNs: wallUnixNs,
+        driftPpmVal: 0
+    }
+
+    private pure func driftedNs(base: u64): u64 {
+        if base == 0 || this.driftPpmVal == 0 {
+            return base
+        }
+        if this.driftPpmVal > 0 {
+            const extra = (((base as u128) * (this.driftPpmVal.toU64() as u128)) / (1_000_000 as u128)) as u64
+            return base +| extra
+        }
+        const mag = (0 - this.driftPpmVal.toI64()).toU64()
+        const cut = (((base as u128) * (mag as u128)) / (1_000_000 as u128)) as u64
+        return if cut >= base { 0 } else { base - cut }
+    }
+
+    export inout func setDriftPpm(ppm: i32) {
+        this.driftPpmVal = ppm
+    }
+
+    export in func driftPpm(): i32 => this.driftPpmVal
+
+    export inout func advance(d: Duration) {
+        const delta = this.driftedNs(d.asNanos())
+        this.monoNs = this.monoNs +| delta
+        this.bootNs = this.bootNs +| delta
+        this.simNs = this.simNs +| delta
+        this.wallNs = this.wallNs +| delta.toI64()
+    }
+
+    export inout func advanceNs(ns: u64) {
+        const delta = this.driftedNs(ns)
+        this.monoNs = this.monoNs +| delta
+        this.bootNs = this.bootNs +| delta
+        this.simNs = this.simNs +| delta
+        this.wallNs = this.wallNs +| delta.toI64()
+    }
+
+    export inout func suspend(d: Duration) {
+        const delta = this.driftedNs(d.asNanos())
+        this.bootNs = this.bootNs +| delta
+        this.simNs = this.simNs +| delta
+        this.wallNs = this.wallNs +| delta.toI64()
+    }
+
+    export inout func suspendNs(ns: u64) {
+        const delta = this.driftedNs(ns)
+        this.bootNs = this.bootNs +| delta
+        this.simNs = this.simNs +| delta
+        this.wallNs = this.wallNs +| delta.toI64()
+    }
+
+    export inout func skewNs(deltaNs: i64) {
+        if deltaNs >= 0 {
+            const mag = deltaNs.toU64()
+            this.monoNs = this.monoNs +| mag
+            this.bootNs = this.bootNs +| mag
+            this.simNs = this.simNs +| mag
+            this.wallNs = this.wallNs +| deltaNs
+        } else {
+            const mag = (0 - deltaNs).toU64()
+            this.monoNs = if mag >= this.monoNs { 0 } else { this.monoNs - mag }
+            this.bootNs = if mag >= this.bootNs { 0 } else { this.bootNs - mag }
+            this.simNs = if mag >= this.simNs { 0 } else { this.simNs - mag }
+            this.wallNs = this.wallNs +| deltaNs
+        }
+    }
+
+    export inout func ntpBackwardJumpNs(ns: u64) {
+        const delta = if ns > 0x7FFFFFFFFFFFFFFF { 0x7FFFFFFFFFFFFFFF } else { ns.toI64() }
+        this.wallNs = this.wallNs -| delta
+    }
+
+    export inout func ntpBackwardJump(d: Duration) {
+        this.ntpBackwardJumpNs(d.asNanos())
+    }
+
+    export in func monotonicNow(): Instant<Monotonic> =>
+    Instant<Monotonic>.fromTicks(this.monoNs)
+
+    export in func boottimeNow(): Instant<Boottime> =>
+    Instant<Boottime>.fromTicks(this.bootNs)
+
+    export in func simNow(): Instant<SimVirtual> =>
+    Instant<SimVirtual>.fromTicks(this.simNs)
+
+    export in func now(): Instant<SimVirtual> => this.simNow()
+
+    export in func wallNow(): UtcTime {
+        const secs = this.wallNs / NS_PER_SEC.toI64()
+        const nanos = this.wallNs % NS_PER_SEC.toI64()
+        const adjusted = if nanos < 0 { secs - 1 } else { secs }
+        const sub = if nanos < 0 { nanos + NS_PER_SEC.toI64() } else { nanos }
+        return UtcTime.fromUnix(adjusted, sub.toU32())
+    }
+
+    export in func monotonicNs(): u64 => this.monoNs
+
+    export in func boottimeNs(): u64 => this.bootNs
+
+    export in func simNowNs(): u64 => this.simNs
+
+    export in func wallUnixNs(): i64 => this.wallNs
+}
+
+// A cancellable timer handle with explicit stop/cancel and destroy safety.
+// It is an ordinary (non-linear) class so callers in other modules can use
+// it without linear-class cross-module move restrictions; `destroy` clears
+// the active state and cancellation is idempotent.
+export class TimerHandle {
+    private targetNs: u64
+    private active: bool
+    private cancelled: bool
+    private fired: bool
+
+    export static func atNanos(target: u64): TimerHandle => TimerHandle {
+        targetNs: target,
+        active: true,
+        cancelled: false,
+        fired: false
+    }
+
+    export static func after(nowNs: u64, d: Duration): TimerHandle =>
+    TimerHandle.atNanos(nowNs +| d.asNanos())
+
+    export in func targetNanos(): u64 => this.targetNs
+
+    export in func isActive(): bool => this.active && !this.cancelled && !this.fired
+
+    export in func isCancelled(): bool => this.cancelled
+
+    export in func isFired(): bool => this.fired
+
+    export in func isExpiredAt(nowNs: u64): bool => nowNs >= this.targetNs
+
+    export in func remainingAt(nowNs: u64): Duration {
+        if nowNs >= this.targetNs {
+            return Duration.zero()
+        }
+        return Duration.fromNanos(this.targetNs - nowNs)
+    }
+
+    export inout func cancel(): bool {
+        if !this.active || this.cancelled || this.fired {
+            return false
+        }
+        this.active = false
+        this.cancelled = true
+        return true
+    }
+
+    export inout func stop(): bool => this.cancel()
+
+    export inout func fire(nowNs: u64): bool {
+        if !this.isActive() || nowNs < this.targetNs {
+            return false
+        }
+        this.active = false
+        this.fired = true
+        return true
+    }
+
+    export inout func rearm(target: u64): bool {
+        if this.active {
+            return false
+        }
+        this.targetNs = target
+        this.active = true
+        this.cancelled = false
+        this.fired = false
+        return true
+    }
+
+    destroy {
+        this.active = false
+        this.cancelled = true
+    }
 }
