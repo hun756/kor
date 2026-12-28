@@ -9,6 +9,7 @@ import sys.pal {
     sleepNs,
     processCpuNowNs
 }
+import core.intrinsics { trap }
 import core.time {
     Duration as CoreDuration,
     Instant as CoreInstant,
@@ -17,6 +18,7 @@ import core.time {
     Boottime,
     ProcessCpu,
     SimVirtual,
+    SimClock as CoreSimClock,
     UtcTime,
     HumanUnit,
     IClock,
@@ -24,7 +26,9 @@ import core.time {
     Deadline
 }
 import std.fmt { Writer }
+import std.list { List }
 import std.str { strEq }
+import sys.sync { CancelErr }
 
 // Lane M4: OS-backed time. The value types live in core.time (zero OS
 // imports); this module binds them to sys.pal clocks and keeps the Sprint 45
@@ -206,6 +210,380 @@ export struct SimClock: IClock, IWallClock {
 }
 
 // ------------------------------------------------------------------
+// RFC-0007 deterministic timer wheel (zero OS syscalls)
+// ------------------------------------------------------------------
+//
+// A generation-validated binary min-heap wheel ordered by
+// `(deadlineNs, seq)`. Nothing in this section touches sys.pal, the OS
+// clock, or a real sleep: time is always supplied explicitly as `nowNs`,
+// so the exact same schedule replays bit-identically under
+// `core.time.SimClock` and against a real monotonic clock.
+//
+// `TimerId` carries a slot index and a generation. Reusing a slot after
+// cancellation or firing bumps its generation, so stale handles can never
+// cancel (or be confused with) a later timer on the same slot (ABA-safe).
+// Cancellation removes the entry eagerly, keeping heap size equal to the
+// number of active timers: there are no zombie entries to leak.
+
+meta const TIMER_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+meta const TIMER_FREE_END: u64 = 0xFFFFFFFFFFFFFFFF
+meta const TIMER_TIMEOUT_TAG: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+// Opaque generational handle: slot index + generation. Reusing a slot bumps
+// its generation, so stale handles never alias a later timer on that slot.
+export struct TimerId {
+    private idx: u64
+    private gen: u64
+
+    @inline(.always) export static func invalid(): TimerId => TimerId { idx: TIMER_NONE, gen: 0 }
+
+    @inline(.always) export func isValid(): bool => this.idx != TIMER_NONE && this.gen != 0
+}
+
+export pure func (in a: TimerId) == (in b: TimerId): bool =>
+a.idx == b.idx && a.gen == b.gen
+
+// Parallel List<u64> columns keep every slot and heap field a plain scalar:
+// zero syscalls, deterministic (deadlineNs, seq) ordering via a binary
+// min-heap, and eager removal on cancellation so heap size == active timers.
+export class TimerWheel {
+    private heapDeadline: List<u64>
+    private heapSeq: List<u64>
+    private heapTag: List<u64>
+    private heapSlot: List<u64>
+    private heapGen: List<u64>
+    private slotGen: List<u64>
+    private slotHeapIdx: List<u64>
+    private slotActive: List<u64>
+    private freeHead: u64
+    private nextSeqVal: u64
+    private activeVal: usize
+
+    export static func new(): TimerWheel {
+        return TimerWheel {
+            heapDeadline: List<u64>.new(),
+            heapSeq: List<u64>.new(),
+            heapTag: List<u64>.new(),
+            heapSlot: List<u64>.new(),
+            heapGen: List<u64>.new(),
+            slotGen: List<u64>.new(),
+            slotHeapIdx: List<u64>.new(),
+            slotActive: List<u64>.new(),
+            freeHead: TIMER_FREE_END,
+            nextSeqVal: 0,
+            activeVal: 0
+        }
+    }
+
+    @inline(.always) export func activeCount(): usize => this.activeVal
+    @inline(.always) export func isEmpty(): bool => this.activeVal == 0
+
+    private inout func putAt(idx: usize, deadline: u64, seq: u64, tag: u64, si: u64, gen: u64) {
+        const _ = this.heapDeadline.set(idx, deadline)
+        const _ = this.heapSeq.set(idx, seq)
+        const _ = this.heapTag.set(idx, tag)
+        const _ = this.heapSlot.set(idx, si)
+        const _ = this.heapGen.set(idx, gen)
+        const _ = this.slotHeapIdx.set(si.toUsize(), idx.toU64())
+    }
+
+    private func lessAt(a: usize, b: usize): bool {
+        const da = this.heapDeadline.get(a) ?? 0
+        const db = this.heapDeadline.get(b) ?? 0
+        if da != db {
+            return da < db
+        }
+        return (this.heapSeq.get(a) ?? 0) < (this.heapSeq.get(b) ?? 0)
+    }
+
+    private inout func swapAt(a: usize, b: usize) {
+        const da = this.heapDeadline.get(a) ?? 0
+        const sa = this.heapSeq.get(a) ?? 0
+        const ta = this.heapTag.get(a) ?? 0
+        const ia = this.heapSlot.get(a) ?? TIMER_NONE
+        const ga = this.heapGen.get(a) ?? 0
+        const db = this.heapDeadline.get(b) ?? 0
+        const sb = this.heapSeq.get(b) ?? 0
+        const tb = this.heapTag.get(b) ?? 0
+        const ib = this.heapSlot.get(b) ?? TIMER_NONE
+        const gb = this.heapGen.get(b) ?? 0
+        this.putAt(a, db, sb, tb, ib, gb)
+        this.putAt(b, da, sa, ta, ia, ga)
+    }
+
+    private inout func siftUp(start: usize) {
+        let idx = start
+        while idx > 0 {
+            const parent = (idx - 1) / 2
+            if !this.lessAt(idx, parent) {
+                break
+            }
+            this.swapAt(idx, parent)
+            idx = parent
+        }
+    }
+
+    private inout func siftDown(start: usize) {
+        let idx = start
+        const n = this.heapDeadline.len()
+        loop {
+            const left = idx * 2 + 1
+            if left >= n {
+                break
+            }
+            const right = left + 1
+            let best = left
+            if right < n && this.lessAt(right, left) {
+                best = right
+            }
+            if !this.lessAt(best, idx) {
+                break
+            }
+            this.swapAt(idx, best)
+            idx = best
+        }
+    }
+
+    // Bumps the slot generation on release; a wrapped generation permanently
+    // retires the slot so stale TimerIds can never alias a reused one (ABA-safe).
+    private inout func releaseSlot(si: u64, expectedGen: u64) {
+        const idx = si.toUsize()
+        const gen = this.slotGen.get(idx) ?? 0
+        if (this.slotActive.get(idx) ?? 0) == 0 || gen != expectedGen {
+            return
+        }
+        const nextGen = gen +| 1
+        const _ = this.slotActive.set(idx, 0)
+        if nextGen == 0 {
+            const _ = this.slotGen.set(idx, 0)
+            const _ = this.slotHeapIdx.set(idx, TIMER_FREE_END)
+            return
+        }
+        const _ = this.slotGen.set(idx, nextGen)
+        const _ = this.slotHeapIdx.set(idx, this.freeHead)
+        this.freeHead = si
+    }
+
+    private inout func allocSlot(): TimerId {
+        let slotIdx = TIMER_FREE_END
+        if this.freeHead != TIMER_FREE_END {
+            const head = this.freeHead.toUsize()
+            if (this.slotGen.get(head) ?? 0) != 0 {
+                slotIdx = this.freeHead
+                this.freeHead = this.slotHeapIdx.get(head) ?? TIMER_FREE_END
+            }
+        }
+        if slotIdx == TIMER_FREE_END {
+            slotIdx = this.slotGen.len().toU64()
+            this.slotGen.push(1)
+            this.slotHeapIdx.push(TIMER_FREE_END)
+            this.slotActive.push(0)
+        }
+        const idx = slotIdx.toUsize()
+        const gen = this.slotGen.get(idx) ?? 1
+        const _ = this.slotActive.set(idx, 1)
+        return TimerId { idx: slotIdx, gen: gen }
+    }
+
+    // Swap-remove at `idx`, returning the fired tag. Updates every back-link.
+    private inout func removeAt(idx: usize): u64? {
+        const n = this.heapDeadline.len()
+        if idx >= n {
+            return null
+        }
+        const tag = this.heapTag.get(idx) ?? 0
+        const tSlot = this.heapSlot.get(idx) ?? TIMER_NONE
+        const tGen = this.heapGen.get(idx) ?? 0
+        const last = n - 1
+        const lDeadline = this.heapDeadline.get(last) ?? 0
+        const lSeq = this.heapSeq.get(last) ?? 0
+        const lTag = this.heapTag.get(last) ?? 0
+        const lSlot = this.heapSlot.get(last) ?? TIMER_NONE
+        const lGen = this.heapGen.get(last) ?? 0
+        const _a = this.heapDeadline.pop()
+        const _b = this.heapSeq.pop()
+        const _c = this.heapTag.pop()
+        const _d = this.heapSlot.pop()
+        const _e = this.heapGen.pop()
+        if idx < last {
+            this.putAt(idx, lDeadline, lSeq, lTag, lSlot, lGen)
+            this.siftUp(idx)
+            this.siftDown(idx)
+        }
+        this.releaseSlot(tSlot, tGen)
+        this.activeVal -= 1
+        return tag
+    }
+
+    private func heapIndexFor(id: TimerId, inout ok: bool): usize {
+        ok = false
+        if !id.isValid() {
+            return 0
+        }
+        const si = id.idx.toUsize()
+        if si >= this.slotGen.len() {
+            return 0
+        }
+        if (this.slotActive.get(si) ?? 0) == 0 || (this.slotGen.get(si) ?? 0) != id.gen {
+            return 0
+        }
+        const hiRaw = this.slotHeapIdx.get(si) ?? TIMER_FREE_END
+        if hiRaw >= this.heapDeadline.len().toU64() {
+            return 0
+        }
+        const hi = hiRaw.toUsize()
+        if (this.heapSlot.get(hi) ?? TIMER_NONE) == id.idx && (this.heapGen.get(hi) ?? 0) == id.gen {
+            ok = true
+            return hi
+        }
+        return 0
+    }
+
+    export in func isActive(id: TimerId): bool {
+        let ok = false
+        const _ = this.heapIndexFor(id, inout ok)
+        return ok
+    }
+
+    export inout func scheduleAt(deadlineNs: u64, tag: u64): TimerId uses { Alloc.Heap } {
+        const id = this.allocSlot()
+        const seq = this.nextSeqVal
+        this.nextSeqVal += 1
+        const idx = this.heapDeadline.len()
+        this.heapDeadline.push(deadlineNs)
+        this.heapSeq.push(seq)
+        this.heapTag.push(tag)
+        this.heapSlot.push(id.idx)
+        this.heapGen.push(id.gen)
+        this.putAt(idx, deadlineNs, seq, tag, id.idx, id.gen)
+        this.siftUp(idx)
+        this.activeVal += 1
+        return id
+    }
+
+    export inout func scheduleAfter(nowNs: u64, delay: Duration, tag: u64): TimerId uses { Alloc.Heap } =>
+    this.scheduleAt(nowNs +| delay.asNanos(), tag)
+
+    // Idempotent: only a still-live timer matching both slot and generation
+    // can be cancelled. Already-cancelled or already-fired handles return false.
+    export inout func cancel(id: TimerId): bool {
+        let ok = false
+        const idx = this.heapIndexFor(id, inout ok)
+        if !ok {
+            return false
+        }
+        const _ = this.removeAt(idx)
+        return true
+    }
+
+    // Earliest pending deadline, or null when the wheel is empty.
+    export func nextDeadlineNs(): u64?=> this.heapDeadline.get(0)
+
+    // Fires every timer with deadlineNs <= nowNs in deterministic
+    // `(deadlineNs, seq)` order, appending each tag to `fired`.
+    export inout func advanceTo(nowNs: u64, inout fired: List<u64>): usize uses { Alloc.Heap } {
+        let count: usize = 0
+        loop {
+            if const top = this.heapDeadline.get(0) {
+                if top > nowNs {
+                    break
+                }
+            } else {
+                break
+            }
+            if const tag = this.removeAt(0) {
+                fired.push(tag)
+                count += 1
+            } else {
+                break
+            }
+        }
+        return count
+    }
+
+    // Releases all active timers and invalidates every outstanding TimerId
+    // by bumping each slot's generation.
+    export inout func clear() {
+        this.heapDeadline.clear()
+        this.heapSeq.clear()
+        this.heapTag.clear()
+        this.heapSlot.clear()
+        this.heapGen.clear()
+        this.freeHead = TIMER_FREE_END
+        let i: usize = 0
+        while i < this.slotGen.len() {
+            let gen = this.slotGen.get(i) ?? 0
+            if (this.slotActive.get(i) ?? 0) != 0 {
+                const nextGen = gen +| 1
+                gen = if nextGen == 0 { 0 } else { nextGen }
+                const _ = this.slotGen.set(i, gen)
+                const _ = this.slotActive.set(i, 0)
+            }
+            if gen != 0 {
+                const _ = this.slotHeapIdx.set(i, this.freeHead)
+                this.freeHead = i.toU64()
+            } else {
+                const _ = this.slotHeapIdx.set(i, TIMER_FREE_END)
+            }
+            i += 1
+        }
+        this.activeVal = 0
+        this.nextSeqVal = 0
+    }
+
+    destroy {
+        (move this.heapDeadline).free()
+        (move this.heapSeq).free()
+        (move this.heapTag).free()
+        (move this.heapSlot).free()
+        (move this.heapGen).free()
+        (move this.slotGen).free()
+        (move this.slotHeapIdx).free()
+        (move this.slotActive).free()
+        this.freeHead = TIMER_FREE_END
+        this.activeVal = 0
+    }
+
+    export move func free() {
+        (move this.heapDeadline).free()
+        (move this.heapSeq).free()
+        (move this.heapTag).free()
+        (move this.heapSlot).free()
+        (move this.heapGen).free()
+        (move this.slotGen).free()
+        (move this.slotHeapIdx).free()
+        (move this.slotActive).free()
+        this.freeHead = TIMER_FREE_END
+        this.activeVal = 0
+        consume(move this)
+    }
+}
+
+// ------------------------------------------------------------------
+// Cooperative cancellation (RFC-0007 Rev. 4: explicit CancelErr)
+// ------------------------------------------------------------------
+
+export class CancelToken {
+    private cancelled: u64
+
+    export static func new(): CancelToken => CancelToken { cancelled: 0 }
+
+    export in func isCancelled(): bool => this.cancelled != 0
+
+    export inout func cancel() {
+        this.cancelled = 1
+    }
+
+    export in func checkCancelled(): void ! CancelErr {
+        if this.cancelled != 0 {
+            throw CancelErr.Cancelled
+        }
+    }
+
+    export in func check(): void ! CancelErr => this.checkCancelled()
+}
+
+// ------------------------------------------------------------------
 // Timeouts
 // ------------------------------------------------------------------
 
@@ -215,7 +593,7 @@ export enum TimeoutErr: u8 {
 
 // Polling sleep until a deadline: 10 ms slices keep it responsive without
 // a PAL futex deadline wait (the target spec marks this interim too).
-export func sleepUntil(deadline: Deadline<Monotonic>) uses { Clock, Suspend } {
+export func sleepUntilReal(deadline: Deadline<Monotonic>) uses { Clock, Suspend } {
     loop {
         const now = CoreInstant<Monotonic>.fromTicks(nowMonotonicNs())
         if deadline.isExpiredAt(now) {
@@ -229,6 +607,161 @@ export func sleepUntil(deadline: Deadline<Monotonic>) uses { Clock, Suspend } {
         } else {
             sleepMs(rem)
         }
+    }
+}
+
+// Deterministic cancellable sleep over SimClock + TimerWheel. Time only
+// advances via `clock.advanceNs`; due wheel timers fire in `(deadline, seq)`
+// order along the way. The registration is always cancelled before return
+// (normal or CancelErr), so no timer handle is leaked.
+export func sleepUntil(
+    inout clock: CoreSimClock,
+    inout wheel: TimerWheel,
+    deadlineNs: u64,
+    inout token: CancelToken
+): void ! CancelErr uses { Alloc.Heap } {
+    try token.checkCancelled()
+    const startNs = clock.simNowNs()
+    if deadlineNs <= startNs {
+        return
+    }
+    const id = wheel.scheduleAt(deadlineNs, 0)
+    defer {
+        const _ = wheel.cancel(id)
+    }
+    loop {
+        try token.checkCancelled()
+        if !wheel.isActive(id) {
+            return
+        }
+        let target = deadlineNs
+        if const nextOpt = wheel.nextDeadlineNs() {
+            if nextOpt < target {
+                target = nextOpt
+            }
+        }
+        const nowNs = clock.simNowNs()
+        if nowNs < target {
+            clock.advanceNs(target - nowNs)
+        }
+        let fired = List<u64>.new()
+        const _n = wheel.advanceTo(clock.simNowNs(), inout fired)
+        if clock.simNowNs() >= deadlineNs {
+            return
+        }
+    }
+}
+
+export func sleepFor(
+    inout clock: CoreSimClock,
+    inout wheel: TimerWheel,
+    delay: Duration,
+    inout token: CancelToken
+): void ! CancelErr uses { Alloc.Heap } {
+    const target = clock.simNowNs() +| delay.asNanos()
+    try sleepUntil(inout clock, inout wheel, target, inout token)
+}
+
+export enum TimeoutOutcome: u8 {
+    Completed,
+    TimedOut,
+    Cancelled
+}
+
+// Deadline-guarded execution: registers a timeout timer, then repeatedly
+// applies `stepFn` to `counter` while advancing `clock` by `stepNs` slices
+// and firing `wheel`. A zero counter means completion. Every exit path
+// cancels its registration explicitly, so zero active timers leak.
+export func withTimeout(
+    inout clock: CoreSimClock,
+    inout wheel: TimerWheel,
+    timeout: Duration,
+    inout token: CancelToken,
+    stepNs: u64,
+    inout counter: i64,
+    stepFn: fn(i64): i64
+): TimeoutOutcome uses { Alloc.Heap } {
+    if token.isCancelled() {
+        return TimeoutOutcome.Cancelled
+    }
+    const deadlineNs = clock.simNowNs() +| timeout.asNanos()
+    const id = wheel.scheduleAt(deadlineNs, TIMER_TIMEOUT_TAG)
+    const step = if stepNs == 0 { 1 } else { stepNs }
+    loop {
+        if token.isCancelled() {
+            const _ = wheel.cancel(id)
+            return TimeoutOutcome.Cancelled
+        }
+        counter = stepFn(counter)
+        if counter == 0 {
+            const _ = wheel.cancel(id)
+            return TimeoutOutcome.Completed
+        }
+        const nowNs = clock.simNowNs()
+        if nowNs >= deadlineNs {
+            const _ = wheel.cancel(id)
+            return TimeoutOutcome.TimedOut
+        }
+        const nextNs = if nowNs +| step < deadlineNs { nowNs + step } else { deadlineNs }
+        clock.advanceNs(nextNs - nowNs)
+        let fired = List<u64>.new()
+        const _n = wheel.advanceTo(nextNs, inout fired)
+        let hitTimeout = false
+        for i in 0..fired.len() {
+            if const tag = fired.get(i) {
+                if tag == TIMER_TIMEOUT_TAG {
+                    hitTimeout = true
+                }
+            }
+        }
+        if hitTimeout {
+            const _ = wheel.cancel(id)
+            return TimeoutOutcome.TimedOut
+        }
+    }
+}
+
+// Error-returning deadline guard over `withTimeout`.
+export func withTimeoutErr(
+    inout clock: CoreSimClock,
+    inout wheel: TimerWheel,
+    timeout: Duration,
+    inout token: CancelToken,
+    stepNs: u64,
+    inout counter: i64,
+    stepFn: fn(i64): i64
+): void ! TimeoutErr uses { Alloc.Heap } {
+    const outcome = withTimeout(
+        inout clock,
+        inout wheel,
+        timeout,
+        inout token,
+        stepNs,
+        inout counter,
+        stepFn
+    )
+    if outcome == TimeoutOutcome.TimedOut {
+        throw TimeoutErr.TimedOut
+    }
+}
+
+// Real-clock cooperative polling timeout, kept for OS-backed callers that
+// cannot drive a SimClock. The `ready` callback must stay short/pollable.
+export func withTimeoutPolling(
+    timeout: CoreDuration,
+    ready: fn(): bool uses { Clock }
+): void ! TimeoutErr | CancelErr uses { Clock, Suspend } {
+    const at = CoreInstant<Monotonic>.fromTicks(nowMonotonicNs() +| timeout.asNanos())
+    const deadline = Deadline<Monotonic>.at(at)
+    loop {
+        if ready() {
+            return
+        }
+        const now = CoreInstant<Monotonic>.fromTicks(nowMonotonicNs())
+        if deadline.isExpiredAt(now) {
+            throw TimeoutErr.TimedOut
+        }
+        sleepMs(1)
     }
 }
 
@@ -280,27 +813,6 @@ export func sleepUntilNanos(targetNs: u64) uses { Clock, Suspend } {
         } else {
             sleepMs(sliceMs)
         }
-    }
-}
-
-// Cooperative timeout: `ready` is polled until it returns true or the
-// deadline passes. This cannot preempt a suspended call (that needs the PAL
-// deadline wait noted above), so `ready` must stay short and pollable.
-export func withTimeout(
-    timeout: CoreDuration,
-    ready: fn(): bool uses { Clock }
-): void ! TimeoutErr uses { Clock, Suspend } {
-    const at = CoreInstant<Monotonic>.fromTicks(nowMonotonicNs() +| timeout.asNanos())
-    const deadline = Deadline<Monotonic>.at(at)
-    loop {
-        if ready() {
-            return
-        }
-        const now = CoreInstant<Monotonic>.fromTicks(nowMonotonicNs())
-        if deadline.isExpiredAt(now) {
-            throw TimeoutErr.TimedOut
-        }
-        sleepMs(1)
     }
 }
 

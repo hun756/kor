@@ -1,0 +1,284 @@
+// #expect_result(42)
+module conformance.std_timer_wheel_and_timeout_ok
+
+import core.time { SimClock }
+import std.list { List }
+import std.time {
+    Duration,
+    TimerWheel,
+    TimerId,
+    CancelToken,
+    TimeoutErr,
+    TimeoutOutcome,
+    sleepUntil,
+    sleepFor,
+    withTimeout,
+    withTimeoutErr
+}
+import sys.sync { CancelErr }
+
+// RFC-0007 runtime timer wheel, cooperative cancellation, deadline-guarded
+// execution and deterministic SimClock replay. All scheduling is driven by
+// explicit nanosecond timestamps: zero syscalls inside TimerWheel.
+
+func checkWheelOrderAndCancel(): i32 uses { Alloc.Heap } {
+    let wheel = TimerWheel.new()
+    const idC = wheel.scheduleAt(300, 30)
+    const idB1 = wheel.scheduleAt(100, 11)
+    const idB2 = wheel.scheduleAt(100, 12)
+    const idA = wheel.scheduleAfter(0, Duration.fromNanos(50), 1)
+    if wheel.activeCount() != 4 {
+        return 1
+    }
+    if const nd = wheel.nextDeadlineNs() {
+        if nd != 50 {
+            return 2
+        }
+    } else {
+        return 3
+    }
+
+    // Cancel one timer at deadline 100, then reuse its slot at the same
+    // deadline. The old generational handle must not cancel the new timer.
+    if !wheel.cancel(idB1) {
+        return 4
+    }
+    if wheel.cancel(idB1) {
+        return 5
+    }
+    const idB3 = wheel.scheduleAt(100, 13)
+    if wheel.activeCount() != 4 {
+        return 6
+    }
+    if wheel.cancel(idB1) {
+        return 7
+    }
+    if !wheel.isActive(idB3) {
+        return 8
+    }
+
+    let fired = List<u64>.new()
+    const n = wheel.advanceTo(100, inout fired)
+    if n != 3 || fired.len() != 3 {
+        return 9
+    }
+    // Deterministic (deadlineNs, seq): 50 (seq 3), 100 (seq 2), 100 (seq 4).
+    if const v = fired.get(0) {
+        if v != 1 {
+            return 10
+        }
+    } else {
+        return 11
+    }
+    if const v = fired.get(1) {
+        if v != 12 {
+            return 12
+        }
+    } else {
+        return 13
+    }
+    if const v = fired.get(2) {
+        if v != 13 {
+            return 14
+        }
+    } else {
+        return 15
+    }
+    // Fired handles are expired: cancelling them returns false.
+    if wheel.cancel(idA) || wheel.cancel(idB2) || wheel.cancel(idB3) {
+        return 16
+    }
+    const n2 = wheel.advanceTo(300, inout fired)
+    if n2 != 1 || fired.len() != 4 {
+        return 17
+    }
+    if const v = fired.get(3) {
+        if v != 30 {
+            return 18
+        }
+    } else {
+        return 19
+    }
+    if !wheel.isEmpty() || wheel.nextDeadlineNs() != null || wheel.cancel(idC) {
+        return 20
+    }
+
+    // clear releases all entries and invalidates live handles.
+    const stale = wheel.scheduleAt(1_000, 99)
+    wheel.clear()
+    if wheel.activeCount() != 0 || wheel.cancel(stale) {
+        return 21
+    }
+    return 0
+}
+
+func checkCancelToken(): i32 {
+    let tok = CancelToken.new()
+    if tok.isCancelled() {
+        return 1
+    }
+    let caught = false
+    tok.checkCancelled() catch (e) => switch e {
+        CancelErr.Cancelled => {
+            caught = true
+        }
+    }
+    if caught {
+        return 2
+    }
+    tok.cancel()
+    if !tok.isCancelled() {
+        return 3
+    }
+    tok.checkCancelled() catch (e) => switch e {
+        CancelErr.Cancelled => {
+            caught = true
+        }
+    }
+    if !caught {
+        return 4
+    }
+    return 0
+}
+
+func pollStep(counter: i64): i64 => if counter > 0 { counter - 1 } else { 0 }
+
+func neverStep(counter: i64): i64 => counter - 1
+
+func checkWithTimeout(): i32 uses { Alloc.Heap } {
+    let clock = SimClock.new()
+    let wheel = TimerWheel.new()
+    let tok = CancelToken.new()
+
+    // 1. Success before deadline: timer must be cancelled on normal return.
+    let okCounter: i64 = 3
+    const okOutcome = withTimeout(
+        inout clock,
+        inout wheel,
+        Duration.fromNanos(1_000),
+        inout tok,
+        10,
+        inout okCounter,
+        pollStep
+    )
+    if okOutcome != TimeoutOutcome.Completed || okCounter != 0 || wheel.activeCount() != 0 || clock.simNowNs() != 20 {
+        return 1
+    }
+
+    // 2. Timeout expiry: timer fires and is removed (no leaked handle).
+    let neverCounter: i64 = 10_000
+    let timedOut = false
+    withTimeoutErr(
+        inout clock,
+        inout wheel,
+        Duration.fromNanos(100),
+        inout tok,
+        10,
+        inout neverCounter,
+        neverStep
+    ) catch (e) => switch e {
+        TimeoutErr.TimedOut => { timedOut = true }
+    }
+    if !timedOut || wheel.activeCount() != 0 || clock.simNowNs() != 120 {
+        return 2
+    }
+
+    // 3. Cancellation cleanup: token cancelled before/while running, timer removed.
+    tok.cancel()
+    let cancelledCounter: i64 = 10_000
+    const cancelOutcome = withTimeout(
+        inout clock,
+        inout wheel,
+        Duration.fromNanos(1_000),
+        inout tok,
+        10,
+        inout cancelledCounter,
+        neverStep
+    )
+    if cancelOutcome != TimeoutOutcome.Cancelled || wheel.activeCount() != 0 {
+        return 3
+    }
+
+    // 4. Cancellable sleep: cancelled before deadline returns CancelErr.
+    let sleepCaught = false
+    sleepUntil(inout clock, inout wheel, 500, inout tok) catch (e) => switch e {
+        CancelErr.Cancelled => {
+            sleepCaught = true
+        }
+    }
+    if !sleepCaught || wheel.activeCount() != 0 {
+        return 4
+    }
+
+    // 5. Normal cancellable sleep advances SimClock and releases its timer.
+    let sleepTok = CancelToken.new()
+    const beforeSleep = clock.simNowNs()
+    sleepCaught = false
+    sleepFor(inout clock, inout wheel, Duration.fromNanos(50), inout sleepTok) catch (e) => switch e {
+        CancelErr.Cancelled => {
+            sleepCaught = true
+        }
+    }
+    if sleepCaught || clock.simNowNs() != beforeSleep + 50 || wheel.activeCount() != 0 {
+        return 5
+    }
+    return 0
+}
+
+// Deterministic replay: the same seed drives the same scheduled timers and
+// SimClock steps, producing one identical fired-tag digest every time.
+func replayDigest(seed: u64): u64 uses { Alloc.Heap } {
+    let clock = SimClock.from(seed * 1_000, 0)
+    let wheel = TimerWheel.new()
+    let tok = CancelToken.new()
+    const step = 10 + (seed % 7)
+    const a = wheel.scheduleAfter(clock.simNowNs(), Duration.fromNanos(step * 2), 100 + seed)
+    const b = wheel.scheduleAfter(clock.simNowNs(), Duration.fromNanos(step * 4), 200 + seed)
+    const c = wheel.scheduleAfter(clock.simNowNs(), Duration.fromNanos(step * 8), 300 + seed)
+    if seed % 2 == 0 {
+        const _ = wheel.cancel(b)
+    }
+    let fired = List<u64>.new()
+    let digest: u64 = 0x1234_5678_9ABC_DEF0
+    let cursor = clock.simNowNs()
+    for i in 0..10 {
+        const target = cursor + (i.toU64() + 1) * step
+        clock.advanceNs(target - clock.simNowNs())
+        const n = wheel.advanceTo(clock.simNowNs(), inout fired)
+        digest = (digest ^ n.toU64()) +| 0x0000_0100_0000_0001
+    }
+    for j in 0..fired.len() {
+        if const tag = fired.get(j) {
+            digest = (digest ^ tag) +| 0x0000_0100_0000_0001
+        }
+    }
+    // A cancellable sleep whose deadline is already past returns immediately.
+    sleepFor(inout clock, inout wheel, Duration.fromNanos(0), inout tok) catch (e) => switch e {
+        CancelErr.Cancelled => {}
+    }
+    const _ = a
+    const _ = c
+    return digest
+}
+
+export func main(): i32 uses { Alloc.Heap } {
+    const r1 = checkWheelOrderAndCancel()
+    if r1 != 0 {
+        return 10 + r1
+    }
+    const r2 = checkCancelToken()
+    if r2 != 0 {
+        return 20 + r2
+    }
+    const r3 = checkWithTimeout()
+    if r3 != 0 {
+        return 30 + r3
+    }
+    const d1 = replayDigest(7)
+    const d2 = replayDigest(7)
+    const d3 = replayDigest(9)
+    if d1 != d2 || d1 == d3 || d1 == 0 {
+        return 40
+    }
+    return 42
+}
