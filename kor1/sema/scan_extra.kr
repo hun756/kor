@@ -63,7 +63,7 @@ import syntax.kind {
     Token
 }
 import syntax.tree { findChildKind, firstChildOf, nextSiblingOf }
-import sema.scan_decl { evalMetaAt, evalMetaConst, containerKeyword, rememberMetaSym }
+import sema.scan_decl { evalMetaAt, evalMetaConst, deferMetaEval, containerKeyword, rememberMetaSym }
 import sema.scan {
     MetaEval,
     newMetaEval,
@@ -288,6 +288,11 @@ export func ingestModulePre(
     defer {
         (move metaEnds).free()
     }
+    let metaCstCopied = false
+    let metaCstSrcStart: usize = 0
+    let metaCstSrcLen: usize = 0
+    let metaCstTokBase: usize = 0
+    let metaCstTokCount: usize = 0
     for mk in 0..hirItems.len {
         const mit = hirItems[mk]
         if mit.kind == .MetaConst {
@@ -302,7 +307,11 @@ export func ingestModulePre(
         // body is evaluated by sema.scan_meta and never lowered as runtime
         // code; its CST node is detached so body checking and KIR emission
         // skip it while syntax errors are still caught by the parser.
-        const isMetaFunc = it.kind == .Func && it.sigStartTok < toks.len && tokIs(src, toks, it.sigStartTok, "meta")
+        let metaKw = it.sigStartTok
+        if metaKw < toks.len && (tokIs(src, toks, metaKw, "export") || tokIs(src, toks, metaKw, "private") || tokIs(src, toks, metaKw, "internal")) {
+            metaKw = nextSig(toks, metaKw + 1)
+        }
+        const isMetaFunc = it.kind == .Func && metaKw < toks.len && tokIs(src, toks, metaKw, "meta")
         const threadAttr = scanThreadLocalAttrs(src, toks, it.sigStartTok)
         const intrinsicAttr = scanIntrinsicAttrs(src, toks, it.sigStartTok)
         if intrinsicAttr.present {
@@ -929,11 +938,28 @@ export func ingestModulePre(
             }
         }
         if isMetaFunc && it.bodyStartTok < it.bodyEndTok && it.bodyEndTok <= toks.len {
+            if !metaCstCopied {
+                metaCstSrcStart = prog.metaFuncSrc.len()
+                for si in 0..src.len {
+                    prog.metaFuncSrc.push(src[si])
+                }
+                metaCstSrcLen = src.len()
+                metaCstTokBase = prog.metaFuncToks.len()
+                for sti in 0..toks.len {
+                    prog.metaFuncToks.push(toks[sti])
+                }
+                metaCstTokCount = toks.len()
+                metaCstCopied = true
+            }
             prog.metaFuncs.push(MetaFuncInfo {
                     itemIdx: prog.items.len().toU32() - 1,
                     nameSym: it.nameSym,
                     bodyStart: it.bodyStartTok,
-                    bodyEnd: it.bodyEndTok
+                    bodyEnd: it.bodyEndTok,
+                    srcStart: metaCstSrcStart,
+                    srcLen: metaCstSrcLen,
+                    tokBase: metaCstTokBase,
+                    tokCount: metaCstTokCount
                 })
         }
         if genSpan.count > 0 {
@@ -1068,7 +1094,17 @@ export func ingestModulePre(
             inout hook
         )
         if !st.ok {
-            pushScanDeferredDiag(inout prog, .NonConstantMetaExpr, hir.moduleSym, 0, atByte)
+            deferMetaEval(
+                inout prog,
+                1,
+                0,
+                hir.moduleSym,
+                open + 1,
+                close,
+                atByte,
+                src,
+                toks
+            )
         } else if st.divZero || st.evalErr {
             pushScanDeferredDiag(inout prog, .MetaConstEvalError, hir.moduleSym, 0, atByte)
         } else if st.nonBool || !st.boolResult {

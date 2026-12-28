@@ -65,6 +65,7 @@ import kir.ctx_lookup {
     findStaticItem,
     metaFind,
     metaHiAt,
+    metaKindAt,
     metaLoAt,
     metaTyOf,
     methodItemOf,
@@ -139,6 +140,7 @@ import kir.emit_flow {
     resultUnwrapErr,
     resultUnwrapOk,
     rodataAddr,
+    rodataString,
     rodataStringLit
 }
 import kir.emit_str {
@@ -168,6 +170,11 @@ import sema.derive {
     MetaForEntry,
     collectMetaEntries,
     parseMetaForHeader
+}
+import sema.scan {
+    META_KIND_AGG,
+    META_KIND_INT,
+    META_KIND_STR
 }
 import sema.ty {
     TY_NONE,
@@ -884,7 +891,7 @@ func lowerFieldExprNode(
         // to a bare type name, so the member is a compile-time constant.
         if ti != NO_ITEM {
             let metaField = badE()
-            if metaConstE(inout m, inout c, mSym, inout metaField) {
+            if metaConstE(inout m, inout c, inout interner, mSym, inout metaField) {
                 return metaField
             }
         }
@@ -1079,7 +1086,7 @@ export func lowerExprNodeImpl(
             return slotEVal(inout m, inout c, slot, sym)
         }
         let metaVal = badE()
-        if metaConstE(inout m, inout c, sym, inout metaVal) {
+        if metaConstE(inout m, inout c, inout interner, sym, inout metaVal) {
             return metaVal
         }
         if metaArrConstE(inout m, inout c, sym, inout metaVal) {
@@ -1118,6 +1125,10 @@ export func lowerExprNodeImpl(
             return badE()
         }
         const argListId = nextSiblingOf(mv.nodes, calleeId)
+        let metaCallVal = badE()
+        if metaCallConstE(inout m, inout c, inout interner, nodeId, want, inout metaCallVal) {
+            return metaCallVal
+        }
         if mv.nodes[calleeId.toUsize()].kind == NodeKind.DotVariantExpr {
             let dei = NO_ITEM
             let dvsym: u32 = 0
@@ -1855,18 +1866,194 @@ export func lowerExprNodeImpl(
     return badE()
 }
 
-// Fold a tracked `meta const` into an integer literal EVal. Returns false
-// when the symbol is not in the meta table; `out` is left untouched then.
-func metaConstE(inout m: KirModule, inout c: LCtx, sym: u32, inout out: EVal): bool {
+func metaStrValueE(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    handle: i64,
+    inout out: EVal
+): bool uses { Alloc.Heap } {
+    if handle < 0 {
+        return false
+    }
+    const hidx = handle.toUsize()
+    const starts = c.module.metaStrStart
+    const lens = c.module.metaStrLen
+    const text = c.module.metaText
+    if hidx >= starts.len || hidx >= lens.len {
+        return false
+    }
+    const start = starts[hidx]
+    const len = lens[hidx]
+    if start + len > text.len {
+        return false
+    }
+    const sv = rodataString(inout m, inout c, inout interner, text[start..start + len])
+    out = valE(internSlice(inout m, u8Of(c), false), sv)
+    return true
+}
+
+func metaStoreConstField(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    fp: u32,
+    fTy: u32,
+    kind: u8,
+    val: i64
+): bool uses { Alloc.Heap } {
+    if kind == META_KIND_STR {
+        let sv = badE()
+        if !metaStrValueE(inout m, inout c, inout interner, val, inout sv) {
+            return false
+        }
+        memStore(inout m, inout c, fp, sv.v)
+        return true
+    }
+    if kind == META_KIND_AGG {
+        let av = badE()
+        if !metaAggValueE(inout m, inout c, inout interner, val, inout av) {
+            return false
+        }
+        copyAggregate(inout m, inout c, fp, av.v, fTy)
+        return true
+    }
+    if fTy == boolOf(c) {
+        memStore(inout m, inout c, fp, constBool(inout m, inout c, val != 0))
+        return true
+    }
+    memStore(inout m, inout c, fp, constInt(inout m, inout c, fTy, val.toU64(), 0))
+    return true
+}
+
+func metaAggValueE(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    handle: i64,
+    inout out: EVal
+): bool uses { Alloc.Heap } {
+    if handle < 0 {
+        return false
+    }
+    const hidx = handle.toUsize()
+    if hidx >= c.module.metaAggItem.len || hidx >= c.module.metaAggFieldStart.len || hidx >= c.module.metaAggFieldCount.len {
+        return false
+    }
+    const itemIdx = c.module.metaAggItem[hidx]
+    if itemIdx.toUsize() >= c.module.items.len {
+        return false
+    }
+    const structTy = structTyOf(inout m, inout c, itemIdx)
+    if structTy == NO_TY {
+        return false
+    }
+    const slot = stackSlot(inout m, inout c, structTy)
+    if slot == NO_VAL {
+        return false
+    }
+    const fstart = c.module.metaAggFieldStart[hidx]
+    const fcount = c.module.metaAggFieldCount[hidx].toUsize()
+    for fi in 0..fcount {
+        const flat = fstart + fi
+        if flat >= c.module.metaAggFieldVal.len || flat >= c.module.metaAggFieldKind.len {
+            break
+        }
+        const fTy = fieldTypeAt(m, structTy, fi.toU32())
+        if fTy == NO_TY {
+            continue
+        }
+        const fp = fieldPtr(inout m, inout c, slot, fi.toU32(), true)
+        const _ok = metaStoreConstField(
+            inout m,
+            inout c,
+            inout interner,
+            fp,
+            fTy,
+            c.module.metaAggFieldKind[flat],
+            c.module.metaAggFieldVal[flat]
+        )
+    }
+    out = placeE(structTy, slot, slot, structTy, true)
+    return true
+}
+
+func metaMaterializeE(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    kind: u8,
+    val: i64,
+    inout out: EVal
+): bool uses { Alloc.Heap } {
+    if kind == META_KIND_STR {
+        return metaStrValueE(inout m, inout c, inout interner, val, inout out)
+    }
+    if kind == META_KIND_AGG {
+        return metaAggValueE(inout m, inout c, inout interner, val, inout out)
+    }
+    return false
+}
+
+// Fold a tracked `meta const` into a constant EVal. Returns false when the
+// symbol is not in the meta table; `out` is left untouched then.
+func metaConstE(inout m: KirModule, inout c: LCtx, inout interner: Interner, sym: u32, inout out: EVal): bool uses { Alloc.Heap } {
     const mi = metaFind(c, sym)
     if mi == NO_SLOT {
         return false
     }
-    const mt = metaTyOf(c, mi)
+    const kind = metaKindAt(c, mi)
     const lo = metaLoAt(c, mi)
     const hi = metaHiAt(c, mi)
+    if kind != META_KIND_INT {
+        return metaMaterializeE(inout m, inout c, inout interner, kind, lo.toI64(), inout out)
+    }
+    const mt = metaTyOf(c, mi)
     out = intLitE(mt, constInt(inout m, inout c, mt, lo, hi), lo, hi)
     return true
+}
+
+func metaCallConstE(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32,
+    want: u32,
+    inout out: EVal
+): bool uses { Alloc.Heap } {
+    const mods = c.module.metaCallMod
+    const nodes = c.module.metaCallNode
+    const kinds = c.module.metaCallKind
+    const vals = c.module.metaCallVal
+    for i in 0..mods.len {
+        if mods[i] != c.module.modIdx {
+            continue
+        }
+        if i >= nodes.len || nodes[i] != nodeId {
+            continue
+        }
+        if i >= kinds.len || i >= vals.len {
+            return false
+        }
+        const kind = kinds[i]
+        const val = vals[i]
+        if kind == META_KIND_INT {
+            if want == boolOf(c) {
+                const bv = constBool(inout m, inout c, val != 0)
+                out = boolLitE(bv, val != 0)
+                return true
+            }
+            const ty = if want != NO_TY && isIntTy(inout m, want) {
+                want
+            } else {
+                i64Of(c)
+            }
+            out = intLitE(ty, constInt(inout m, inout c, ty, val.toU64(), 0), val.toU64(), 0)
+            return true
+        }
+        return metaMaterializeE(inout m, inout c, inout interner, kind, val, inout out)
+    }
+    return false
 }
 
 // Lower a tracked `meta const NAME: u8[N] = [...]` byte array into a 16-byte

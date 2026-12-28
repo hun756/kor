@@ -15,7 +15,7 @@ import hir.types {
     LAYOUT_PACKED,
     Visibility
 }
-import sema.diag { SemaDiag }
+import sema.diag { DiagKind, SemaDiag }
 import sema.derive {
     MetaForEntry,
     MetaForHeader,
@@ -44,6 +44,10 @@ import syntax.parser_core { skipTrivia }
 import sema.scan {
     MetaEval,
     newMetaEval,
+    META_DIAG_MSG_SENTINEL,
+    META_KIND_AGG,
+    META_KIND_INT,
+    META_KIND_STR,
     META_MAX_CALL_DEPTH,
     MetaCallHook,
     appendExprText,
@@ -59,7 +63,7 @@ import sema.scan {
     skipFxBrace
 }
 import sema.scan_spec { pushTypeSpec }
-import sema.scan_decl { isFuncSigEnd, findKeyword, evalMetaAt, evalMetaExprSpan, metaFindTypeItem, metaInternStr }
+import sema.scan_decl { isFuncSigEnd, findKeyword, evalMetaAt, evalMetaExprSpan, metaFindTypeItem, metaInternStr, metaHashValue }
 import std.list { List }
 
 // `@layout(.transparent)` marker. It shares the `layoutKind` u8 slot with the
@@ -954,6 +958,7 @@ export func scanContainerMetaConsts(
                         if !exists {
                             prog.metaSyms.push(toks[nameTok].sym)
                             prog.metaVals.push(v)
+                            prog.metaKinds.push(st.lastKind)
                         }
                     }
                     i = if j > i {
@@ -1270,13 +1275,29 @@ func metaGetLocal(prog: SemaProgram, sym: u32): i64 {
     return 0
 }
 
-func metaSetLocal(inout prog: SemaProgram, sym: u32, val: i64): bool {
+func metaGetLocalKind(prog: SemaProgram, sym: u32): u8 {
+    const syms = prog.evalScopeSyms.asSlice()
+    const kinds = prog.evalScopeKinds.asSlice()
+    let i = prog.evalScopeSyms.len()
+    while i > 0 {
+        i -= 1
+        if syms[i] == sym && i < kinds.len {
+            return kinds[i]
+        }
+    }
+    return META_KIND_INT
+}
+
+func metaSetLocal(inout prog: SemaProgram, sym: u32, val: i64, kind: u8): bool {
     const syms = prog.evalScopeSyms.asSlice()
     let i = prog.evalScopeSyms.len()
     while i > 0 {
         i -= 1
         if syms[i] == sym {
             const _ = prog.evalScopeVals.set(i, val)
+            if i < prog.evalScopeKinds.len() {
+                const _k = prog.evalScopeKinds.set(i, kind)
+            }
             return true
         }
     }
@@ -1362,6 +1383,7 @@ func evalMetaBlock(
     }
     prog.evalScopeSyms.truncate(savedScope)
     prog.evalScopeVals.truncate(savedScope)
+    prog.evalScopeKinds.truncate(savedScope)
     return result
 }
 
@@ -1553,6 +1575,7 @@ func evalMetaForEntriesStmt(
     const savedScope = prog.evalScopeSyms.len()
     prog.evalScopeSyms.push(h.loopSym)
     prog.evalScopeVals.push(0)
+    prog.evalScopeKinds.push(META_KIND_INT)
     let last: i64 = 0
     let ei: usize = 0
     while ei < entries.len() && metaHealthy(st) {
@@ -1574,7 +1597,7 @@ func evalMetaForEntriesStmt(
                 index: ei.toI64(),
                 isExport: entry.isExport
             })
-        const _ = metaSetLocal(inout prog, h.loopSym, ei.toI64())
+        const _ = metaSetLocal(inout prog, h.loopSym, ei.toI64(), META_KIND_INT)
         st.breakLoop = false
         st.continueLoop = false
         last = evalMetaBlock(inout prog, src, toks, h.bodyOpen, h.bodyClose, modSyms, modStarts, modEnds, inout visiting, inout st)
@@ -1588,6 +1611,7 @@ func evalMetaForEntriesStmt(
     }
     prog.evalScopeSyms.truncate(savedScope)
     prog.evalScopeVals.truncate(savedScope)
+    prog.evalScopeKinds.truncate(savedScope)
     prog.metaForBindings.truncate(savedBindings)
     return last
 }
@@ -1660,6 +1684,7 @@ func evalMetaForStmt(
     }
     prog.evalScopeSyms.push(loopSym)
     prog.evalScopeVals.push(lo)
+    prog.evalScopeKinds.push(META_KIND_INT)
     let cur = lo
     let last: i64 = 0
     loop {
@@ -1669,7 +1694,7 @@ func evalMetaForStmt(
         if !metaTick(inout prog, inout st) {
             break
         }
-        const _ = metaSetLocal(inout prog, loopSym, cur)
+        const _ = metaSetLocal(inout prog, loopSym, cur, META_KIND_INT)
         st.breakLoop = false
         st.continueLoop = false
         last = evalMetaBlock(inout prog, src, toks, brace, close, modSyms, modStarts, modEnds, inout visiting, inout st)
@@ -1685,6 +1710,7 @@ func evalMetaForStmt(
     }
     prog.evalScopeSyms.truncate(prog.evalScopeSyms.len() - 1)
     prog.evalScopeVals.truncate(prog.evalScopeVals.len() - 1)
+    prog.evalScopeKinds.truncate(prog.evalScopeKinds.len() - 1)
     pos = close + 1
     return last
 }
@@ -1786,6 +1812,7 @@ func evalMetaStmt(
         const v = metaEvalExpr(inout prog, src, toks, p + 1, stmtStop, modSyms, modStarts, modEnds, inout visiting, inout st)
         prog.evalScopeSyms.push(sym)
         prog.evalScopeVals.push(v)
+        prog.evalScopeKinds.push(st.lastKind)
         pos = metaAdvancePastStmt(src, toks, stmtStop, stop)
         return v
     }
@@ -1794,6 +1821,7 @@ func evalMetaStmt(
         const v = metaEvalExpr(inout prog, src, toks, pos + 1, stmtStop, modSyms, modStarts, modEnds, inout visiting, inout st)
         st.hasReturn = true
         st.retVal = v
+        st.retKind = st.lastKind
         pos = metaAdvancePastStmt(src, toks, stmtStop, stop)
         return v
     }
@@ -1830,15 +1858,18 @@ func evalMetaStmt(
     if op != 0 {
         const lhs = metaGetLocal(prog, toks[pos].sym)
         const rhs = metaEvalExpr(inout prog, src, toks, opTok + 1, stmtStop, modSyms, modStarts, modEnds, inout visiting, inout st)
+        const rhsKind = st.lastKind
         if op == 5 || op == 6 {
             if rhs == 0 {
                 st.divZero = true
             }
         }
         const v = metaApplyAssign(op, lhs, rhs)
-        if !metaSetLocal(inout prog, toks[pos].sym, v) {
+        const outKind = if op == 1 { rhsKind } else { META_KIND_INT }
+        if !metaSetLocal(inout prog, toks[pos].sym, v, outKind) {
             st.ok = false
         }
+        st.lastKind = outKind
         pos = metaAdvancePastStmt(src, toks, stmtStop, stop)
         return v
     }
@@ -1872,6 +1903,119 @@ func evalMetaFuncBody(
         return evalMetaBlock(inout prog, src, toks, bodyStart, close, modSyms, modStarts, modEnds, inout visiting, inout st)
     }
     return metaEvalExpr(inout prog, src, toks, bodyStart, bodyEnd, modSyms, modStarts, modEnds, inout visiting, inout st)
+}
+
+// Re-evaluates meta consts/asserts that could not resolve during per-module
+// ingest (typically because an imported meta func or meta const was not loaded
+// yet). Runs once at the end of workspace loading.
+export func resolvePendingMeta(inout prog: SemaProgram) uses { Alloc.Heap } {
+    if prog.metaPending.len() == 0 {
+        return
+    }
+    let emptySyms = List<u32>.new()
+    defer {
+        (move emptySyms).free()
+    }
+    let emptyStarts = List<usize>.new()
+    defer {
+        (move emptyStarts).free()
+    }
+    let emptyEnds = List<usize>.new()
+    defer {
+        (move emptyEnds).free()
+    }
+    for pi in 0..prog.metaPending.len() {
+        const rec = prog.metaPending.asSlice()[pi]
+        if rec.srcStart + rec.srcLen > prog.metaFuncSrc.len() || rec.tokBase + rec.tokCount > prog.metaFuncToks.len() {
+            continue
+        }
+        const src = prog.metaFuncSrc.asSlice()[rec.srcStart..rec.srcStart + rec.srcLen]
+        const toks = prog.metaFuncToks.asSlice()[rec.tokBase..rec.tokBase + rec.tokCount]
+        const savedMod = prog.evalModIdx
+        prog.evalModIdx = rec.modIdx
+        let visiting = List<u32>.new()
+        defer {
+            (move visiting).free()
+        }
+        if rec.nameSym != 0 {
+            visiting.push(rec.nameSym)
+        }
+        let st = newMetaEval()
+        let hookImpl = MetaCallHookImpl {}
+        let hook: poly < MetaCallHook > = move hookImpl
+        let okExpr = true
+        let diagKind: DiagKind = .NonConstantMetaExpr
+        let value: i64 = 0
+        if rec.kind == 0 {
+            value = evalMetaExprSpan(
+                inout prog,
+                src,
+                toks,
+                rec.exprFrom,
+                rec.exprTo,
+                emptySyms.asSlice(),
+                emptyStarts.asSlice(),
+                emptyEnds.asSlice(),
+                inout visiting,
+                inout st,
+                inout hook
+            )
+            if !st.ok {
+                okExpr = false
+                diagKind = .NonConstantMetaExpr
+            } else if st.divZero || st.evalErr {
+                okExpr = false
+                diagKind = .MetaConstEvalError
+            } else {
+                prog.metaSyms.push(rec.nameSym)
+                prog.metaVals.push(value)
+                prog.metaKinds.push(st.lastKind)
+            }
+        } else {
+            value = evalMetaAt(
+                inout prog,
+                src,
+                toks,
+                rec.exprFrom,
+                rec.exprTo,
+                emptySyms.asSlice(),
+                emptyStarts.asSlice(),
+                emptyEnds.asSlice(),
+                inout visiting,
+                inout st,
+                inout hook
+            )
+            if !st.ok {
+                okExpr = false
+                diagKind = .NonConstantMetaExpr
+            } else if st.divZero || st.evalErr {
+                okExpr = false
+                diagKind = .MetaConstEvalError
+            } else if st.nonBool || !st.boolResult {
+                okExpr = false
+                diagKind = .CondNotBool
+            } else if value == 0 {
+                okExpr = false
+                diagKind = .MetaConstEvalError
+            }
+        }
+        if !okExpr {
+            const msgSym = if diagKind == .MetaConstEvalError && prog.metaErrMsgLen > 0 {
+                META_DIAG_MSG_SENTINEL
+            } else {
+                0
+            }
+            prog.deferred.push(SemaDiag {
+                    msgSym,
+                    kind: diagKind,
+                    modSym: rec.modSym,
+                    subjectSym: rec.nameSym,
+                    tokStart: rec.atByte,
+                    tokLen: 0
+                })
+        }
+        prog.evalModIdx = savedMod
+    }
 }
 
 export func evalMetaFunc(
@@ -1909,6 +2053,9 @@ export func evalMetaFunc(
     const savedScope = prog.evalScopeSyms.len()
     const savedHasReturn = st.hasReturn
     const savedRetVal = st.retVal
+    const savedRetKind = st.retKind
+    let argHash: u64 = 1469598103934665603
+    let argCount: u64 = 0
     let argPos = argFrom
     let pi = it.paramStart
     const pend = it.paramStart + it.paramCount
@@ -1916,8 +2063,13 @@ export func evalMetaFunc(
         const param = prog.params.asSlice()[pi]
         const comma = metaFindTopTok(src, toks, argPos, argTo, ",")
         const v = metaEvalExpr(inout prog, src, toks, argPos, comma, modSyms, modStarts, modEnds, inout visiting, inout st)
+        const vk = st.lastKind
         prog.evalScopeSyms.push(param.nameSym)
         prog.evalScopeVals.push(v)
+        prog.evalScopeKinds.push(vk)
+        argHash = (argHash ^ vk.toU64()) *% 1099511628211
+        argHash = (argHash ^ metaHashValue(prog, vk, v, 0)) *% 1099511628211
+        argCount += 1
         argPos = comma + 1
         pi += 1
     }
@@ -1927,16 +2079,47 @@ export func evalMetaFunc(
         metaSetErr(inout prog, inout st, "meta function argument count mismatch")
         prog.evalScopeSyms.truncate(savedScope)
         prog.evalScopeVals.truncate(savedScope)
+        prog.evalScopeKinds.truncate(savedScope)
         st.callDepth -= 1
         return 0
+    }
+    // The memo key covers the function id, argument count, argument kinds and
+    // argument values (including string bytes and aggregate field values).
+    let callKey: u64 = (funcIdx.toU64() *% 1099511628211) ^ argHash
+    callKey = (callKey ^ argCount) *% 1099511628211
+    const cacheKeys = prog.metaCacheKey.asSlice()
+    for ci in 0..cacheKeys.len {
+        if cacheKeys[ci] == callKey && ci < prog.metaCacheVal.len() && ci < prog.metaCacheKind.len() && ci < prog.metaCacheBool.len() {
+            const cv = prog.metaCacheVal.asSlice()[ci]
+            const ck = prog.metaCacheKind.asSlice()[ci]
+            const cb = prog.metaCacheBool.asSlice()[ci] != 0
+            prog.evalScopeSyms.truncate(savedScope)
+            prog.evalScopeVals.truncate(savedScope)
+            prog.evalScopeKinds.truncate(savedScope)
+            st.hasReturn = savedHasReturn
+            st.retVal = savedRetVal
+            st.retKind = savedRetKind
+            st.callDepth -= 1
+            st.lastKind = ck
+            st.boolResult = cb
+            return cv
+        }
+    }
+    const savedModIdx = prog.evalModIdx
+    prog.evalModIdx = it.modIdx
+    let bodySrc: Str = src
+    let bodyToks: Token[] = toks
+    if info.tokCount > 0 && info.tokBase + info.tokCount <= prog.metaFuncToks.len() && info.srcLen > 0 && info.srcStart + info.srcLen <= prog.metaFuncSrc.len() {
+        bodySrc = prog.metaFuncSrc.asSlice()[info.srcStart..info.srcStart + info.srcLen]
+        bodyToks = prog.metaFuncToks.asSlice()[info.tokBase..info.tokBase + info.tokCount]
     }
     st.hasReturn = false
     st.breakLoop = false
     st.continueLoop = false
     const result = evalMetaFuncBody(
         inout prog,
-        src,
-        toks,
+        bodySrc,
+        bodyToks,
         info.bodyStart,
         info.bodyEnd,
         modSyms,
@@ -1950,10 +2133,27 @@ export func evalMetaFunc(
     } else {
         result
     }
+    const outKind = if st.hasReturn {
+        st.retKind
+    } else {
+        st.lastKind
+    }
+    const outBool = st.boolResult
+    prog.evalModIdx = savedModIdx
+    if st.ok && !st.evalErr && !st.divZero {
+        prog.metaCacheKey.push(callKey)
+        prog.metaCacheVal.push(outVal)
+        prog.metaCacheKind.push(outKind)
+        prog.metaCacheBool.push(if outBool { 1 } else { 0 })
+    }
     prog.evalScopeSyms.truncate(savedScope)
     prog.evalScopeVals.truncate(savedScope)
+    prog.evalScopeKinds.truncate(savedScope)
     st.hasReturn = savedHasReturn
     st.retVal = savedRetVal
+    st.retKind = savedRetKind
     st.callDepth -= 1
+    st.lastKind = outKind
+    st.boolResult = outBool
     return outVal
 }

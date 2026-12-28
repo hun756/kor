@@ -37,6 +37,7 @@ import sema.bctx_types {
     conformsToItem,
     divRes,
     emitTok,
+    emitTokMsg,
     isArrayTy,
     isVague,
     kindOf,
@@ -58,9 +59,11 @@ import sema.bctx_preds {
     syncOwnerIs
 }
 import sema.check_top { resolveTypeRefNode }
-import sema.scan { tokText, MetaEval, intLitU32, newMetaEval }
+import sema.scan { tokText, MetaEval, intLitU32, newMetaEval, metaFindFunc, META_KIND_AGG, META_KIND_STR, matchDelim }
 import sema.scan_spec { pushTypeSpec }
-import sema.model { ParamMode, SemaProgram, fxCallKey, isAnyIface, isSubclassOf, ownerSpanOf }
+import sema.scan_meta { evalMetaFunc }
+import sema.scan_decl { metaAggItemOf }
+import sema.model { META_ITEM_FUNC, ParamMode, SemaProgram, fxCallKey, isAnyIface, isSubclassOf, ownerSpanOf }
 import sema.check_extra {
     checkRefinedLiteral,
     evalStoredExpr,
@@ -71,11 +74,13 @@ import sema.check_extra {
 import sema.ty {
     ARRAY_LEN_PARAM,
     TY_NONE,
+    TY_STR,
     TY_UNKNOWN,
     TY_VOID,
     TyId,
     TyKind,
     fxArgEff,
+    namedTy,
     wrappedTy
 }
 import std.interner { Interner }
@@ -287,6 +292,135 @@ func closureArgFallible(c: BCtx, argListId: u32): bool {
     return false
 }
 
+// Compile-time calls to `meta func`s (and tagged templates like `dur"..."`)
+// are folded at the sema body check and recorded by (module, CST node) so KIR
+// materializes the result without emitting a runtime call.
+func tryFoldMetaCall(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    callee: EInfo,
+    callNode: u32,
+    inout handled: bool
+): EInfo uses { Alloc.Heap } {
+    handled = false
+    if callNode == NO_NODE || callee.member != 0 || callee.sym == 0 {
+        return blankE()
+    }
+    if findLocal(c, callee.sym) < c.localTop {
+        return blankE()
+    }
+    for ii in 0..c.items.len {
+        const it = c.items[ii]
+        if it.modIdx == c.modIdx && it.ownerItemIdx == NO_ITEM && it.kind == HirItemKind.Func && it.nameSym == callee.sym && (it.metaFlags & META_ITEM_FUNC) == 0 {
+            return blankE()
+        }
+    }
+    const fi = metaFindFunc(prog, callee.sym)
+    if fi == NONE_ITEM {
+        return blankE()
+    }
+    if callNode.toUsize() >= c.nodes.len {
+        return blankE()
+    }
+    const calleeNodeId = firstChildOf(c.nodes, callNode)
+    if calleeNodeId == NO_NODE || calleeNodeId.toUsize() >= c.nodes.len {
+        return blankE()
+    }
+    const calleeNode = c.nodes[calleeNodeId.toUsize()]
+    if calleeNode.kind != NodeKind.IdentExpr || calleeNode.firstTok >= c.toks.len {
+        return blankE()
+    }
+    const ctok = calleeNode.firstTok
+    let argFrom: usize = 0
+    let argTo: usize = 0
+    if ctok + 1 < c.toks.len && c.toks[ctok + 1].kind == TokKind.StringLit && c.toks[ctok].start + c.toks[ctok].len == c.toks[ctok + 1].start {
+        argFrom = ctok + 1
+        argTo = ctok + 2
+    } else {
+        const argListId = nextSiblingOf(c.nodes, calleeNodeId)
+        if argListId == NO_NODE || argListId.toUsize() >= c.nodes.len {
+            return blankE()
+        }
+        const al = c.nodes[argListId.toUsize()]
+        let open = al.firstTok
+        while open < c.toks.len && !tokIs(c.src, c.toks, open, "(") {
+            open += 1
+        }
+        if open >= c.toks.len {
+            return blankE()
+        }
+        const close = matchDelim(c.src, c.toks, open, c.toks.len, "(", ")")
+        if close >= c.toks.len {
+            return blankE()
+        }
+        argFrom = open + 1
+        argTo = close
+    }
+    let visiting = List<u32>.new()
+    defer {
+        (move visiting).free()
+    }
+    let emptySyms = List<u32>.new()
+    defer {
+        (move emptySyms).free()
+    }
+    let emptyStarts = List<usize>.new()
+    defer {
+        (move emptyStarts).free()
+    }
+    let emptyEnds = List<usize>.new()
+    defer {
+        (move emptyEnds).free()
+    }
+    let st = newMetaEval()
+    const v = evalMetaFunc(
+        inout prog,
+        c.src,
+        c.toks,
+        fi,
+        argFrom,
+        argTo,
+        emptySyms.asSlice(),
+        emptyStarts.asSlice(),
+        emptyEnds.asSlice(),
+        inout visiting,
+        inout st
+    )
+    if !st.ok {
+        emitTok(inout c, .NonConstantMetaExpr, callee.sym, ctok)
+        handled = true
+        return blankE()
+    }
+    if st.evalErr || st.divZero {
+        let msgSym: u32 = 0
+        if prog.metaErrMsgLen > 0 && prog.metaErrMsgStart + prog.metaErrMsgLen <= prog.exprText.len() {
+            const msgText = prog.exprText.asSlice()[prog.metaErrMsgStart..prog.metaErrMsgStart + prog.metaErrMsgLen]
+            msgSym = interner.intern(msgText)
+        }
+        emitTokMsg(inout c, .MetaConstEvalError, callee.sym, ctok, msgSym)
+        handled = true
+        return blankE()
+    }
+    prog.metaCallMod.push(c.modIdx)
+    prog.metaCallNode.push(callNode)
+    prog.metaCallKind.push(st.lastKind)
+    prog.metaCallVal.push(v)
+    handled = true
+    if st.lastKind == META_KIND_STR {
+        return litE(TY_STR)
+    }
+    if st.lastKind == META_KIND_AGG {
+        const aggItem = metaAggItemOf(prog, v)
+        if aggItem != NONE_ITEM {
+            const aggTy = internTy(inout prog, inout c, namedTy(.Aggregate, aggItem))
+            return litE(aggTy)
+        }
+        return blankE()
+    }
+    return blankE()
+}
+
 export func walkCallNode(
     inout prog: SemaProgram,
     inout interner: Interner,
@@ -296,6 +430,11 @@ export func walkCallNode(
     at: usize,
     callNode: u32,
     inout hook: poly<ExprWalkHook>): EInfo uses { Alloc.Heap } {
+    let metaHandled = false
+    const metaFolded = tryFoldMetaCall(inout prog, inout interner, inout c, callee, callNode, inout metaHandled)
+    if metaHandled {
+        return metaFolded
+    }
     let itemIdx = resolveCallee(c, callee)
     let callGenArgs = List<TyId>.new()
     defer {
@@ -657,6 +796,7 @@ export func walkCallNode(
                                         }
                                         prog.evalScopeSyms.push(prog.genericParams.asSlice()[flatC])
                                         prog.evalScopeVals.push(vC)
+                                        prog.evalScopeKinds.push(0)
                                         prog.evalScopeTys.push(argC)
                                     }
                                     const savedModC = prog.evalModIdx
@@ -666,6 +806,7 @@ export func walkCallNode(
                                     prog.evalModIdx = savedModC
                                     prog.evalScopeSyms.truncate(scC)
                                     prog.evalScopeVals.truncate(scC)
+                                    prog.evalScopeKinds.truncate(scC)
                                     prog.evalScopeTys.truncate(scC)
                                     if !stC.ok || stC.divZero || stC.evalErr {
                                         emitTok(inout c, .NonConstantMetaExpr, cwi.nameSym, at)
