@@ -9,12 +9,11 @@ module core.time
 // Items from the target spec and their kor1 forms:
 //   - `meta const` aggregate members (Duration.ZERO/MAX, UtcTime.UNIX_EPOCH):
 //     kor1 folds scalar meta expressions only, so these are static funcs.
-//   - `dur"..."` / `iso"..."`: kor1 parses tagged templates as ordinary calls
-//     with a one-element `str[]` part list; core.time exposes the pure
-//     `parseDurationLiteral` / `parseIso8601Literal` parsers (returning
-//     TimeErr) plus the `dur` / `iso` tag functions. Compile-time meta-func
-//     evaluation remains blocked by the i64-only meta VM (no string/aggregate
-//     meta values), so invalid literals report TimeErr at the call site.
+//   - `dur"..."` / `iso"..."`: meta funcs `dur` / `iso` evaluate at compile
+//     time through the string/aggregate-capable meta VM and KIR folds valid
+//     literals to constants. The runtime `parseDurationLiteral` /
+//     `parseIso8601Literal` parsers (returning TimeErr) and `durParts` /
+//     `isoParts` helpers remain available for dynamic strings.
 //   - `formatHuman<S: IStringSink>`: `human()` exposes the unit-selection
 //     logic and std.time formats it.
 //   - `Deadline.after/remaining/isExpired` over `C: IClock<Domain = D>`:
@@ -547,10 +546,222 @@ export pure func parseIso8601Literal(s: str): UtcTime ! TimeErr {
     return UtcTime.fromUnix(secs, nanos as SubsecNanos)
 }
 
-// Tagged-template entry points (`dur"1h30m"`, `iso"2024-02-29T12:34:56Z"`).
-// The parser supplies the literal parts as a one-element `str[]`; invalid
-// literals report TimeErr at the call site.
-export func dur(parts: str[]): Duration ! TimeErr {
+// Compile-time tagged-template entry points (`dur"1h30m"`,
+// `iso"2024-02-29T12:34:56Z"`). The meta VM validates and folds these to
+// Duration / UtcTime constants in KIR; invalid literals fail compilation.
+export meta func dur(s: str): Duration {
+    let i: usize = 0
+    let total: i64 = 0
+    let sawAny: bool = false
+    while i < s.len {
+        while i < s.len && (s[i] == b' ' || s[i] == b'_') {
+            i += 1
+        }
+        if i >= s.len {
+            break
+        }
+        if s[i] < b'0' || s[i] > b'9' {
+            meta error("invalid duration literal: expected digit")
+        }
+        let val: i64 = 0
+        while i < s.len {
+            const ch = s[i]
+            if ch == b'_' {
+                i += 1
+            } else if ch >= b'0' && ch <= b'9' {
+                val = val * 10 + (ch - b'0')
+                i += 1
+            } else {
+                break
+            }
+        }
+        const unitStart = i
+        while i < s.len && ((s[i] >= b'a' && s[i] <= b'z') || (s[i] >= b'A' && s[i] <= b'Z')) {
+            i += 1
+        }
+        if i == unitStart {
+            meta error("invalid duration literal: missing unit")
+        }
+        const uText = s[unitStart..i]
+        let mult: i64 = 0
+        if uText == "ns" {
+            mult = 1
+        } else if uText == "us" {
+            mult = 1000
+        } else if uText == "ms" {
+            mult = 1000000
+        } else if uText == "s" {
+            mult = 1000000000
+        } else if uText == "m" {
+            mult = 60000000000
+        } else if uText == "h" {
+            mult = 3600000000000
+        } else if uText == "d" {
+            mult = 86400000000000
+        } else {
+            meta error("invalid duration literal: unknown unit")
+        }
+        const term = val * mult
+        if term < 0 || total + term < 0 {
+            meta error("invalid duration literal: overflow")
+        }
+        total = total + term
+        sawAny = true
+    }
+    if !sawAny {
+        meta error("invalid duration literal: empty")
+    }
+    return Duration { ns: total }
+}
+
+meta func metaIsoLeap(y: i64): bool {
+    if y % 4 != 0 {
+        return false
+    }
+    if y % 100 != 0 {
+        return true
+    }
+    return y % 400 == 0
+}
+
+meta func metaIsoMonthDays(y: i64, m: i64): i64 {
+    if m == 2 {
+        if metaIsoLeap(y) {
+            return 29
+        }
+        return 28
+    }
+    if m == 4 || m == 6 || m == 9 || m == 11 {
+        return 30
+    }
+    if m < 1 || m > 12 {
+        return 0
+    }
+    return 31
+}
+
+meta func metaIsoDigits(s: str, from: usize, count: usize): bool {
+    if from + count > s.len {
+        return false
+    }
+    let i = from
+    while i < from + count {
+        const ch = s[i]
+        if ch < b'0' || ch > b'9' {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+meta func metaIsoNum(s: str, from: usize, count: usize): i64 {
+    let v: i64 = 0
+    let i = from
+    while i < from + count {
+        v = v * 10 + (s[i] - b'0')
+        i += 1
+    }
+    return v
+}
+
+export meta func iso(s: str): UtcTime {
+    if s.len < 10 {
+        meta error("invalid iso8601 literal: too short")
+    }
+    if s[4] != b'-' || s[7] != b'-' {
+        meta error("invalid iso8601 literal: expected YYYY-MM-DD")
+    }
+    if !metaIsoDigits(s, 0, 4) || !metaIsoDigits(s, 5, 2) || !metaIsoDigits(s, 8, 2) {
+        meta error("invalid iso8601 literal: non-digit date")
+    }
+    const year = metaIsoNum(s, 0, 4)
+    const month = metaIsoNum(s, 5, 2)
+    const day = metaIsoNum(s, 8, 2)
+    if month < 1 || month > 12 {
+        meta error("invalid iso8601 literal: invalid date")
+    }
+    if day < 1 || day > metaIsoMonthDays(year, month) {
+        meta error("invalid iso8601 literal: invalid date")
+    }
+    let hour: i64 = 0
+    let minute: i64 = 0
+    let second: i64 = 0
+    let nanos: i64 = 0
+    let pos: usize = 10
+    if pos < s.len {
+        if s[pos] != b'T' && s[pos] != b't' {
+            meta error("invalid iso8601 literal: expected T")
+        }
+        pos += 1
+        if pos + 8 > s.len {
+            meta error("invalid iso8601 literal: incomplete time")
+        }
+        if s[pos + 2] != b':' || s[pos + 5] != b':' {
+            meta error("invalid iso8601 literal: expected HH:MM:SS")
+        }
+        if !metaIsoDigits(s, pos, 2) || !metaIsoDigits(s, pos + 3, 2) || !metaIsoDigits(s, pos + 6, 2) {
+            meta error("invalid iso8601 literal: non-digit time")
+        }
+        hour = metaIsoNum(s, pos, 2)
+        minute = metaIsoNum(s, pos + 3, 2)
+        second = metaIsoNum(s, pos + 6, 2)
+        pos += 8
+        if pos < s.len && s[pos] == b'.' {
+            pos += 1
+            const fracStart = pos
+            let digits: i64 = 0
+            let frac: i64 = 0
+            while pos < s.len && s[pos] >= b'0' && s[pos] <= b'9' {
+                if digits >= 9 {
+                    meta error("invalid iso8601 literal: too many fractional digits")
+                }
+                frac = frac * 10 + (s[pos] - b'0')
+                digits += 1
+                pos += 1
+            }
+            if pos == fracStart {
+                meta error("invalid iso8601 literal: empty fraction")
+            }
+            while digits < 9 {
+                frac = frac * 10
+                digits += 1
+            }
+            nanos = frac
+        }
+        if pos < s.len && (s[pos] == b'Z' || s[pos] == b'z') {
+            pos += 1
+        }
+        if pos != s.len {
+            meta error("invalid iso8601 literal: trailing characters")
+        }
+        if hour > 23 || minute > 59 || second > 59 {
+            meta error("invalid iso8601 literal: invalid time")
+        }
+    }
+    let y0 = year
+    if month <= 2 {
+        y0 -= 1
+    }
+    let era = y0 / 400
+    if y0 < 0 && y0 % 400 != 0 {
+        era -= 1
+    }
+    const yoe = y0 - era * 400
+    let mAdj = month + 9
+    if month > 2 {
+        mAdj = month - 3
+    }
+    const doy = (153 * mAdj + 2) / 5 + day - 1
+    const doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    const days = era * 146097 + doe - 719468
+    const secs = days * 86400 + hour * 3600 + minute * 60 + second
+    return UtcTime { unixSecs: secs, nanos: nanos }
+}
+
+// Runtime fallback for dynamic tagged-template part lists; compile-time
+// literals are handled by the meta funcs above.
+export func durParts(parts: str[]): Duration ! TimeErr {
     if parts.len != 1 {
         throw TimeErr.InvalidLiteral
     }
@@ -558,7 +769,7 @@ export func dur(parts: str[]): Duration ! TimeErr {
     return out
 }
 
-export func iso(parts: str[]): UtcTime ! TimeErr {
+export func isoParts(parts: str[]): UtcTime ! TimeErr {
     if parts.len != 1 {
         throw TimeErr.InvalidLiteral
     }
