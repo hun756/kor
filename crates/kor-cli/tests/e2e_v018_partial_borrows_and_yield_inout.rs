@@ -480,8 +480,8 @@ fn yield_inout_zero_heap_and_hygiene_gates_verified() {
         "forbids { Blocking, Unbounded, Foreign }",
         "List<i32, ArenaAlloc>",
         "Deque<i32, ArenaAlloc>",
-        "FlatMap<u64, i32, ArenaAlloc>",
-        "SlotMap<i32, ArenaAlloc>",
+        "FlatMap<u64, i32, SeededHasher, ArenaAlloc>",
+        "SlotMap<i32, void, ArenaAlloc>",
         "xs.atMut(0) = 10",
         "d.frontMut() = 12",
         "d.backMut() = 13",
@@ -517,7 +517,7 @@ fn yield_inout_zero_heap_and_hygiene_gates_verified() {
         "check_hygiene.py failed: {hygiene_text}"
     );
     assert!(
-        hygiene_text.contains("KOR1_SOURCE_HYGIENE_OK files=212"),
+        hygiene_text.contains("KOR1_SOURCE_HYGIENE_OK files=219"),
         "unexpected hygiene output: {hygiene_text}"
     );
 
@@ -538,17 +538,20 @@ fn yield_inout_zero_heap_and_hygiene_gates_verified() {
     assert!(deque_src.contains("export inout func backMut(): yield inout T"));
     assert!(deque_src.contains("export inout func atMut(idx: usize): yield inout T"));
     let flat_src = std::fs::read_to_string(root.join("kor1/std/flat_map.kr")).unwrap();
-    assert!(flat_src.contains("export inout func entryMut(key: K): yield inout V"));
+    assert!(flat_src.contains("export inout func entryMut(in key: K): yield inout V"));
     assert!(
         flat_src
             .contains("export inout func entryOrInsertMut(key: K, defaultVal: V): yield inout V")
     );
-    assert!(flat_src.contains("func tryEntrySlot"));
-    assert!(flat_src.contains("Simd<u8, 16>.load"));
+    assert!(flat_src.contains("findInsertSlot(in key: K, hash: Hash64, inout exists: bool)"));
+    let flat_core_src = std::fs::read_to_string(root.join("kor1/std/flat_core.kr")).unwrap();
+    assert!(flat_core_src.contains("Simd<u8, 16>.loadUnaligned"));
+    assert!(flat_core_src.contains(".cmpEq("));
+    assert!(flat_core_src.contains(".bitmask()"));
     let slot_src = std::fs::read_to_string(root.join("kor1/std/slot_map.kr")).unwrap();
-    assert!(slot_src.contains("export inout func slotMut(key: SlotKey): yield inout T"));
-    assert!(slot_src.contains("slotMeta.gen == 0xFFFFFFFF"));
-    assert!(slot_src.contains("SLOT_FREE_BIT | SLOT_META_FREE_SENTINEL"));
+    assert!(slot_src.contains("export inout func slotMut(key: SlotKey<Tag>): yield inout T"));
+    assert!(slot_src.contains("slotMeta.gen == SLOT_GEN_MAX"));
+    assert!(slot_src.contains("SLOT_FREE_BIT | SLOT_FREE_END"));
 
     for name in [
         "partial_field_borrow_and_inout_field_methods",

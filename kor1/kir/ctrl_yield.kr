@@ -1,0 +1,615 @@
+module kir.ctrl_yield
+
+// Dual-yield field access, yield helper payloads and yield-method call
+// lowering, split from kir.ctrl so the core expression/statement lowering stays
+// bounded.
+
+import kir.ctx {
+    EVal,
+    LCtx,
+    LIT_INT,
+    LIT_NONE,
+    ModView,
+    NO_ITEM,
+    NO_SLOT,
+    NO_TY,
+    NO_VAL
+}
+import kir.ctx_meta { withBitfield, withMember }
+import kir.ctx_eval {
+    SK_AGGREGATE,
+    badE,
+    bindAliasSlot,
+    bindFind,
+    bindPush,
+    bindRestore,
+    bindScope,
+    boolLitE,
+    boolOf,
+    deferMark,
+    deferPop,
+    deferPushNode,
+    deferPushNodeBind,
+    enumCommonFieldIndex,
+    enumCommonTyIdAt,
+    enumIsTagged,
+    enumVariantTag,
+    f32BitsFromF64,
+    f32Of,
+    isTupleTy,
+    tupleElemAt
+}
+import kir.ctx_types {
+    f64Bits,
+    f64Of,
+    fieldCountOf,
+    fieldTypeAt,
+    findTypeItem,
+    i32Of,
+    i64Of,
+    intLitE,
+    isAggregateKir,
+    isFloatTy,
+    isIntTy,
+    itemKindOf,
+    loopBrkAt,
+    loopContAt,
+    loopLabelDepth,
+    loopTop,
+    loopValAt,
+    loopValTyAt,
+    pointeeOf,
+    typeTagOf
+}
+import kir.ctx_lookup {
+    semaFieldTypeAt,
+    findStaticItem,
+    metaFind,
+    metaHiAt,
+    metaKindAt,
+    metaLoAt,
+    metaTyOf,
+    methodItemOf,
+    namedE,
+    negHi,
+    negLo,
+    optInnerOf,
+    placeE,
+    placeEId,
+    ptrIsMut,
+    resultOkTy,
+    tokByte,
+    tokMagnitude,
+    u8Of,
+    usizeOf,
+    valE,
+    valueType,
+    voidOf
+}
+import kir.drop {
+    emitOwnedDropsAboveLoop,
+    emitOwnedDropsFrom,
+    emitOwnedFlagInitFalse,
+    ownedDisarmSym,
+    ownedStateDegradeAll,
+    ownedStateJoinSnap,
+    ownedStateRestorePrefix,
+    ownedStateSnapshot
+}
+import kir.emit {
+    constBool,
+    internPtr,
+    internSlice,
+    valOf
+}
+import kir.emit_inst {
+    beginStateRegion,
+    castPtr,
+    constInt,
+    copyAggregate,
+    endRegion,
+    floatConst,
+    gammaVoid,
+    internOption,
+    optionIsSome,
+    optionNone,
+    optionPayloadOffset,
+    optionSome,
+    optionUnwrap,
+    setResults2,
+    zeroOf
+}
+import kir.emit_mem {
+    binOp,
+    bitNotMaskHi,
+    bitNotMaskLo,
+    bitNotOp,
+    boolNot,
+    callRet,
+    cmpOp
+}
+import kir.emit_ops { bytePtrAt, coerce, memStore }
+import kir.emit_flow {
+    emitTrap,
+    ensureErrSlots,
+    fieldPtr,
+    fnegOp,
+    gammaTy,
+    memLoad,
+    memLoadUnaligned,
+    resultIsOk,
+    resultUnwrapErr,
+    resultUnwrapOk,
+    rodataAddr,
+    rodataString,
+    rodataStringLit
+}
+import kir.emit_str {
+    simdUnary,
+    slotEVal,
+    slotStoreE,
+    stackSlot,
+    storeSlotIdx
+}
+import kir.mono { NONE_MONO }
+import kir.tymap { applySubst, fieldTyKir, structTyOf, valueTyKir }
+import kir.tymap_generics { enumItemOfTy }
+import kir.tymap_mono { semaFieldTyOf }
+import kir.tymap_types { yieldPlaceTy }
+import kir.types {
+    KOP_CMP_NE,
+    KOP_SUB_WRAP,
+    KTY_ARRAY,
+    KTY_OPTION,
+    KTY_PTR,
+    KTY_RESULT,
+    KTY_SIMD,
+    KTY_SLICE,
+    KirModule
+}
+import sema.derive {
+    MetaForEntry,
+    collectMetaEntries,
+    parseMetaForHeader
+}
+import sema.scan {
+    META_KIND_AGG,
+    META_KIND_INT,
+    META_KIND_STR
+}
+import sema.ty {
+    TY_NONE,
+    TyId,
+    TyKind,
+    namedTy
+}
+import std.interner { Interner }
+import std.list { List }
+import std.str { Str, strEq }
+import syntax.ast { argValueOf }
+import syntax.kind { TokKind, NodeKind, NO_NODE }
+import syntax.tree { firstChildOf, nextSiblingOf }
+import syntax.parser_core { skipTrivia, tokIs, tokText }
+import hir.types {
+    FN_PROP_GET,
+    FXF_YIELD_DUAL,
+    FXF_YIELD_METHOD,
+    FXF_YIELD_VALUE,
+    LAYOUT_BITFIELD,
+    LAYOUT_PACKED
+}
+import kir.lower_hook { LowerHook }
+import kir.ctrl_arith {
+    ownerItemOfStructTy,
+    isCmpOp,
+    storeBitfieldValueImpl,
+    activeGenIndex,
+    fieldIndexOfStructTy
+}
+import kir.ctrl_binary {
+    applyBinary,
+    dpsOpStructForNode,
+    dpsOperandsDisjointFrom,
+    simdValueOf,
+    callFieldDefaultGetterImpl,
+    binaryOpOf
+}
+import kir.ctrl_call_args { catchBindSymOf }
+import kir.ctrl_derive { isSigTok }
+import kir.ctrl_derive_write { dotVariantResolve, emitDefers, emitIntLit }
+import kir.ctrl_trap {
+    ensureRetFlagImpl,
+    ensureRetValue,
+    fnRet,
+    escapeScanNodeImpl,
+    retFlagNeededNodeImpl,
+    exitCbWithSig,
+    retFlag,
+    retVal,
+    fieldMemberTok,
+    fieldNameSym,
+    findPropYieldItemKir
+}
+import kir.ctrl_calls {
+    isoLockExitImpl,
+    initCallInfo,
+    isoLockEnterImpl,
+    kirAggregateSourceImpl,
+    finishItemCallNode,
+    labelSymOfNodeKir,
+    lensChainTyOfNode,
+    lastSigTokOf
+}
+import kir.ctrl_atomic {
+    loadBitfieldValue,
+    lowerArrayLitNode,
+    lowerBecomeNode,
+    lowerCalleeNode,
+    lowerReturnExitTail,
+    lowerReturnNodeImpl
+}
+import kir.ctrl_closure { lowerCatchNode, lowerClosureExprNode, lowerCoalesceNode }
+import kir.ctrl_iter { runCondition, rangeOpTokOf, operandHint }
+import kir.ctrl_for {
+    lowerFuncBodyNodeImpl,
+    needGuard,
+    lowerGuardNode,
+    lowerGuardedStmtNode,
+    lowerForNode,
+    lowerMetaForStmtNode
+}
+import kir.ctrl_intrinsic { lowerIndexSliceNode, lowerIfNode, staticPlaceE }
+import kir.ctrl_lock {
+    lowerScopeNode,
+    lowerLockNode,
+    lowerReturnStmtNode,
+    lowerLogicNode
+}
+import kir.ctrl_aggregate {
+    isTupleExprSpan,
+    lowerAsCastNode,
+    lowerStructLitNode,
+    lowerTupleExprNode,
+    lowerUninitMethodNode
+}
+import kir.ctrl_stmt {
+    lowerEnumBraceLitNode,
+    lowerVarNode,
+    lowerVariantConstructNode,
+    lowerWhileNode,
+    lowerThrowNode,
+    lowerSwitchNode
+}
+import kir.ctrl_with {
+    selectEarlyReturnImpl,
+    seqPseudoMemberE,
+    tryPropAssign,
+    propYieldPlaceE,
+    peekOwnerItemOf,
+    lowerWithNode,
+    lowerHoldStmtNode,
+    lowerReleaseStmtNode,
+    valE2,
+    thisFieldIndexOfNode,
+    variantTagOnly
+}
+import kir.interp_lower { lowerFmtValueNode, lowerFmtToNode, lowerPrintFmtNode }
+import kir.call_lower { lowerCallNode, lowerQualCallNode, lowerOptChainNode }
+
+import kir.ctrl_trap {
+    ensureRetFlagImpl,
+    ensureRetValue,
+    fnRet,
+    escapeScanNodeImpl,
+    retFlagNeededNodeImpl,
+    exitCbWithSig,
+    retFlag,
+    retVal,
+    fieldMemberTok,
+    fieldNameSym,
+    findPropYieldItemKir
+}
+import kir.ctrl_calls {
+    isoLockExitImpl,
+    initCallInfo,
+    isoLockEnterImpl,
+    kirAggregateSourceImpl,
+    finishItemCallNode,
+    labelSymOfNodeKir,
+    lensChainTyOfNode,
+    lastSigTokOf
+}
+
+export func lowerDualYieldFieldAccess(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    fpT: u32,
+    fieldKirTy: u32,
+    elemSema: TyId,
+    placeMut: bool
+): EVal uses { Alloc.Heap } {
+    const refLoc = memLoad(inout m, inout c, fpT, fieldKirTy)
+    const ptrInner = pointeeOf(m, fieldKirTy)
+    if ptrInner == NO_TY {
+        return badE()
+    }
+    const payloadIsAgg = isAggregateKir(m, ptrInner)
+    const payloadKir = if payloadIsAgg {
+        fieldKirTy
+    } else {
+        ptrInner
+    }
+    const storageTy = ptrInner
+    const optKir = internOption(inout m, payloadKir)
+    if optKir == NO_TY {
+        return badE()
+    }
+    const nullRef = zeroOf(inout m, inout c, fieldKirTy)
+    const nonNull = cmpOp(inout m, inout c, KOP_CMP_NE, refLoc, nullRef)
+    const st0 = c.flow.state
+    const scope = bindScope(c)
+    const thenReg = beginStateRegion(inout m, inout c)
+    let someV: u32 = NO_VAL
+    if (typeTagOf(m, payloadKir) == KTY_PTR && isAggregateKir(m, pointeeOf(m, payloadKir))) {
+        someV = optionSome(inout m, inout c, refLoc, payloadKir)
+    } else {
+        const loadedV = memLoad(inout m, inout c, refLoc, payloadKir)
+        someV = optionSome(inout m, inout c, loadedV, payloadKir)
+    }
+    setResults2(inout m, thenReg, someV, c.flow.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.flow.state = st0
+    const elseReg = beginStateRegion(inout m, inout c)
+    const noneV = optionNone(inout m, inout c, payloadKir)
+    setResults2(inout m, elseReg, noneV, c.flow.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.flow.state = st0
+    const gOpt = gammaTy(inout m, inout c, nonNull, st0, thenReg, elseReg, optKir)
+    c.flow.state = valOf(inout m, gOpt, 1)
+    const optVal = valOf(inout m, gOpt, 0)
+    const scratch = stackSlot(inout m, inout c, storageTy)
+    let dstPtr = refLoc
+    if (scratch != NO_VAL) {
+        const st1 = c.flow.state
+        const scope1 = bindScope(c)
+        const thenR1 = beginStateRegion(inout m, inout c)
+        setResults2(inout m, thenR1, refLoc, c.flow.state)
+        bindRestore(inout c, scope1)
+        endRegion(inout c)
+        c.flow.state = st1
+        const elseR1 = beginStateRegion(inout m, inout c)
+        setResults2(inout m, elseR1, scratch, c.flow.state)
+        bindRestore(inout c, scope1)
+        endRegion(inout c)
+        c.flow.state = st1
+        const gPtr = gammaTy(inout m, inout c, nonNull, st1, thenR1, elseR1, fieldKirTy)
+        c.flow.state = valOf(inout m, gPtr, 1)
+        dstPtr = valOf(inout m, gPtr, 0)
+    }
+    return placeEId(optKir, optVal, dstPtr, storageTy, placeMut, elemSema)
+}
+
+// Field/member expression: tuple and struct fields, enum variants and common
+// payload fields, bitfields, property getters, yield places, array/slice
+// pseudo-members and qualified `meta const` reads.
+
+func dualYieldPayloadTy(c: LCtx, elemSema: TyId): TyId {
+    if elemSema == TY_NONE || elemSema.toUsize() >= c.types.pool.nodes.len() {
+        return elemSema
+    }
+    const n = c.types.pool.get(elemSema)
+    if n.kind == TyKind.Option {
+        return n.inner
+    }
+    return elemSema
+}
+
+export func dualYieldNullPtr(inout m: KirModule, inout c: LCtx, elemSema: TyId): u32 uses { Alloc.Heap } {
+    const payloadSema = dualYieldPayloadTy(c, elemSema)
+    const slotTy = yieldPlaceTy(inout m, inout c, payloadSema)
+    if slotTy == NO_TY {
+        return NO_VAL
+    }
+    return zeroOf(inout m, inout c, slotTy)
+}
+
+// Converts one yielded dual-place value into a nullable pointer to the
+// underlying element storage. Both `inout placeOfT` and `inout placeOfOption`
+// are accepted; a missing/null place yields a null pointer.
+export func dualYieldElemPtr(
+    inout m: KirModule,
+    inout c: LCtx,
+    ev: EVal,
+    elemSema: TyId
+): u32 uses { Alloc.Heap } {
+    const payloadSema = dualYieldPayloadTy(c, elemSema)
+    const slotTy = yieldPlaceTy(inout m, inout c, payloadSema)
+    if slotTy == NO_TY {
+        return NO_VAL
+    }
+    let isOptPlace = false
+    if ev.ty != NO_TY && ev.ty.toUsize() < m.types.len() && m.types.asSlice()[ev.ty.toUsize()].tag == KTY_OPTION {
+        isOptPlace = true
+    }
+    if ev.placeId != TY_NONE && ev.placeId.toUsize() < c.types.pool.nodes.len() {
+        const subE = applySubst(inout c, ev.placeId)
+        if subE != TY_NONE && subE.toUsize() < c.types.pool.nodes.len() && c.types.pool.get(subE).kind == TyKind.Option {
+            isOptPlace = true
+        }
+    }
+    if isOptPlace {
+        const optSema = if ev.placeId != TY_NONE {
+            applySubst(inout c, ev.placeId)
+        } else {
+            elemSema
+        }
+        const optKir = valueTyKir(inout m, inout c, optSema, 0)
+        if optKir == NO_TY {
+            return zeroOf(inout m, inout c, slotTy)
+        }
+        let optPtr = ev.ptr
+        if optPtr == NO_VAL && ev.v != NO_VAL {
+            const sp0 = stackSlot(inout m, inout c, optKir)
+            if sp0 == NO_VAL {
+                return zeroOf(inout m, inout c, slotTy)
+            }
+            memStore(inout m, inout c, sp0, ev.v)
+            optPtr = sp0
+        }
+        if optPtr == NO_VAL {
+            return zeroOf(inout m, inout c, slotTy)
+        }
+        const optVal = memLoad(inout m, inout c, optPtr, optKir)
+        const isSome = optionIsSome(inout m, inout c, optVal)
+        const payloadKir = valueTyKir(inout m, inout c, payloadSema, 0)
+        const isAggPayload = payloadKir != NO_TY && typeTagOf(m, payloadKir) == KTY_PTR && isAggregateKir(m, pointeeOf(m, payloadKir))
+        let addr: u32 = NO_VAL
+        const st0 = c.flow.state
+        const scope = bindScope(c)
+        const thenReg = beginStateRegion(inout m, inout c)
+        if isAggPayload {
+            addr = optionUnwrap(inout m, inout c, optVal)
+        } else {
+            addr = bytePtrAt(inout m, inout c, optPtr, optionPayloadOffset(m, optKir), payloadKir)
+        }
+        if addr != NO_VAL && valueType(m, addr) != slotTy {
+            const castedA = castPtr(inout m, inout c, addr, slotTy)
+            if castedA != NO_VAL {
+                addr = castedA
+            }
+        }
+        setResults2(inout m, thenReg, addr, c.flow.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.flow.state = st0
+        const elseReg = beginStateRegion(inout m, inout c)
+        setResults2(inout m, elseReg, zeroOf(inout m, inout c, slotTy), c.flow.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.flow.state = st0
+        const gOpt = gammaTy(inout m, inout c, isSome, st0, thenReg, elseReg, slotTy)
+        c.flow.state = valOf(inout m, gOpt, 1)
+        return valOf(inout m, gOpt, 0)
+    }
+    if ev.ptr != NO_VAL {
+        let outPtr = ev.ptr
+        if valueType(m, outPtr) != slotTy {
+            const castedP = castPtr(inout m, inout c, outPtr, slotTy)
+            if castedP != NO_VAL {
+                outPtr = castedP
+            }
+        }
+        return outPtr
+    }
+    if ev.v != NO_VAL {
+        if ev.ty != NO_TY && ev.ty.toUsize() < m.types.len() && m.types.asSlice()[ev.ty.toUsize()].tag == KTY_PTR {
+            let outPtr2 = ev.v
+            if valueType(m, outPtr2) != slotTy {
+                const castedP2 = castPtr(inout m, inout c, outPtr2, slotTy)
+                if castedP2 != NO_VAL {
+                    outPtr2 = castedP2
+                }
+            }
+            return outPtr2
+        }
+        const sp1 = stackSlot(inout m, inout c, ev.ty)
+        if sp1 != NO_VAL {
+            memStore(inout m, inout c, sp1, coerce(inout m, inout c, ev, ev.ty))
+            return sp1
+        }
+    }
+    return zeroOf(inout m, inout c, slotTy)
+}
+
+export func lowerCallWithYieldMethod(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    calleeId: u32,
+    callee: EVal,
+    argListId: u32,
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal uses { Alloc.Heap, Env } {
+    let yieldItem: u32 = NO_ITEM
+    let yieldKind: u8 = 0
+    if mv.nodes[calleeId.toUsize()].kind == NodeKind.FieldExpr {
+        const baseId = firstChildOf(mv.nodes, calleeId)
+        if baseId != NO_NODE {
+            let owner = peekOwnerItemOf(c, mv, baseId)
+            if owner == NO_ITEM {
+                const bn = mv.nodes[baseId.toUsize()]
+                let typeSym: u32 = 0
+                if bn.kind == NodeKind.IdentExpr && bn.firstTok < mv.toks.len {
+                    typeSym = mv.toks[bn.firstTok].sym
+                } else if bn.kind == NodeKind.TypeInstExpr {
+                    const inner = firstChildOf(mv.nodes, baseId)
+                    if inner != NO_NODE && mv.nodes[inner.toUsize()].firstTok < mv.toks.len {
+                        typeSym = mv.toks[mv.nodes[inner.toUsize()].firstTok].sym
+                    }
+                }
+                if typeSym != 0 {
+                    owner = findTypeItem(inout c, typeSym)
+                }
+            }
+            if owner != NO_ITEM {
+                const cand = methodItemOf(c, owner, fieldNameSym(mv, calleeId, baseId))
+                if cand != NO_ITEM && cand.toUsize() < c.module.items.len && (c.module.items[cand.toUsize()].fxFlags & FXF_YIELD_METHOD) != 0 {
+                    yieldItem = cand
+                    const cfx = c.module.items[cand.toUsize()].fxFlags
+                    if (cfx & FXF_YIELD_DUAL) != 0 {
+                        yieldKind = 3
+                    } else if (cfx & FXF_YIELD_VALUE) != 0 {
+                        yieldKind = 2
+                    } else {
+                        yieldKind = 1
+                    }
+                }
+            }
+        }
+    }
+    const callWant = if yieldKind == 1 || yieldKind == 3 {
+        NO_TY
+    } else {
+        want
+    }
+    const callRes = lowerCallNode(
+        inout m,
+        inout c,
+        inout interner,
+        callee,
+        argListId,
+        callWant, mv, hook)
+    if yieldKind == 2 {
+        return callRes
+    }
+    if yieldKind == 3 {
+        let outDual = callRes
+        if yieldItem != NO_ITEM && yieldItem.toUsize() < c.module.items.len {
+            const subRetD = applySubst(inout c, c.module.items[yieldItem.toUsize()].retTy)
+            if subRetD != TY_NONE {
+                outDual.placeId = subRetD
+            }
+        }
+        return outDual
+    }
+    if yieldKind == 1 && callRes.v != NO_VAL {
+        let ptrVal = callRes.v
+        if callRes.ty != NO_TY && typeTagOf(m, callRes.ty) == KTY_RESULT {
+            ptrVal = resultUnwrapOk(inout m, inout c, callRes.v)
+        }
+        if ptrVal != NO_VAL {
+            const ptrTy = valueType(m, ptrVal)
+            const elemKir = pointeeOf(m, ptrTy)
+            if elemKir != NO_TY {
+                let loaded = ptrVal
+                if !isAggregateKir(m, elemKir) && typeTagOf(m, elemKir) != KTY_ARRAY {
+                    loaded = memLoad(inout m, inout c, ptrVal, elemKir)
+                }
+                return placeEId(elemKir, loaded, ptrVal, elemKir, true, callRes.placeId)
+            }
+        }
+    }
+    return callRes
+}

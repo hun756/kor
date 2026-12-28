@@ -1,0 +1,526 @@
+module kir.ctrl_meta
+
+// Compile-time meta constant materialization for KIR lowering, split from
+// kir.ctrl so the core expression/statement lowering stays bounded.
+
+import kir.ctx {
+    EVal,
+    LCtx,
+    LIT_INT,
+    LIT_NONE,
+    ModView,
+    NO_ITEM,
+    NO_SLOT,
+    NO_TY,
+    NO_VAL
+}
+import kir.ctx_meta { withBitfield, withMember }
+import kir.ctx_eval {
+    SK_AGGREGATE,
+    badE,
+    bindAliasSlot,
+    bindFind,
+    bindPush,
+    bindRestore,
+    bindScope,
+    boolLitE,
+    boolOf,
+    deferMark,
+    deferPop,
+    deferPushNode,
+    deferPushNodeBind,
+    enumCommonFieldIndex,
+    enumCommonTyIdAt,
+    enumIsTagged,
+    enumVariantTag,
+    f32BitsFromF64,
+    f32Of,
+    isTupleTy,
+    tupleElemAt
+}
+import kir.ctx_types {
+    f64Bits,
+    f64Of,
+    fieldCountOf,
+    fieldTypeAt,
+    findTypeItem,
+    i32Of,
+    i64Of,
+    intLitE,
+    isAggregateKir,
+    isFloatTy,
+    isIntTy,
+    itemKindOf,
+    loopBrkAt,
+    loopContAt,
+    loopLabelDepth,
+    loopTop,
+    loopValAt,
+    loopValTyAt,
+    pointeeOf,
+    typeTagOf
+}
+import kir.ctx_lookup {
+    semaFieldTypeAt,
+    findStaticItem,
+    metaFind,
+    metaHiAt,
+    metaKindAt,
+    metaLoAt,
+    metaTyOf,
+    methodItemOf,
+    namedE,
+    negHi,
+    negLo,
+    optInnerOf,
+    placeE,
+    placeEId,
+    ptrIsMut,
+    resultOkTy,
+    tokByte,
+    tokMagnitude,
+    u8Of,
+    usizeOf,
+    valE,
+    valueType,
+    voidOf
+}
+import kir.drop {
+    emitOwnedDropsAboveLoop,
+    emitOwnedDropsFrom,
+    emitOwnedFlagInitFalse,
+    ownedDisarmSym,
+    ownedStateDegradeAll,
+    ownedStateJoinSnap,
+    ownedStateRestorePrefix,
+    ownedStateSnapshot
+}
+import kir.emit {
+    constBool,
+    internPtr,
+    internSlice,
+    valOf
+}
+import kir.emit_inst {
+    beginStateRegion,
+    castPtr,
+    constInt,
+    copyAggregate,
+    endRegion,
+    floatConst,
+    gammaVoid,
+    internOption,
+    optionIsSome,
+    optionNone,
+    optionPayloadOffset,
+    optionSome,
+    optionUnwrap,
+    setResults2,
+    zeroOf
+}
+import kir.emit_mem {
+    binOp,
+    bitNotMaskHi,
+    bitNotMaskLo,
+    bitNotOp,
+    boolNot,
+    callRet,
+    cmpOp
+}
+import kir.emit_ops { bytePtrAt, coerce, memStore }
+import kir.emit_flow {
+    emitTrap,
+    ensureErrSlots,
+    fieldPtr,
+    fnegOp,
+    gammaTy,
+    memLoad,
+    memLoadUnaligned,
+    resultIsOk,
+    resultUnwrapErr,
+    resultUnwrapOk,
+    rodataAddr,
+    rodataString,
+    rodataStringLit
+}
+import kir.emit_str {
+    simdUnary,
+    slotEVal,
+    slotStoreE,
+    stackSlot,
+    storeSlotIdx
+}
+import kir.mono { NONE_MONO }
+import kir.tymap { applySubst, fieldTyKir, structTyOf, valueTyKir }
+import kir.tymap_generics { enumItemOfTy }
+import kir.tymap_mono { semaFieldTyOf }
+import kir.tymap_types { yieldPlaceTy }
+import kir.types {
+    KOP_CMP_NE,
+    KOP_SUB_WRAP,
+    KTY_ARRAY,
+    KTY_OPTION,
+    KTY_PTR,
+    KTY_RESULT,
+    KTY_SIMD,
+    KTY_SLICE,
+    KirModule
+}
+import sema.derive {
+    MetaForEntry,
+    collectMetaEntries,
+    parseMetaForHeader
+}
+import sema.scan {
+    META_KIND_AGG,
+    META_KIND_INT,
+    META_KIND_STR
+}
+import sema.ty {
+    TY_NONE,
+    TyId,
+    TyKind,
+    namedTy
+}
+import std.interner { Interner }
+import std.list { List }
+import std.str { Str, strEq }
+import syntax.ast { argValueOf }
+import syntax.kind { TokKind, NodeKind, NO_NODE }
+import syntax.tree { firstChildOf, nextSiblingOf }
+import syntax.parser_core { skipTrivia, tokIs, tokText }
+import hir.types {
+    FN_PROP_GET,
+    FXF_YIELD_DUAL,
+    FXF_YIELD_METHOD,
+    FXF_YIELD_VALUE,
+    LAYOUT_BITFIELD,
+    LAYOUT_PACKED
+}
+import kir.lower_hook { LowerHook }
+import kir.ctrl_arith {
+    ownerItemOfStructTy,
+    isCmpOp,
+    storeBitfieldValueImpl,
+    activeGenIndex,
+    fieldIndexOfStructTy
+}
+import kir.ctrl_binary {
+    applyBinary,
+    dpsOpStructForNode,
+    dpsOperandsDisjointFrom,
+    simdValueOf,
+    callFieldDefaultGetterImpl,
+    binaryOpOf
+}
+import kir.ctrl_call_args { catchBindSymOf }
+import kir.ctrl_derive { isSigTok }
+import kir.ctrl_derive_write { dotVariantResolve, emitDefers, emitIntLit }
+import kir.ctrl_trap {
+    ensureRetFlagImpl,
+    ensureRetValue,
+    fnRet,
+    escapeScanNodeImpl,
+    retFlagNeededNodeImpl,
+    exitCbWithSig,
+    retFlag,
+    retVal,
+    fieldMemberTok,
+    fieldNameSym,
+    findPropYieldItemKir
+}
+import kir.ctrl_calls {
+    isoLockExitImpl,
+    initCallInfo,
+    isoLockEnterImpl,
+    kirAggregateSourceImpl,
+    finishItemCallNode,
+    labelSymOfNodeKir,
+    lensChainTyOfNode,
+    lastSigTokOf
+}
+import kir.ctrl_atomic {
+    loadBitfieldValue,
+    lowerArrayLitNode,
+    lowerBecomeNode,
+    lowerCalleeNode,
+    lowerReturnExitTail,
+    lowerReturnNodeImpl
+}
+import kir.ctrl_closure { lowerCatchNode, lowerClosureExprNode, lowerCoalesceNode }
+import kir.ctrl_iter { runCondition, rangeOpTokOf, operandHint }
+import kir.ctrl_for {
+    lowerFuncBodyNodeImpl,
+    needGuard,
+    lowerGuardNode,
+    lowerGuardedStmtNode,
+    lowerForNode,
+    lowerMetaForStmtNode
+}
+import kir.ctrl_intrinsic { lowerIndexSliceNode, lowerIfNode, staticPlaceE }
+import kir.ctrl_lock {
+    lowerScopeNode,
+    lowerLockNode,
+    lowerReturnStmtNode,
+    lowerLogicNode
+}
+import kir.ctrl_aggregate {
+    isTupleExprSpan,
+    lowerAsCastNode,
+    lowerStructLitNode,
+    lowerTupleExprNode,
+    lowerUninitMethodNode
+}
+import kir.ctrl_stmt {
+    lowerEnumBraceLitNode,
+    lowerVarNode,
+    lowerVariantConstructNode,
+    lowerWhileNode,
+    lowerThrowNode,
+    lowerSwitchNode
+}
+import kir.ctrl_with {
+    selectEarlyReturnImpl,
+    seqPseudoMemberE,
+    tryPropAssign,
+    propYieldPlaceE,
+    peekOwnerItemOf,
+    lowerWithNode,
+    lowerHoldStmtNode,
+    lowerReleaseStmtNode,
+    valE2,
+    thisFieldIndexOfNode,
+    variantTagOnly
+}
+import kir.interp_lower { lowerFmtValueNode, lowerFmtToNode, lowerPrintFmtNode }
+import kir.call_lower { lowerCallNode, lowerQualCallNode, lowerOptChainNode }
+
+func metaStrValueE(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    handle: i64,
+    inout out: EVal
+): bool uses { Alloc.Heap } {
+    if handle < 0 {
+        return false
+    }
+    const hidx = handle.toUsize()
+    const starts = c.module.metaStrStart
+    const lens = c.module.metaStrLen
+    const text = c.module.metaText
+    if hidx >= starts.len || hidx >= lens.len {
+        return false
+    }
+    const start = starts[hidx]
+    const len = lens[hidx]
+    if start + len > text.len {
+        return false
+    }
+    const sv = rodataString(inout m, inout c, inout interner, text[start..start + len])
+    out = valE(internSlice(inout m, u8Of(c), false), sv)
+    return true
+}
+
+func metaStoreConstField(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    fp: u32,
+    fTy: u32,
+    kind: u8,
+    val: i64
+): bool uses { Alloc.Heap } {
+    if kind == META_KIND_STR {
+        let sv = badE()
+        if !metaStrValueE(inout m, inout c, inout interner, val, inout sv) {
+            return false
+        }
+        memStore(inout m, inout c, fp, sv.v)
+        return true
+    }
+    if kind == META_KIND_AGG {
+        let av = badE()
+        if !metaAggValueE(inout m, inout c, inout interner, val, inout av) {
+            return false
+        }
+        copyAggregate(inout m, inout c, fp, av.v, fTy)
+        return true
+    }
+    if fTy == boolOf(c) {
+        memStore(inout m, inout c, fp, constBool(inout m, inout c, val != 0))
+        return true
+    }
+    memStore(inout m, inout c, fp, constInt(inout m, inout c, fTy, val.toU64(), 0))
+    return true
+}
+
+func metaAggValueE(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    handle: i64,
+    inout out: EVal
+): bool uses { Alloc.Heap } {
+    if handle < 0 {
+        return false
+    }
+    const hidx = handle.toUsize()
+    if hidx >= c.module.metaAggItem.len || hidx >= c.module.metaAggFieldStart.len || hidx >= c.module.metaAggFieldCount.len {
+        return false
+    }
+    const itemIdx = c.module.metaAggItem[hidx]
+    if itemIdx.toUsize() >= c.module.items.len {
+        return false
+    }
+    const structTy = structTyOf(inout m, inout c, itemIdx)
+    if structTy == NO_TY {
+        return false
+    }
+    const slot = stackSlot(inout m, inout c, structTy)
+    if slot == NO_VAL {
+        return false
+    }
+    const fstart = c.module.metaAggFieldStart[hidx]
+    const fcount = c.module.metaAggFieldCount[hidx].toUsize()
+    for fi in 0..fcount {
+        const flat = fstart + fi
+        if flat >= c.module.metaAggFieldVal.len || flat >= c.module.metaAggFieldKind.len {
+            break
+        }
+        const fTy = fieldTypeAt(m, structTy, fi.toU32())
+        if fTy == NO_TY {
+            continue
+        }
+        const fp = fieldPtr(inout m, inout c, slot, fi.toU32(), true)
+        const _ok = metaStoreConstField(
+            inout m,
+            inout c,
+            inout interner,
+            fp,
+            fTy,
+            c.module.metaAggFieldKind[flat],
+            c.module.metaAggFieldVal[flat]
+        )
+    }
+    out = placeE(structTy, slot, slot, structTy, true)
+    return true
+}
+
+func metaMaterializeE(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    kind: u8,
+    val: i64,
+    inout out: EVal
+): bool uses { Alloc.Heap } {
+    if kind == META_KIND_STR {
+        return metaStrValueE(inout m, inout c, inout interner, val, inout out)
+    }
+    if kind == META_KIND_AGG {
+        return metaAggValueE(inout m, inout c, inout interner, val, inout out)
+    }
+    return false
+}
+
+// Fold a tracked `meta const` into a constant EVal. Returns false when the
+// symbol is not in the meta table; `out` is left untouched then.
+export func metaConstE(inout m: KirModule, inout c: LCtx, inout interner: Interner, sym: u32, inout out: EVal): bool uses { Alloc.Heap } {
+    const mi = metaFind(c, sym)
+    if mi == NO_SLOT {
+        return false
+    }
+    const kind = metaKindAt(c, mi)
+    const lo = metaLoAt(c, mi)
+    const hi = metaHiAt(c, mi)
+    if kind != META_KIND_INT {
+        return metaMaterializeE(inout m, inout c, inout interner, kind, lo.toI64(), inout out)
+    }
+    const mt = metaTyOf(c, mi)
+    out = intLitE(mt, constInt(inout m, inout c, mt, lo, hi), lo, hi)
+    return true
+}
+
+export func metaCallConstE(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32,
+    want: u32,
+    inout out: EVal
+): bool uses { Alloc.Heap } {
+    const mods = c.module.metaCallMod
+    const nodes = c.module.metaCallNode
+    const kinds = c.module.metaCallKind
+    const vals = c.module.metaCallVal
+    for i in 0..mods.len {
+        if mods[i] != c.module.modIdx {
+            continue
+        }
+        if i >= nodes.len || nodes[i] != nodeId {
+            continue
+        }
+        if i >= kinds.len || i >= vals.len {
+            return false
+        }
+        const kind = kinds[i]
+        const val = vals[i]
+        if kind == META_KIND_INT {
+            if want == boolOf(c) {
+                const bv = constBool(inout m, inout c, val != 0)
+                out = boolLitE(bv, val != 0)
+                return true
+            }
+            const ty = if want != NO_TY && isIntTy(inout m, want) {
+                want
+            } else {
+                i64Of(c)
+            }
+            out = intLitE(ty, constInt(inout m, inout c, ty, val.toU64(), 0), val.toU64(), 0)
+            return true
+        }
+        return metaMaterializeE(inout m, inout c, inout interner, kind, val, inout out)
+    }
+    return false
+}
+
+// Lower a tracked `meta const NAME: u8[N] = [...]` byte array into a 16-byte
+// aligned rodata delta and return its ro pointer as both val and ptr.
+export func metaArrConstE(inout m: KirModule, inout c: LCtx, sym: u32, inout out: EVal): bool uses { Alloc.Heap } {
+    if sym == 0 {
+        return false
+    }
+    const syms = c.module.metaArrSyms
+    const offs = c.module.metaArrOffs
+    const lens = c.module.metaArrLens
+    const bytes = c.module.metaArrBytes
+    for i in 0..syms.len {
+        if syms[i] == sym && i < offs.len && i < lens.len {
+            const off = offs[i]
+            const len = lens[i]
+            if off > bytes.len || len > bytes.len - off {
+                return false
+            }
+            let tmp = List<u8>.withCapacity(len)
+            defer {
+                (move tmp).free()
+            }
+            for bi in 0..len {
+                tmp.push(bytes[off + bi])
+            }
+            let emptyRelocs = List<u32>.withCapacity(0)
+            defer {
+                (move emptyRelocs).free()
+            }
+            const deltaId = m.rodataInternAligned(sym, tmp.asSlice(), 16, emptyRelocs.asSlice(), emptyRelocs.asSlice())
+            const addr = rodataAddr(inout m, inout c, deltaId)
+            const ro8 = internPtr(inout m, u8Of(c), false)
+            let ev = valE(ro8, addr)
+            ev.ptr = addr
+            out = ev
+            return true
+        }
+    }
+    return false
+}

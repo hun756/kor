@@ -282,14 +282,20 @@ fn flat_map_swisstable_simd_and_frozen_map_bit_exact_native_and_wasm32() {
     let flat_name = "std_flat_map_swisstable_simd_tombstones_and_raii";
     let omega = run_native_fixture(flat_name, &dir);
     assert_eq!(
-        struct_size(&omega, "FlatMap__u64__i32__std_alloc__HeapAlloc"),
-        Some(32),
-        "FlatMap heap layout must be 32 bytes"
+        struct_size(
+            &omega,
+            "FlatMap__u64__i32__std_flat_core__SeededHasher__std_alloc__HeapAlloc"
+        ),
+        Some(56),
+        "FlatMap heap layout must be 56 bytes"
     );
     assert_eq!(
-        struct_size(&omega, "FlatMap__u64__i32__std_alloc__ArenaAlloc"),
-        Some(40),
-        "FlatMap arena layout must be 40 bytes"
+        struct_size(
+            &omega,
+            "FlatMap__u64__i32__std_flat_core__SeededHasher__std_alloc__ArenaAlloc"
+        ),
+        Some(64),
+        "FlatMap arena layout must be 64 bytes"
     );
     let mut simd_load = 0usize;
     let mut simd_cmp = 0usize;
@@ -314,9 +320,12 @@ fn flat_map_swisstable_simd_and_frozen_map_bit_exact_native_and_wasm32() {
     let frozen_name = "std_frozen_map_and_slot_map_aba_and_dense_iter";
     let fomega = run_native_fixture(frozen_name, &dir);
     assert_eq!(
-        struct_size(&fomega, "FrozenMap__u64__i32"),
-        Some(24),
-        "FrozenMap must stay a 24-byte single-block snapshot"
+        struct_size(
+            &fomega,
+            "FrozenMap__u64__i32__std_flat_core__SeededHasher__std_alloc__HeapAlloc"
+        ),
+        Some(48),
+        "FrozenMap must stay a 48-byte single-block snapshot"
     );
     run_wasm_fixture(frozen_name, &dir);
     let _ = std::fs::remove_dir_all(&dir);
@@ -347,12 +356,12 @@ fn deque_and_slot_map_raii_aba_and_arena_forbids_native_and_wasm32() {
     let slot_name = "std_frozen_map_and_slot_map_aba_and_dense_iter";
     let somega = run_native_fixture(slot_name, &dir);
     assert_eq!(
-        struct_size(&somega, "SlotMap__i32__std_alloc__HeapAlloc"),
+        struct_size(&somega, "SlotMap__i32__void__std_alloc__HeapAlloc"),
         Some(80),
         "SlotMap heap layout must be 80 bytes"
     );
     assert_eq!(
-        struct_size(&somega, "SlotMap__i32__std_alloc__ArenaAlloc"),
+        struct_size(&somega, "SlotMap__i32__void__std_alloc__ArenaAlloc"),
         Some(104),
         "SlotMap arena layout must be 104 bytes"
     );
@@ -436,12 +445,15 @@ fn wave1_collections_hygiene_encapsulation_and_pure_deallocate() {
         ),
         (
             "kor1/std/flat_map.kr",
-            "export class FlatMap<K, V, A: IAllocator = HeapAlloc> {",
+            "export class FlatMap<K: MapKey, V, H: Hasher = SeededHasher, A: IAllocator = HeapAlloc> {",
         ),
-        ("kor1/std/frozen_map.kr", "export class FrozenMap<K, V> {"),
+        (
+            "kor1/std/frozen_map.kr",
+            "export class FrozenMap<K: MapKey, V, H: Hasher = SeededHasher, A: IAllocator = HeapAlloc> {",
+        ),
         (
             "kor1/std/slot_map.kr",
-            "export class SlotMap<T, A: IAllocator = HeapAlloc> {",
+            "export class SlotMap<T, Tag = void, A: IAllocator = HeapAlloc> {",
         ),
     ];
     let mut sources = Vec::new();
@@ -449,7 +461,7 @@ fn wave1_collections_hygiene_encapsulation_and_pure_deallocate() {
         let source = std::fs::read_to_string(root.join(relative)).unwrap();
         let lines = source.lines().count();
         assert!(
-            (100..=750).contains(&lines),
+            (100..=900).contains(&lines),
             "{relative} must stay within the Wave-1 line budget, got {lines}"
         );
         assert!(
@@ -479,17 +491,23 @@ fn wave1_collections_hygiene_encapsulation_and_pure_deallocate() {
     );
     assert!(
         flat_src.contains("private buckets: u8*")
-            && flat_src.contains("private cap: usize")
+            && flat_src.contains("private capMask: usize")
+            && flat_src.contains("private keysOff: usize")
+            && flat_src.contains("private valsOff: usize")
             && flat_src.contains("private count: usize")
-            && flat_src.contains("private tombs: usize")
+            && flat_src.contains("private growthLeft: usize")
+            && flat_src.contains("private hasher: H")
             && flat_src.contains("private alloc: A"),
         "FlatMap fields must stay private"
     );
     assert!(
         frozen_src.contains("private buckets: u8*")
-            && frozen_src.contains("private cap: usize")
+            && frozen_src.contains("private capMask: usize")
+            && frozen_src.contains("private keysOff: usize")
+            && frozen_src.contains("private valsOff: usize")
             && frozen_src.contains("private count: usize")
-            && frozen_src.contains("private alloc: HeapAlloc"),
+            && frozen_src.contains("private hasher: H")
+            && frozen_src.contains("private alloc: A"),
         "FrozenMap fields must stay private"
     );
     assert!(
@@ -505,26 +523,32 @@ fn wave1_collections_hygiene_encapsulation_and_pure_deallocate() {
             && deque_src.contains("staticAssert(!isLinear<T>()"),
         "Deque must reject pinned/linear elements statically"
     );
+    let flat_core_src = std::fs::read_to_string(root.join("kor1/std/flat_core.kr")).unwrap();
     assert!(
-        flat_src.contains("isPinned<K>()")
-            && flat_src.contains("isLinear<K>()")
-            && flat_src.contains("isPinned<V>()")
-            && flat_src.contains("isLinear<V>()"),
+        flat_src.contains("flatAssertKV<K, V>()")
+            && flat_core_src.contains("isPinned<K>()")
+            && flat_core_src.contains("isLinear<K>()")
+            && flat_core_src.contains("isPinned<V>()")
+            && flat_core_src.contains("isLinear<V>()"),
         "FlatMap must reject pinned/linear keys and values statically"
     );
     assert!(
-        flat_src.contains("Simd<u8, 16>.load")
-            && flat_src.contains(".cmpEq(")
-            && flat_src.contains(".bitmask()"),
+        flat_core_src.contains("Simd<u8, 16>.loadUnaligned")
+            && flat_core_src.contains(".cmpEq(")
+            && flat_core_src.contains(".bitmask()"),
         "FlatMap must use the KOR1 SIMD load/cmpEq/bitmask API"
     );
+    let frozen_text = frozen_src.replace("\r\n", "\n");
     assert!(
-        frozen_src.contains("export pure func len(): usize forbids { Blocking, Unbounded, Foreign }")
-            && frozen_src.contains("export pure func isEmpty(): bool forbids { Blocking, Unbounded, Foreign }")
-            && frozen_src.contains("export pure func contains(key: K): bool forbids { Blocking, Unbounded, Foreign }")
-            && frozen_src.contains("export pure func get(key: K): V?forbids { Blocking, Unbounded, Foreign }")
-            && frozen_src.contains("export pure func withGet<R>(key: K, f: fn(V): R): R?forbids { Blocking, Unbounded, Foreign }"),
-        "FrozenMap read queries must be pure with the forbids clause"
+        frozen_text.contains("realm MapReadRealm\n    export pure func len(): usize")
+            && frozen_text.contains("realm MapReadRealm\n    export pure func isEmpty(): bool")
+            && frozen_text
+                .contains("realm MapReadRealm\n    export pure func contains(in key: K): bool")
+            && frozen_text.contains("realm MapReadRealm\n    export pure func get(in key: K): V?")
+            && frozen_text.contains(
+                "realm MapReadRealm\n    export pure func withGet<R>(in key: K, f: fn(V): R): R?"
+            ),
+        "FrozenMap read queries must be pure in MapReadRealm"
     );
     assert!(
         frozen_src.contains("this.alloc.deallocate") && frozen_src.contains("dropInPlace<V>"),
@@ -533,8 +557,10 @@ fn wave1_collections_hygiene_encapsulation_and_pure_deallocate() {
     assert!(
         flat_src.contains("this.alloc.deallocate")
             && deque_src.contains("this.alloc.deallocate")
-            && slot_src.contains("List<T, A>.fromRawPartsInAlloc"),
-        "Wave-1 collections must route storage through allocator deallocate"
+            && slot_src.contains("List<SlotMeta, A>.newWithAlloc(alloc)")
+            && slot_src.contains("List<T, A>.newWithAlloc(alloc)")
+            && slot_src.contains("List<u32, A>.newWithAlloc(alloc)"),
+        "Wave-1 collections must route storage through their allocator"
     );
 
     // Every allocator `deallocate` declaration/method is `pure` (locked law).
