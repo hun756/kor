@@ -10,8 +10,8 @@ use crate::types::{KirType, KirTypeId};
 pub(super) fn gamma(
     ctx: &mut NodeCheckCtx<'_>,
     cond: KirValId,
-    inputs: Vec<KirValId>,
-    branches: Vec<KirRegionId>,
+    inputs: &[KirValId],
+    branches: &[KirRegionId],
 ) {
     let omega = ctx.omega;
     let Some(cond_ty) = omega.value_type(cond) else {
@@ -22,15 +22,15 @@ pub(super) fn gamma(
         ctx.fail("Gamma condition must be bool");
     }
     let expected_results = ctx.result_types();
-    let input_types = ctx.value_types(&inputs);
+    let input_types = ctx.value_types(inputs);
     let mut branch_signatures = Vec::new();
-    for branch in &branches {
+    for branch in branches {
         let Some(branch_region) = omega.regions.get(*branch) else {
             ctx.fail("unknown Gamma branch region");
             continue;
         };
         ctx.compare_value_types(&branch_region.params, &input_types, *branch);
-        branch_signatures.push(branch_region.results.clone());
+        branch_signatures.push(branch_region.results.as_slice());
     }
     for (branch_id, signature) in branches.iter().zip(&branch_signatures) {
         if !same_value_signature(omega, signature, &expected_results) {
@@ -73,7 +73,7 @@ pub(super) fn gamma(
 
 pub(super) fn theta(
     ctx: &mut NodeCheckCtx<'_>,
-    init_args: Vec<KirValId>,
+    init_args: &[KirValId],
     body: KirRegionId,
     continue_cond_idx: usize,
 ) {
@@ -95,7 +95,7 @@ pub(super) fn theta(
     }
     let mut body_results = body_region.results.clone();
     let _ = body_results.remove(continue_cond_idx);
-    let init_types = ctx.value_types(&init_args);
+    let init_types = ctx.value_types(init_args);
     ctx.compare_value_types(&body_region.params, &init_types, body);
     ctx.compare_value_types(&body_results, &init_types, body);
     let node_result_types = ctx.result_types();

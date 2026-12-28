@@ -7,7 +7,7 @@ use super::{KirValId, is_linear, same_type, same_type_signature};
 use crate::ir::{KirExternId, KirLambdaId};
 use crate::types::{KirType, KirTypeId};
 
-pub(super) fn call(ctx: &mut NodeCheckCtx<'_>, callee: KirLambdaId, args: Vec<KirValId>) {
+pub(super) fn call(ctx: &mut NodeCheckCtx<'_>, callee: KirLambdaId, args: &[KirValId]) {
     let omega = ctx.omega;
     let Some(lambda) = omega.lambdas.get(callee) else {
         ctx.fail("unknown call target");
@@ -42,7 +42,7 @@ pub(super) fn call(ctx: &mut NodeCheckCtx<'_>, callee: KirLambdaId, args: Vec<Ki
     }
 }
 
-pub(super) fn extern_call(ctx: &mut NodeCheckCtx<'_>, callee: KirExternId, args: Vec<KirValId>) {
+pub(super) fn extern_call(ctx: &mut NodeCheckCtx<'_>, callee: KirExternId, args: &[KirValId]) {
     let omega = ctx.omega;
     let Some(extern_func) = omega.externs.get(callee) else {
         ctx.fail("unknown extern callee");
@@ -79,7 +79,7 @@ pub(super) fn call_indirect(
     ctx: &mut NodeCheckCtx<'_>,
     sig: KirTypeId,
     fn_ptr: KirValId,
-    args: Vec<KirValId>,
+    args: &[KirValId],
 ) {
     let omega = ctx.omega;
     let Some(KirType::FnSig {
@@ -116,7 +116,7 @@ pub(super) fn call_indirect(
     }
 }
 
-pub(super) fn tail_call(ctx: &mut NodeCheckCtx<'_>, callee: KirLambdaId, args: Vec<KirValId>) {
+pub(super) fn tail_call(ctx: &mut NodeCheckCtx<'_>, callee: KirLambdaId, args: &[KirValId]) {
     let omega = ctx.omega;
     let Some(lambda) = omega.lambdas.get(callee) else {
         ctx.fail("unknown tail-call target");

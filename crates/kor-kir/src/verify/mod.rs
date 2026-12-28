@@ -99,7 +99,7 @@ fn check_region(
                 omega,
                 region_id,
                 *node_id,
-                node.op.clone(),
+                &node.op,
                 node.results.as_slice(),
                 errors,
             );
