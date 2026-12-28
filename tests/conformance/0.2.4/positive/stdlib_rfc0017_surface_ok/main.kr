@@ -1,0 +1,234 @@
+// #expect_result(42)
+module conformance.stdlib_rfc0017_surface_ok
+
+import core.atomic {
+    Atomic,
+    FenceOrd,
+    Ordering,
+    atomicFenceOrd,
+    compilerFenceOrd
+}
+import core.text {
+    AsciiByte,
+    IStrPattern,
+    bytePattern,
+    isAsciiStr
+}
+import core.time { Duration }
+import sys.sync { Mutex }
+import std.slot_map { SlotKey, SlotMap }
+
+// T.{m} capability slice over a core.text interface.
+func sliceFindIn(s: str, p: IStrPattern.{findIn}): i32 {
+    if const hit = p.findIn(s) {
+        return hit.start.toI32()
+    }
+    return -1
+}
+
+// dyn T.{...} dynamic box over the same core.text interface.
+func dynMatchPrefix(s: str, p: dyn IStrPattern.{matchPrefix}): i32 {
+    if const n = p.matchPrefix(s) {
+        return n.toI32()
+    }
+    return -1
+}
+
+// Local held accessors exercise hold/release, a held realm ceiling, and
+// dual optional yield syntax (inout T?, inout T?).
+class LeaseCell {
+    v: i32
+
+    init(v: i32) {
+        this.v = v
+    }
+
+    inout func lock(): yield inout i32 held { realm LockBody } uses { Atomic } {
+        yield inout this.v
+    }
+
+    inout func lockPair(inout other: LeaseCell): yield(inout i32?, inout i32?) held { realm LockBody } uses { Atomic } {
+        yield(inout this.v, other.v)
+    }
+}
+
+realm AtomicOnly
+func atomicAdd(inout a: Atomic<u64>, delta: u64): u64 uses { Atomic } {
+    atomicFenceOrd(FenceOrd.Acquire)
+    const prev = a.fetchAdd(delta, Ordering.AcqRel)
+    compilerFenceOrd(FenceOrd.Release)
+    return prev
+}
+
+realm TextPure
+func textProbe(s: str, p: IStrPattern.{findIn}): i32 {
+    if !isAsciiStr(s) {
+        return -1
+    }
+    return sliceFindIn(s, in p)
+}
+
+realm TimePure
+func timeProbe(): i32 {
+    const d = Duration.fromMillis(1_500)
+    const h = d.human()
+    if h.value != 1 || h.frac2 != 50 {
+        return -1
+    }
+    return 1
+}
+
+realm LockBodyPure
+func lockBodyPureProbe(): i32 => 1
+
+func checkAtomic(): i32 uses { Atomic } {
+    let atom = Atomic<u64>.new(40)
+    const prev = atomicAdd(inout atom, 2)
+    if prev != 40 || atom.load(Ordering.Acquire) != 42 {
+        return 1
+    }
+    return 0
+}
+
+func checkCoreText(): i32 {
+    const pat = bytePattern(b'l' as AsciiByte)
+    if sliceFindIn("hello", in pat) != 2 {
+        return 2
+    }
+    if dynMatchPrefix("llo", in pat) != 1 {
+        return 3
+    }
+    if textProbe("hello", in pat) != 2 {
+        return 4
+    }
+    if timeProbe() != 1 || lockBodyPureProbe() != 1 {
+        return 5
+    }
+    return 0
+}
+
+// sys.sync: held yield-inout accessors and the static dual lockPair.
+func checkSyncMutex(): i32 uses { Alloc.Heap, Suspend, Lock } {
+    let m = Mutex<i32>.new(40)
+    m.lock() += 1
+    if m.borrow() != 41 {
+        return 6
+    }
+    let a = Mutex<i32>.new(20)
+    let b = Mutex<i32>.new(20)
+    let pair = Mutex<i32>.lockPair(inout a, inout b)
+    if const x = pair.0 {
+        if x != 20 {
+            return 7
+        }
+    } else {
+        return 8
+    }
+    if const y = pair.1 {
+        if y != 20 {
+            return 9
+        }
+    } else {
+        return 10
+    }
+    pair.0 += 1
+    pair.1 += 1
+    if a.borrow() != 21 || b.borrow() != 21 {
+        return 11
+    }
+    return 0
+}
+
+func checkHoldLease(): i32 uses { Alloc.Heap, Atomic } {
+    let cell = LeaseCell(40)
+    hold inout cval = cell.lock()
+    cval += 1
+    release cval
+    if cell.v != 41 {
+        return 12
+    }
+    let p1 = LeaseCell(20)
+    let p2 = LeaseCell(20)
+    let dual = p1.lockPair(inout p2)
+    if const px = dual.0 {
+        if px != 20 {
+            return 13
+        }
+    } else {
+        return 14
+    }
+    if const py = dual.1 {
+        if py != 20 {
+            return 15
+        }
+    } else {
+        return 16
+    }
+    dual.0 += 1
+    dual.1 += 1
+    if p1.v != 21 || p2.v != 21 {
+        return 17
+    }
+    return 0
+}
+
+// std.slot_map: yield in T?, yield inout T, yield (inout T?, inout T?)
+func checkSlotMap(): i32 uses { Alloc.Heap } {
+    let sm = SlotMap<i32>.new()
+    const k1 = sm.insert(20)
+    const k2 = sm.insert(21)
+    if const ref1 = sm.leaseRef(k1) {
+        if ref1 != 20 {
+            return 18
+        }
+    } else {
+        return 19
+    }
+    if sm.leaseRef(SlotKey<void>.invalid()) != null {
+        return 20
+    }
+    sm.leaseMut(k2) += 1
+    if sm.getCopy(k2).unwrap() != 22 {
+        return 21
+    }
+    let leased = sm.leasePairMut(k1, k2)
+    if const lx = leased.0 {
+        if lx != 20 {
+            return 22
+        }
+    } else {
+        return 23
+    }
+    if const ly = leased.1 {
+        if ly != 22 {
+            return 24
+        }
+    } else {
+        return 25
+    }
+    leased.0 = 21
+    leased.1 = 21
+    if sm.getCopy(k1).unwrap() != 21 || sm.getCopy(k2).unwrap() != 21 {
+        return 26
+    }
+    return 0
+}
+
+export func main(): i32 uses { Alloc.Heap, Atomic, Suspend, Lock } {
+    if checkAtomic() != 0 {
+        return 1
+    }
+    if checkCoreText() != 0 {
+        return 2
+    }
+    if checkSyncMutex() != 0 {
+        return 3
+    }
+    if checkHoldLease() != 0 {
+        return 4
+    }
+    if checkSlotMap() != 0 {
+        return 5
+    }
+    return 42
+}

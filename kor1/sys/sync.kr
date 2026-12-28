@@ -143,28 +143,52 @@ export class Mutex<T>: Share {
         trap()
     }
 
-    // Manual single-lock API (Sprint 80): exclusive borrow without a
-    // callback, for callers whose generic work cannot ride the current
-    // closure monomorphisation limit. `lock` acquires exactly one mutex
-    // (`Suspend + Lock`, the same contract as `withLock`); `borrow` yields
-    // the protected value and must only be called while the lock is held;
-    // `unlock` releases it. Callers must not suspend, block, call foreign
-    // code or take another lock between lock and unlock, and must unlock on
-    // every path (there is no guard object in KOR-1).
-    export in func lock() uses { Suspend, Lock } {
+    // RFC-0017 realm-narrowing lease: acquires the mutex, yields the protected
+    // value, and unlocks in the exit hook at `release` (or at lease-scope exit).
+    export inout func lock(): yield inout T held { realm LockBody } uses { Suspend, Lock } {
         mutexLock(PalHandle { rawId: this.handle })
+        defer {
+            mutexUnlock(PalHandle { rawId: this.handle })
+        }
+        yield inout this.value
+    }
+
+    // RFC-0017 dual lock lease: acquires both mutexes in canonical handle order
+    // (trapping on aliased handles) and unlocks both in the exit hook.
+    export static func lockPair(
+        inout a: Mutex<T>,
+        inout b: Mutex<T>
+    ): yield(inout T?, inout T?) held { realm LockBody } uses { Suspend, Lock } {
+        let first: u64 = a.handle
+        let second: u64 = b.handle
+        if first == second {
+            trap()
+        }
+        if first > second {
+            first = b.handle
+            second = a.handle
+        }
+        mutexLock(PalHandle { rawId: first })
+        defer {
+            mutexUnlock(PalHandle { rawId: first })
+        }
+        mutexLock(PalHandle { rawId: second })
+        defer {
+            mutexUnlock(PalHandle { rawId: second })
+        }
+        yield(inout a.value, inout b.value)
     }
 
     export pure func unlock() {
         mutexUnlock(PalHandle { rawId: this.handle })
     }
 
-    export inout func borrow(): yield inout T {
+    export inout func borrow(): yield inout T held { realm LockBodyPure } {
         yield inout this.value
     }
 
     @inline(.always)
-    export pure inout func getMut(): yield inout T {
+    export pure inout func getMut(): yield inout T held { realm LockBodyPure } {
         yield inout this.value
     }
 
@@ -215,8 +239,17 @@ export class OsMutex<T>: Share {
         trap()
     }
 
+    // RFC-0017 realm-narrowing lease for the blocking OS-mutex flavour.
+    export inout func lock(): yield inout T held { realm LockBody } uses { Blocking, Suspend, Lock } {
+        mutexLock(PalHandle { rawId: this.handle })
+        defer {
+            mutexUnlock(PalHandle { rawId: this.handle })
+        }
+        yield inout this.value
+    }
+
     @inline(.always)
-    export pure inout func getMut(): yield inout T {
+    export pure inout func getMut(): yield inout T held { realm LockBodyPure } {
         yield inout this.value
     }
 
