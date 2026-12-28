@@ -23,7 +23,7 @@ workspace "kor1" {
         ceilings = ["-Io"]
     }
     layer syntax {
-        modules = ["syntax.kind", "syntax.lexer", "syntax.tree", "syntax.builder", "syntax.ast", "syntax.parser_core", "syntax.parser_types", "syntax.parser_expr", "syntax.parser_decl", "syntax.parser_decl_items", "syntax.parser", "syntax.doc", "syntax.ast_gen", "syntax.parse_hook", "syntax.expr_types", "syntax.expr_patterns", "syntax.expr_control", "syntax.expr_postfix", "syntax.expr_primary"]
+        modules = ["syntax.kind", "syntax.lexer", "syntax.tree", "syntax.builder", "syntax.ast", "syntax.parser_core", "syntax.parser_types", "syntax.parser_expr", "syntax.parser_decl", "syntax.parser_decl_items", "syntax.parser_decl_members", "syntax.parser", "syntax.doc", "syntax.ast_gen", "syntax.parse_hook", "syntax.expr_types", "syntax.expr_patterns", "syntax.expr_control", "syntax.expr_postfix", "syntax.expr_primary"]
         allow = ["std"]
         ceilings = ["-Io", "-Fs"]
     }
@@ -38,7 +38,7 @@ workspace "kor1" {
         ceilings = ["-Io", "-Fs"]
     }
     layer sema {
-        modules = ["sema.diag", "sema.effects.mask", "sema.effects.capture", "sema.effects.graph", "sema.effects.gates", "sema.effects", "sema.assoc", "sema.ty", "sema.units", "sema.model", "sema.body", "sema.derive", "sema.body_hook", "sema.body_base", "sema.effect_audit", "sema.body_ops", "sema.body_expr", "sema.call_check", "sema.call_assert", "sema.call_borrow", "sema.body_walk", "sema.body_stmt", "sema.body_closure", "sema.scan", "sema.scan_spec", "sema.scan_decl", "sema.scan_meta", "sema.intrinsics", "sema.scan_types", "sema.scan_attrs", "sema.scan_extra", "sema.check", "sema.check_types", "sema.check_caps", "sema.check_inherit", "sema.check_impl", "sema.check_extra", "sema.check_top", "sema.check_send_share", "sema.bctx", "sema.bctx_types", "sema.bctx_preds", "sema.bctx_walk"]
+        modules = ["sema.diag", "sema.effects.mask", "sema.effects.capture", "sema.effects.graph", "sema.effects.gates", "sema.effects", "sema.assoc", "sema.ty", "sema.units", "sema.model", "sema.model_any", "sema.body", "sema.derive", "sema.body_hook", "sema.body_base", "sema.effect_audit", "sema.body_ops", "sema.body_expr", "sema.call_check", "sema.call_assert", "sema.call_borrow", "sema.body_walk", "sema.body_stmt", "sema.body_closure", "sema.scan", "sema.scan_spec", "sema.scan_decl", "sema.meta_eval", "sema.scan_meta", "sema.intrinsics", "sema.scan_types", "sema.scan_attrs", "sema.scan_extra", "sema.check", "sema.check_types", "sema.check_caps", "sema.check_hold", "sema.check_inherit", "sema.check_impl", "sema.check_extra", "sema.check_top", "sema.check_send_share", "sema.bctx", "sema.bctx_types", "sema.bctx_preds", "sema.bctx_walk"]
         allow = ["std", "syntax", "hir", "ws"]
         ceilings = ["-Io", "-Fs"]
     }
@@ -48,7 +48,7 @@ workspace "kor1" {
         ceilings = ["-Io", "-Fs"]
     }
     layer kir {
-        modules = ["kir.types", "kir.layout", "kir.mono", "kir.ctx", "kir.drop", "kir.capability", "kir.fmt", "kir.pat", "kir.ctrl", "kir.opt", "kir.opt_helpers", "kir.opt_workers", "kir.opt_release", "kir.opt_bce", "kir.emit", "kir.emit_inst", "kir.emit_ops", "kir.emit_mem", "kir.emit_flow", "kir.emit_str", "kir.emit_low", "kir.emit_types", "kir.encode", "kir.encode_ops", "kir.encode_kbc", "kir.encode_extra", "kir.tymap", "kir.tymap_types", "kir.tymap_generics", "kir.tymap_mono", "kir.tymap_extra", "kir.intrinsics", "kir.lower", "kir.lower_body", "kir.lower_decl", "kir.lower_meta", "kir.lower_hook", "kir.poly_dispatch", "kir.call_lower", "kir.interp_lower", "kir.ctrl_arith", "kir.ctrl_binary", "kir.ctrl_call_args", "kir.ctrl_derive", "kir.ctrl_derive_json", "kir.ctrl_derive_write", "kir.ctrl_trap", "kir.ctrl_calls", "kir.ctrl_atomic", "kir.ctrl_closure", "kir.ctrl_iter", "kir.ctrl_for", "kir.ctrl_intrinsic", "kir.ctrl_lock", "kir.ctrl_aggregate", "kir.ctrl_stmt", "kir.ctrl_with", "kir.ctx_eval", "kir.ctx_types", "kir.ctx_lookup", "kir.ctx_meta"]
+        modules = ["kir.types", "kir.layout", "kir.mono", "kir.ctx", "kir.drop", "kir.capability", "kir.fmt", "kir.pat", "kir.ctrl", "kir.opt", "kir.opt_helpers", "kir.opt_workers", "kir.opt_release", "kir.opt_bce", "kir.emit", "kir.emit_inst", "kir.emit_ops", "kir.emit_mem", "kir.emit_flow", "kir.emit_str", "kir.emit_low", "kir.emit_types", "kir.encode", "kir.encode_ops", "kir.encode_kbc", "kir.encode_extra", "kir.tymap", "kir.tymap_types", "kir.tymap_generics", "kir.tymap_mono", "kir.tymap_extra", "kir.intrinsics", "kir.lower", "kir.lower_body", "kir.lower_decl", "kir.lower_meta", "kir.lower_hook", "kir.poly_dispatch", "kir.call_lower", "kir.interp_lower", "kir.ctrl_expr", "kir.ctrl_meta", "kir.ctrl_yield", "kir.ctrl_arith", "kir.ctrl_binary", "kir.ctrl_call_args", "kir.ctrl_derive", "kir.ctrl_derive_json", "kir.ctrl_derive_write", "kir.ctrl_trap", "kir.ctrl_calls", "kir.ctrl_atomic", "kir.ctrl_closure", "kir.ctrl_iter", "kir.ctrl_for", "kir.ctrl_intrinsic", "kir.ctrl_lock", "kir.ctrl_aggregate", "kir.ctrl_stmt", "kir.ctrl_with", "kir.ctx_eval", "kir.ctx_types", "kir.ctx_lookup", "kir.ctx_meta"]
         allow = ["core", "std", "syntax", "hir", "sema", "sys"]
         ceilings = ["-Io", "-Fs"]
     }

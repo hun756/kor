@@ -1507,7 +1507,7 @@ fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
     // 190 after Sprint 80 added std.lockfree and std.sharded_map (+2);
     // 194 after PR #105 added core.text, core.time, core.time.rate, core.time.civil (+4);
     // 200 after std.raw_table joined the std layer (+1).
-    assert_eq!(ws_tokens.get(2), Some(&"204"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(2), Some(&"211"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(3), Some(&"17"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
 
@@ -1678,7 +1678,7 @@ fn checks_workspaces_with_kor1_sema() {
     // 183 after sema.intrinsics and kir.intrinsics joined (+2).
     // 184 after core.text joined via std.text / std.string.
     // 190 after std.flat_core joined via the Wave-1 FlatMap/FrozenMap upgrade.
-    assert_eq!(tokens.get(1), Some(&"190"), "{stdout}");
+    assert_eq!(tokens.get(1), Some(&"197"), "{stdout}");
     assert!(
         tokens
             .get(2)
