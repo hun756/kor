@@ -1,17 +1,22 @@
 module sema.check_top
 
-import hir.types { HirItemKind }
+import hir.types { HirItemKind, Visibility }
 import sema.bctx { BCtx, NO_ITEM, intLitValue }
 import sema.bctx_preds { findAnyTopItem, findItemIn }
 import sema.bctx_types { byteLitValue, emitTok }
 import sema.diag { SemaDiag }
 import sema.effects { checkPkgCeilings }
 import sema.model {
+    FIELD_ROLE_NORMAL,
     NO_SPEC,
+    ParamMode,
     buildProgramIndices,
+    SemaField,
+    SemaItem,
     SemaProgram,
     firstContainedTypeRef,
-    ownerSpanOf
+    ownerSpanOf,
+    resolveBaseTy
 }
 import sema.model_any { ensureAnyIface, patchDistinctValueFields }
 import sema.scan { META_DIAG_MSG_SENTINEL, newMetaEval }
@@ -64,6 +69,126 @@ import sema.check_extra {
     checkThreadLocals
 }
 
+// Interns an interned meta string handle directly into the symbol table.
+func metaSynthSym(prog: SemaProgram, handle: i64, inout interner: Interner): u32 {
+    const starts = prog.metaStrStart.asSlice()
+    const lens = prog.metaStrLen.asSlice()
+    const expr = prog.exprText.asSlice()
+    if handle < 0 || handle.toUsize() >= starts.len {
+        return 0
+    }
+    const at = starts[handle.toUsize()]
+    const len = lens[handle.toUsize()]
+    if at + len > expr.len {
+        return 0
+    }
+    return interner.intern(expr[at..at + len])
+}
+
+// RFC-0008: materializes queued `StructBuilder.finish()` schemas as real
+// SemaItem(HirItemKind.Struct) + SemaField entries with resolved TyIds.
+export func synthesizeMetaTypes(inout prog: SemaProgram, inout interner: Interner) uses { Alloc.Heap } {
+    let i: usize = 0
+    while i < prog.metaSynthName.len() {
+        const modIdx = prog.metaSynthMod.asSlice()[i]
+        const nameSym = metaSynthSym(prog, prog.metaSynthName.asSlice()[i].toI64(), inout interner)
+        let exists = false
+        for k in 0..prog.items.len() {
+            const existing = prog.items.asSlice()[k]
+            if existing.modIdx == modIdx && existing.ownerItemIdx == NO_ITEM && existing.nameSym == nameSym {
+                exists = true
+                break
+            }
+        }
+        if exists {
+            i += 1
+            continue
+        }
+        const fieldStart = prog.fields.len()
+        const fStart = prog.metaSynthFieldStart.asSlice()[i]
+        const fCount = prog.metaSynthFieldCount.asSlice()[i].toUsize()
+        let j: usize = 0
+        while j < fCount {
+            const fNameSym = metaSynthSym(prog, prog.metaSynthFieldName.asSlice()[fStart + j].toI64(), inout interner)
+            const fTypeSym = metaSynthSym(prog, prog.metaSynthFieldType.asSlice()[fStart + j].toI64(), inout interner)
+            const tyId = resolveBaseTy(inout prog, modIdx, fTypeSym, inout interner)
+            prog.fields.push(SemaField {
+                    nameSym: fNameSym,
+                    vis: Visibility.Export,
+                    tyId: tyId,
+                    specIdx: NO_SPEC,
+                    hasDefault: false,
+                    defaultExprNode: 0,
+                    defaultExprModIdx: 0,
+                    defaultNameSym: 0,
+                    bitWidth: 0,
+                    bitOffset: 0,
+                    bitSigned: false,
+                    jsonFlags: 0,
+                    jsonNameSym: 0,
+                    discrValue: 0,
+                    hasDiscr: false,
+                    variantIdx: 0,
+                    fieldRole: FIELD_ROLE_NORMAL
+                })
+            j += 1
+        }
+        prog.items.push(SemaItem {
+                modIdx: modIdx,
+                kind: HirItemKind.Struct,
+                vis: Visibility.Export,
+                nameSym: nameSym,
+                ownerItemIdx: NO_ITEM,
+                declaredEff: 0,
+                transEff: 0,
+                fxUses: 0,
+                fxForbids: 0,
+                fxForbidsProp: 0,
+                fxFlags: 0,
+                tokStart: 0,
+                recvMode: ParamMode.In,
+                isStatic: false,
+                retTy: TY_NONE,
+                paramStart: 0,
+                paramCount: 0,
+                fieldStart: fieldStart,
+                fieldCount: fCount,
+                aliasTy: TY_NONE,
+                retSpecIdx: NO_SPEC,
+                aliasSpecIdx: NO_SPEC,
+                errTy: TY_NONE,
+                errSpecIdx: NO_SPEC,
+                genericStart: 0,
+                genericCount: 0,
+                cstNodeId: NO_NODE,
+                classMods: 0,
+                fnFlags: 0,
+                layoutKind: 0,
+                cacheAligned: false,
+                explicitAlign: 0,
+                bfFlags: 0,
+                bfBackingSpec: NO_SPEC,
+                bfBackingTy: TY_NONE,
+                bodyModIdx: modIdx,
+                hasBody: false,
+                hasProj: false,
+                projReadMask: 0,
+                projWriteMask: 0,
+                vtableSlotCount: 0,
+                vtableSlotIdx: 0xFFFFFFFF,
+                whereTokStart: 0,
+                whereTokEnd: 0,
+                intrinsicSym: 0,
+                metaFlags: 0,
+                alignExprStart: 0,
+                alignExprEnd: 0,
+                intrinsicKind: 0,
+                attrFlags: 0
+            })
+        i += 1
+    }
+}
+
 export func checkWorkspace(
     inout prog: SemaProgram,
     ws: WsManifest,
@@ -71,6 +196,7 @@ export func checkWorkspace(
     resolveImports: bool,
     inout interner: Interner
 ): List<SemaDiag> uses { Alloc.Heap } {
+    synthesizeMetaTypes(inout prog, inout interner)
     ensureAnyIface(inout prog, inout interner)
     patchDistinctValueFields(inout prog, inout interner)
     buildProgramIndices(inout prog)
