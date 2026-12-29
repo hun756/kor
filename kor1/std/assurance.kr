@@ -1,0 +1,400 @@
+module std.assurance
+
+import core.time { SimClock }
+import std.list { List }
+import std.sim.types { mixDigest, splitMix64 }
+
+// RFC-0012 Assurance Foundation (KOR-1 portable subset):
+//   - Deterministic FuzzRng / generator / shrinker (zero syscalls)
+//   - Property runners with bit-exact seed replay
+//   - Deterministic micro-benchmark stats and SimClock harness
+//
+// Everything in this module is deterministic for a given seed: no OS clock,
+// no OS RNG, no wall time, no ambient state. The same seed and the same
+// property produce bit-identical FuzzResult values on every replay.
+
+// RFC-0017 fail-closed capability realm for assurance code: bounded frame
+// allocation, heap allocation and reclamation only. No Clock, Rand, Fs, Net,
+// Suspend, Blocking or Foreign.
+export realm AssuranceRealm = allow { Alloc.Frame, Alloc.Heap, Reclaim }
+
+// ------------------------------------------------------------------
+// Deterministic fuzz RNG
+// ------------------------------------------------------------------
+
+// SplitMix64-based counter RNG with forkable independent substreams.
+export class FuzzRng {
+    private state: u64
+
+    export static func seeded(seed: u64): FuzzRng => FuzzRng { state: seed }
+
+    export in func stateWord(): u64 => this.state
+
+    export inout func nextU64(): u64 => splitMix64(inout this.state)
+
+    // Uniform in 0..bound (returns 0 for bound == 0).
+    export inout func nextRange(bound: u64): u64 {
+        if bound == 0 {
+            return 0
+        }
+        return this.nextU64() % bound
+    }
+
+    // Uniform in lo..=hi (inclusive); returns lo when hi <= lo.
+    export inout func nextI64Range(lo: i64, hi: i64): i64 {
+        if hi <= lo {
+            return lo
+        }
+        const span = (hi -| lo).toU64()
+        return lo +| this.nextRange(span).toI64()
+    }
+
+    export inout func nextBool(): bool => (this.nextU64() & 1) != 0
+
+    // Fills `dst` little-endian from consecutive deterministic words.
+    export inout func fillBytes(inout dst: u8[]) {
+        let i: usize = 0
+        while i + 8 <= dst.len {
+            const word = this.nextU64()
+            let j: usize = 0
+            while j < 8 {
+                dst[i + j] = (word >> (j.toU64() * 8)).toU8()
+                j += 1
+            }
+            i += 8
+        }
+        if i < dst.len {
+            const tail = this.nextU64()
+            let j: usize = 0
+            while i < dst.len {
+                dst[i] = (tail >> (j.toU64() * 8)).toU8()
+                i += 1
+                j += 1
+            }
+        }
+    }
+
+    // Independent deterministic substream tagged by `tag`.
+    export in func fork(tag: u64): FuzzRng =>
+    FuzzRng.seeded(mixDigest(this.state, tag))
+}
+
+// ------------------------------------------------------------------
+// Deterministic delta/binary shrinking
+// ------------------------------------------------------------------
+
+export struct ShrinkResult {
+    export value: u64
+    export steps: usize
+}
+
+// `pred` returns true for a failing counterexample. Starting from `target`,
+// greedily subtracts descending powers of two whenever the candidate still
+// fails, yielding the minimal failing value <= target in deterministic steps.
+export func shrinkU64(target: u64, pred: fn(u64): bool): ShrinkResult {
+    if !pred(target) {
+        return ShrinkResult { value: target, steps: 0 }
+    }
+    let cur = target
+    let steps: usize = 0
+    let delta: u64 = 1 << 63
+    while delta > 0 {
+        if cur >= delta {
+            const cand = cur - delta
+            if pred(cand) {
+                cur = cand
+                steps += 1
+                continue
+            }
+        }
+        delta = delta >> 1
+    }
+    return ShrinkResult { value: cur, steps: steps }
+}
+
+// ------------------------------------------------------------------
+// Property runners
+// ------------------------------------------------------------------
+
+@layout(.c)
+export struct FuzzResult {
+    export passed: bool
+    export iterations: u32
+    export seed: u64
+    export failIter: u32
+    export counterexampleU64: u64
+    export shrunkU64: u64
+    export shrinkSteps: usize
+}
+
+// Property methods return true when the property holds, false on failure.
+export interface PropertyU64 {
+    export in func check(value: u64): bool
+}
+
+export interface PropertyBytes {
+    export in func check(data: u8[]): bool
+}
+
+// Single combined interface used by both runners: one capability-slice
+// dispatch type avoids multiple poly vtables in the same module.
+export interface IAssuranceProperty {
+    export inout func setMode(m: u8)
+    export in func checkU64(value: u64): bool
+    export in func checkBytes(data: u8[]): bool
+}
+
+// Deterministic u64 property runner with automatic binary shrinking of the
+// first failing counterexample. `iterations` in the result is the number of
+// cases actually checked (a failure stops the run early).
+export func runPropertyU64(
+    seed: u64,
+    iterations: u32,
+    in prop: poly<IAssuranceProperty>
+): FuzzResult uses { Alloc.Heap } {
+    let rng = FuzzRng.seeded(seed)
+    let passed = true
+    let checked: u32 = 0
+    let failIter: u32 = 0
+    let counterexample: u64 = 0
+    let shrunk: u64 = 0
+    let shrinkSteps: usize = 0
+    let i: u32 = 0
+    while i < iterations {
+        const v = rng.nextU64()
+        checked = i + 1
+        if !prop.checkU64(v) {
+            passed = false
+            failIter = i
+            counterexample = v
+            break
+        }
+        i += 1
+    }
+    if !passed {
+        let cur = counterexample
+        let delta: u64 = 1 << 63
+        while delta > 0 {
+            if cur >= delta {
+                const cand = cur - delta
+                if !prop.checkU64(cand) {
+                    cur = cand
+                    shrinkSteps += 1
+                    continue
+                }
+            }
+            delta = delta >> 1
+        }
+        shrunk = cur
+    }
+    return FuzzResult {
+        passed: passed,
+        iterations: checked,
+        seed: seed,
+        failIter: failIter,
+        counterexampleU64: counterexample,
+        shrunkU64: shrunk,
+        shrinkSteps: shrinkSteps
+    }
+}
+
+// Fills `out` with exactly `len` deterministic bytes for (seed, tag, len).
+private func generateBytes(
+    seed: u64,
+    tag: u64,
+    len: u64,
+    inout out: List<u8>
+) uses { Alloc.Heap } {
+    let rng = FuzzRng.seeded(mixDigest(seed, tag))
+    out.clear()
+    let i: usize = 0
+    while i < len.toUsize() {
+        out.push(0)
+        i += 1
+    }
+    let view = out.asMutSlice()
+    rng.fillBytes(inout view)
+}
+
+// Variable-length byte-slice property runner with deterministic shrinking of
+// the failing length. `counterexampleU64` / `shrunkU64` report byte lengths.
+export func runPropertyBytes(
+    seed: u64,
+    iterations: u32,
+    maxLen: u32,
+    in prop: poly<IAssuranceProperty>
+): FuzzResult uses { Alloc.Heap } {
+    let bytes = List<u8>.new()
+    let passed = true
+    let checked: u32 = 0
+    let failIter: u32 = 0
+    let counterexample: u64 = 0
+    let shrunk: u64 = 0
+    let shrinkSteps: usize = 0
+    let limit = maxLen.toU64()
+    let i: u32 = 0
+    while i < iterations {
+        let lenRng = FuzzRng.seeded(mixDigest(seed, i.toU64()))
+        const len = lenRng.nextRange(limit + 1)
+        generateBytes(seed, i.toU64(), len, inout bytes)
+        checked = i + 1
+        if !prop.checkBytes(bytes.asSlice()) {
+            passed = false
+            failIter = i
+            counterexample = len
+            break
+        }
+        i += 1
+    }
+    if !passed {
+        let candBytes = List<u8>.new()
+        let cur = counterexample
+        let delta: u64 = 1 << 63
+        while delta > 0 {
+            if cur >= delta {
+                const cand = cur - delta
+                generateBytes(seed, failIter.toU64(), cand, inout candBytes)
+                if !prop.checkBytes(candBytes.asSlice()) {
+                    cur = cand
+                    shrinkSteps += 1
+                    continue
+                }
+            }
+            delta = delta >> 1
+        }
+        shrunk = cur
+    }
+    return FuzzResult {
+        passed: passed,
+        iterations: checked,
+        seed: seed,
+        failIter: failIter,
+        counterexampleU64: counterexample,
+        shrunkU64: shrunk,
+        shrinkSteps: shrinkSteps
+    }
+}
+
+// ------------------------------------------------------------------
+// Micro-benchmark harness
+// ------------------------------------------------------------------
+
+export enum BenchErr: u8 {
+    EmptySamples,
+    ZeroIterations,
+    Overflow
+}
+
+@layout(.c)
+export struct BenchStats {
+    export iterations: u64
+    export totalNs: u64
+    export minNs: u64
+    export maxNs: u64
+    export meanNs: u64
+    export p50Ns: u64
+    export p95Ns: u64
+    export p99Ns: u64
+    export opsPerSec: u64
+}
+
+// Optimization barrier hints: KIR lowers these by name to opaque barriers;
+// the pure fallback bodies keep the seed compiler bootstrap-compatible.
+@inline(.never)
+export pure func blackBoxU64(x: u64): u64 => x
+
+@inline(.never)
+export pure func blackBoxI64(x: i64): i64 => x
+
+// Computes order statistics from raw nanosecond samples. Sorts a scratch
+// copy so the caller's slice is untouched; percentiles use the nearest-rank
+// index `p * (n - 1) / 100`.
+export func computeBenchStats(samplesNs: u64[]): BenchStats ! BenchErr uses { Alloc.Heap } {
+    const n = samplesNs.len.toU64()
+    if n == 0 {
+        throw BenchErr.EmptySamples
+    }
+    let sorted = List<u64>.new()
+    let i: usize = 0
+    while i < samplesNs.len {
+        sorted.push(samplesNs[i])
+        i += 1
+    }
+    i = 1
+    while i < sorted.len() {
+        const key = sorted.get(i) ?? 0
+        let j = i
+        while j > 0 && (sorted.get(j - 1) ?? 0) > key {
+            const _ = sorted.set(j, sorted.get(j - 1) ?? 0)
+            j -= 1
+        }
+        const _ = sorted.set(j, key)
+        i += 1
+    }
+    let total: u64 = 0
+    i = 0
+    while i < sorted.len() {
+        if const next = total +? (sorted.get(i) ?? 0) {
+            total = next
+        } else {
+            throw BenchErr.Overflow
+        }
+        i += 1
+    }
+    const last = n - 1
+    if const p50 = 50.toU64() *? last {
+        if const p95 = 95.toU64() *? last {
+            if const p99 = 99.toU64() *? last {
+                if const rate = 1_000_000_000 *? n {
+                    return BenchStats {
+                        iterations: n,
+                        totalNs: total,
+                        minNs: sorted.get(0) ?? 0,
+                        maxNs: sorted.get(sorted.len() - 1) ?? 0,
+                        meanNs: total / n,
+                        p50Ns: sorted.get((p50 / 100).toUsize()) ?? 0,
+                        p95Ns: sorted.get((p95 / 100).toUsize()) ?? 0,
+                        p99Ns: sorted.get((p99 / 100).toUsize()) ?? 0,
+                        opsPerSec: if total == 0 { 0 } else { rate / total }
+                    }
+                }
+            }
+        }
+    }
+    throw BenchErr.Overflow
+}
+
+// Deterministic simulated benchmark operation.
+export interface BenchOp {
+    export inout func run(): u64
+}
+
+// Zero-syscall micro-benchmark driven by SimClock: each iteration advances
+// virtual time by `(blackBox(work.run()) % 7) + 1` ns, giving bit-identical
+// BenchStats for the same (warmup, iters, work) on every replay.
+export func runBenchDeterministic(
+    warmup: u32,
+    iters: u32,
+    inout clock: SimClock,
+    inout work: poly<BenchOp>
+): BenchStats ! BenchErr uses { Alloc.Heap } {
+    if iters == 0 {
+        throw BenchErr.ZeroIterations
+    }
+    let w: u32 = 0
+    while w < warmup {
+        const v = blackBoxU64(work.run())
+        clock.advanceNs((v % 7) + 1)
+        w += 1
+    }
+    let samples = List<u64>.new()
+    let i: u32 = 0
+    while i < iters {
+        const v = blackBoxU64(work.run())
+        const costNs = (v % 7) + 1
+        clock.advanceNs(costNs)
+        samples.push(costNs)
+        i += 1
+    }
+    return try computeBenchStats(samples.asSlice())
+}
