@@ -1,0 +1,111 @@
+module std.assurance
+
+import std.sim.types { mixDigest, splitMix64 }
+
+// RFC-0012 Assurance Foundation (KOR-1 portable subset):
+//   - Deterministic FuzzRng / generator / shrinker (zero syscalls)
+//   - Property runners with bit-exact seed replay
+//   - Deterministic micro-benchmark stats and SimClock harness
+//
+// Everything in this module is deterministic for a given seed: no OS clock,
+// no OS RNG, no wall time, no ambient state. The same seed and the same
+// property produce bit-identical FuzzResult values on every replay.
+
+// RFC-0017 fail-closed capability realm for assurance code: bounded frame
+// allocation, heap allocation and reclamation only. No Clock, Rand, Fs, Net,
+// Suspend, Blocking or Foreign.
+export realm AssuranceRealm = allow { Alloc.Frame, Alloc.Heap, Reclaim }
+
+// ------------------------------------------------------------------
+// Deterministic fuzz RNG
+// ------------------------------------------------------------------
+
+// SplitMix64-based counter RNG with forkable independent substreams.
+export class FuzzRng {
+    private state: u64
+
+    export static func seeded(seed: u64): FuzzRng => FuzzRng { state: seed }
+
+    export in func stateWord(): u64 => this.state
+
+    export inout func nextU64(): u64 => splitMix64(inout this.state)
+
+    // Uniform in 0..bound (returns 0 for bound == 0).
+    export inout func nextRange(bound: u64): u64 {
+        if bound == 0 {
+            return 0
+        }
+        return this.nextU64() % bound
+    }
+
+    // Uniform in lo..=hi (inclusive); returns lo when hi <= lo.
+    export inout func nextI64Range(lo: i64, hi: i64): i64 {
+        if hi <= lo {
+            return lo
+        }
+        const span = hi.toU64() - lo.toU64()
+        return lo + this.nextRange(span).toI64()
+    }
+
+    export inout func nextBool(): bool => (this.nextU64() & 1) != 0
+
+    // Fills `dst` little-endian from consecutive deterministic words.
+    export inout func fillBytes(inout dst: u8[]) {
+        let i: usize = 0
+        while i + 8 <= dst.len {
+            const word = this.nextU64()
+            let j: usize = 0
+            while j < 8 {
+                dst[i + j] = (word >> (j.toU64() * 8)).toU8()
+                j += 1
+            }
+            i += 8
+        }
+        if i < dst.len {
+            const tail = this.nextU64()
+            let j: usize = 0
+            while i < dst.len {
+                dst[i] = (tail >> (j.toU64() * 8)).toU8()
+                i += 1
+                j += 1
+            }
+        }
+    }
+
+    // Independent deterministic substream tagged by `tag`.
+    export in func fork(tag: u64): FuzzRng =>
+    FuzzRng.seeded(mixDigest(this.state, tag))
+}
+
+// ------------------------------------------------------------------
+// Deterministic delta/binary shrinking
+// ------------------------------------------------------------------
+
+export struct ShrinkResult {
+    export value: u64
+    export steps: usize
+}
+
+// `pred` returns true for a failing counterexample. Starting from `target`,
+// greedily subtracts descending powers of two whenever the candidate still
+// fails, yielding the minimal failing value <= target in deterministic steps.
+export func shrinkU64(target: u64, pred: fn(u64): bool): ShrinkResult {
+    if !pred(target) {
+        return ShrinkResult { value: target, steps: 0 }
+    }
+    let cur = target
+    let steps: usize = 0
+    let delta: u64 = 1 << 63
+    while delta > 0 {
+        if cur >= delta {
+            const cand = cur - delta
+            if pred(cand) {
+                cur = cand
+                steps += 1
+                continue
+            }
+        }
+        delta = delta >> 1
+    }
+    return ShrinkResult { value: cur, steps: steps }
+}
