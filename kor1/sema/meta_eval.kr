@@ -63,13 +63,19 @@ import sema.scan {
 }
 import sema.meta_builder {
     metaBuilderAddField,
+    metaBuilderAssertBudget,
     metaBuilderCount,
     metaBuilderCreate,
     metaBuilderFieldNameAt,
     metaBuilderFieldTypeAt,
     metaBuilderFinish,
     metaBuilderHasField,
+    metaBuilderLayoutNumber,
     metaBuilderNameAt,
+    metaBuilderOptimizePadding,
+    metaBuilderPreview,
+    metaBuilderSetErr,
+    metaBuilderSetRepr,
     metaSliceComma,
     metaSliceNew
 }
@@ -826,8 +832,10 @@ func evalMetaBuilderMethod(
     let ap = argsFrom
     let arg0: i64 = 0
     let arg1: i64 = 0
+    let arg0Kind: u8 = st.lastKind
     if ap < argsTo {
         arg0 = evalMetaLogicalOr(inout prog, src, toks, inout ap, comma, modSyms, modStarts, modEnds, inout visiting, inout st, inout hook)
+        arg0Kind = st.lastKind
     }
     if comma < argsTo {
         ap = comma + 1
@@ -846,14 +854,12 @@ func evalMetaBuilderMethod(
         return metaBuilderCount(prog, handle).toI64()
     }
     if strEq(member, "hasField") {
-        if st.lastKind != META_KIND_STR {
+        if arg0Kind != META_KIND_STR {
             st.evalErr = true
             return 0
         }
-        const lastStr = st.lastKind
         st.lastKind = META_KIND_INT
         st.boolResult = true
-        const _ = lastStr
         return if metaBuilderHasField(prog, handle, arg0) {
             1
         } else {
@@ -874,14 +880,45 @@ func evalMetaBuilderMethod(
     }
     if strEq(member, "addField") {
         if !metaBuilderAddField(inout prog, handle, arg0, arg1) {
-            st.evalErr = true
+            metaBuilderSetErr(inout prog, inout st, "TypeBuilder exceeds 1024 fields")
         }
         st.lastKind = META_KIND_INT
         return 0
     }
-    if strEq(member, "finish") {
+    if strEq(member, "setRepr") {
+        if !metaBuilderSetRepr(inout prog, handle, arg0, arg0Kind) {
+            metaBuilderSetErr(inout prog, inout st, "unknown TypeBuilder repr")
+        }
         st.lastKind = META_KIND_INT
-        return metaBuilderFinish(inout prog, handle, prog.evalModIdx)
+        return 0
+    }
+    if strEq(member, "previewLayout") {
+        st.lastKind = 3 // META_KIND_SLICE
+        return metaBuilderPreview(inout prog, handle)
+    }
+    if strEq(member, "layoutSize") || strEq(member, "layoutAlign") || strEq(member, "layoutPadding") {
+        st.lastKind = META_KIND_INT
+        return metaBuilderLayoutNumber(inout prog, handle, if strEq(member, "layoutSize") {
+                0
+            } else if strEq(member, "layoutAlign") {
+                1
+            } else {
+                2
+            })
+    }
+    if strEq(member, "optimizePadding") {
+        const ok = metaBuilderOptimizePadding(inout prog, handle, inout st)
+        st.lastKind = META_KIND_INT
+        return if ok { 1 } else { 0 }
+    }
+    if strEq(member, "assertMaxSize") || strEq(member, "assertMaxPadding") {
+        const ok = metaBuilderAssertBudget(inout prog, handle, arg0, strEq(member, "assertMaxPadding"), inout st)
+        st.lastKind = META_KIND_INT
+        return if ok { 1 } else { 0 }
+    }
+    if strEq(member, "finish") || strEq(member, "build") {
+        st.lastKind = META_KIND_INT
+        return metaBuilderFinish(inout prog, handle, prog.evalModIdx, inout st)
     }
     st.ok = false
     return 0
@@ -1455,7 +1492,47 @@ func evalMetaPrimary(
                             return 0
                         }
                         st.lastKind = META_KIND_BUILDER
-                        return metaBuilderCreate(inout prog, nameVal)
+                        return metaBuilderCreate(inout prog, nameVal, 0)
+                    }
+                }
+            }
+        }
+        // RFC-0008 TypeBuilder.begin("Name", repr) / TypeBuilder.create("Name").
+        if strEq(name, "TypeBuilder") {
+            const dot = nextSig(toks, pos + 1)
+            if dot < stop && tokIs(src, toks, dot, ".") {
+                const seg = nextSig(toks, dot + 1)
+                if seg < stop && (toks[seg].kind == .Ident || toks[seg].kind == .Keyword)
+                && (strEq(tokText(src, toks[seg]), "begin") || strEq(tokText(src, toks[seg]), "create")) {
+                    const lp = nextSig(toks, seg + 1)
+                    if lp < stop && tokIs(src, toks, lp, "(") {
+                        const cp = matchDelim(src, toks, lp, stop, "(", ")")
+                        const comma = metaSliceComma(src, toks, lp + 1, cp)
+                        let ap = lp + 1
+                        const nameVal = evalMetaLogicalOr(inout prog, src, toks, inout ap, comma, modSyms, modStarts, modEnds, inout visiting, inout st, inout hook)
+                        const nameKind = st.lastKind
+                        let reprVal: i64 = 0
+                        let reprKind: u8 = META_KIND_STR
+                        const hasRepr = comma < cp && nameKind == META_KIND_STR && !metaStopped(st)
+                        if hasRepr {
+                            ap = comma + 1
+                            reprVal = evalMetaLogicalOr(inout prog, src, toks, inout ap, cp, modSyms, modStarts, modEnds, inout visiting, inout st, inout hook)
+                            reprKind = st.lastKind
+                        }
+                        pos = cp + 1
+                        if metaStopped(st) || nameKind != META_KIND_STR {
+                            st.ok = false
+                            return 0
+                        }
+                        st.lastKind = META_KIND_BUILDER
+                        if hasRepr {
+                            const h = metaBuilderCreate(inout prog, nameVal, 0)
+                            if !metaBuilderSetRepr(inout prog, h, reprVal, reprKind) {
+                                metaBuilderSetErr(inout prog, inout st, "unknown TypeBuilder repr")
+                            }
+                            return h
+                        }
+                        return metaBuilderCreate(inout prog, nameVal, 0)
                     }
                 }
             }
@@ -1555,7 +1632,15 @@ func evalMetaPrimary(
         if dot < stop && tokIs(src, toks, dot, ".") {
             const seg = nextSig(toks, dot + 1)
             if seg < stop && (toks[seg].kind == .Ident || toks[seg].kind == .Keyword) {
-                const dv = metaVariantOf(tokText(src, toks[seg]))
+                const memberText = tokText(src, toks[seg])
+                if strEq(name, "Repr") || strEq(name, "TypeBuilderRepr") {
+                    if strEq(memberText, "Kor") || strEq(memberText, "C") || strEq(memberText, "Packed") || strEq(memberText, "GpuStd140") || strEq(memberText, "GpuStd430") {
+                        pos = seg + 1
+                        st.lastKind = META_KIND_STR
+                        return metaInternStr(inout prog, memberText)
+                    }
+                }
+                const dv = metaVariantOf(memberText)
                 if dv.found {
                     pos = seg + 1
                     st.lastKind = META_KIND_INT
