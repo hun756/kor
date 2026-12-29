@@ -1,0 +1,202 @@
+// #expect_result(42)
+module conformance.flagship_end_to_end_ok
+
+import core.time {
+    SimClock,
+    dur,
+    iso
+}
+import std.time {
+    Duration,
+    TimerWheel,
+    CancelToken,
+    TimeoutOutcome,
+    sleepFor,
+    withTimeout
+}
+import std.list { List }
+import sys.sync { CancelErr }
+import std.slot_map { SlotMap }
+import std.flat_map { newU64 }
+
+// ------------------------------------------------------------------
+// RFC-0017 capability realms, leases and sinks
+// ------------------------------------------------------------------
+
+export realm PipelineRealm = allow { Alloc.Frame, Alloc.Heap, Reclaim, Atomic }
+export realm SinkRealm = allow { Alloc.Frame }
+
+export interface TelemetrySink {
+    export inout func emit(value: i32): i32
+}
+
+export struct ConsoleLikeSink {
+    export acc: i32
+
+    export inout func emit(value: i32): i32 {
+        this.acc += value
+        return this.acc
+    }
+}
+
+export struct MemoryLikeSink {
+    export acc: i32
+    export factor: i32
+
+    export inout func emit(value: i32): i32 {
+        this.acc += value * this.factor
+        return this.acc
+    }
+}
+
+// T.{m} static capability slice and dyn T.{...} heterogeneous sink dispatch.
+func emitViaSlice(inout sink: TelemetrySink.{emit}, value: i32): i32 =>
+sink.emit(value)
+
+func emitViaDyn(inout sink: dyn TelemetrySink.{emit}, value: i32): i32 =>
+sink.emit(value)
+
+class LeaseCell {
+    private value: i32
+
+    static func new(v: i32): LeaseCell => LeaseCell { value: v }
+
+    inout func lock(): yield inout i32 held { realm SinkRealm } uses { Atomic } {
+        yield inout this.value
+    }
+
+    in func borrowValue(): i32 => this.value
+}
+
+func runAtomicTick(op: fn(): i32 realm PipelineRealm): i32 uses { Alloc.Frame } => op()
+
+func pureTick(): i32 uses { Alloc.Frame } => 7
+
+// ------------------------------------------------------------------
+// RFC-0016 opaque id (@reject) and linear receipt
+// ------------------------------------------------------------------
+
+@layout(.c)
+export struct TelemetryId {
+    export bits: u64
+}
+
+@reject("TelemetryId cannot be added; combine checked numeric fields instead")
+export pure func (in a: TelemetryId) + (in b: TelemetryId): TelemetryId
+
+linear class CommitReceipt {
+    private committed: i32
+
+    static func of(value: i32): CommitReceipt => CommitReceipt { committed: value }
+
+    move func commit(): i32 {
+        const value = this.committed
+        consume(move this)
+        return value
+    }
+}
+
+func stepCounter(counter: i64): i64 => if counter > 0 { counter - 1 } else { 0 }
+
+// ------------------------------------------------------------------
+// Section 1: time literals, SimClock, TimerWheel, cancellation
+// ------------------------------------------------------------------
+
+func checkTimeAndCancel(): i32 uses { Alloc.Heap } {
+    const span = dur"1s500ms"
+    if span.asMillis() != 1_500 {
+        return 1
+    }
+    const stamp = iso"2024-02-29T12:34:56Z"
+    if stamp.unixSeconds() != 1_709_210_096 {
+        return 2
+    }
+    let clock = SimClock.new()
+    let wheel = TimerWheel.new()
+    let tok = CancelToken.new()
+    const a = wheel.scheduleAt(100, 10)
+    const b = wheel.scheduleAt(50, 1)
+    if !wheel.cancel(a) || wheel.cancel(a) {
+        return 3
+    }
+    sleepFor(inout clock, inout wheel, Duration.fromNanos(50), inout tok) catch (e) => switch e {
+        CancelErr.Cancelled => return 4
+    }
+    if clock.simNowNs() != 50 || wheel.activeCount() != 0 {
+        return 5
+    }
+    const _ = b
+    const c = wheel.scheduleAt(100, 11)
+    let fired = List<u64>.new()
+    const count = wheel.advanceTo(100, inout fired)
+    if count != 1 || wheel.activeCount() != 0 {
+        return 6
+    }
+    if const tag = fired.get(0) {
+        if tag != 11 {
+            return 7
+        }
+    } else {
+        return 7
+    }
+    const _ = c
+
+    let counter: i64 = 2
+    const outcome = withTimeout(
+        inout clock,
+        inout wheel,
+        Duration.fromNanos(100),
+        inout tok,
+        10,
+        inout counter,
+        stepCounter
+    )
+    if outcome != TimeoutOutcome.Completed || counter != 0 || wheel.activeCount() != 0 {
+        return 8
+    }
+    return 0
+}
+
+// ------------------------------------------------------------------
+// Section 2: capability slices, dyn sinks, hold/release, linear receipt
+// ------------------------------------------------------------------
+
+func checkCapabilities(): i32 uses { Alloc.Frame, Atomic } {
+    let s1 = ConsoleLikeSink { acc: 0 }
+    let s2 = MemoryLikeSink { acc: 0, factor: 3 }
+    const r1 = emitViaDyn(inout s1, 20)
+    const r2 = emitViaDyn(inout s2, 7)
+    const r3 = emitViaSlice(inout s1, 2)
+    if r1 != 20 || r2 != 21 || r3 != 22 {
+        return 1
+    }
+    let cell = LeaseCell.new(35)
+    cell.lock() += runAtomicTick(pureTick)
+    if cell.borrowValue() != 42 {
+        return 2
+    }
+    const id = TelemetryId { bits: 100 }
+    if const sum = id.bits +? 7 {
+        if sum != 107 {
+            return 3
+        }
+    } else {
+        return 4
+    }
+    if const diff = id.bits -? 200 {
+        return 5
+    }
+    let receipt = CommitReceipt.of(42)
+    const committed = (move receipt).commit()
+    return if committed == 42 { 0 } else { 6 }
+}
+
+export func main(): i32 uses { Alloc.Heap, Alloc.Frame, Atomic } {
+    if checkTimeAndCancel() != 0 {
+        return 1
+    }
+    if checkCapabilities() != 0 {
+        return 2
+    }
+    return 42
+}
