@@ -532,10 +532,14 @@ fn no_sys_rt_backdoor_zero_untrusted_rt_extern_and_modular_effects() {
             "sys.rt must no longer declare {removed}"
         );
     }
-    let blake3_src = std::fs::read_to_string(root.join("kor1/std/hash/blake3.kr")).unwrap();
+    let blake3_src = std::fs::read_to_string(root.join("kor1/std/hash/blake3.kr"))
+        .unwrap()
+        .replace("\r\n", "\n");
     assert!(
-        blake3_src.contains("export pure func blake3Digest(data: u8[], inout out: u8[]) forbids { Blocking, Unbounded, Foreign }"),
-        "blake3Digest must be pure KOR with the realtime forbids clause"
+        blake3_src.contains("export realm Blake3Realm = allow {}")
+            && blake3_src
+                .contains("realm Blake3Realm\npure func blake3Digest(data: u8[], inout out: u8[])"),
+        "blake3Digest must be pure KOR under fail-closed Blake3Realm"
     );
     assert!(
         blake3_src.contains("BLAKE3_DIGEST_LEN"),
