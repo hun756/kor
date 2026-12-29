@@ -1,5 +1,6 @@
 module std.assurance
 
+import std.list { List }
 import std.sim.types { mixDigest, splitMix64 }
 
 // RFC-0012 Assurance Foundation (KOR-1 portable subset):
@@ -108,4 +109,166 @@ export func shrinkU64(target: u64, pred: fn(u64): bool): ShrinkResult {
         delta = delta >> 1
     }
     return ShrinkResult { value: cur, steps: steps }
+}
+
+// ------------------------------------------------------------------
+// Property runners
+// ------------------------------------------------------------------
+
+@layout(.c)
+export struct FuzzResult {
+    export passed: bool
+    export iterations: u32
+    export seed: u64
+    export failIter: u32
+    export counterexampleU64: u64
+    export shrunkU64: u64
+    export shrinkSteps: usize
+}
+
+// Property methods return true when the property holds, false on failure.
+export interface PropertyU64 {
+    export in func check(value: u64): bool
+}
+
+export interface PropertyBytes {
+    export in func check(data: u8[]): bool
+}
+
+// Single combined interface used by both runners: one capability-slice
+// dispatch type avoids multiple poly vtables in the same module.
+export interface IAssuranceProperty {
+    export in func checkU64(value: u64): bool
+    export in func checkBytes(data: u8[]): bool
+}
+
+// Deterministic u64 property runner with automatic binary shrinking of the
+// first failing counterexample. `iterations` in the result is the number of
+// cases actually checked (a failure stops the run early).
+export func runPropertyU64(
+    seed: u64,
+    iterations: u32,
+    in prop: poly<IAssuranceProperty>
+): FuzzResult uses { Alloc.Heap } {
+    let rng = FuzzRng.seeded(seed)
+    let passed = true
+    let checked: u32 = 0
+    let failIter: u32 = 0
+    let counterexample: u64 = 0
+    let shrunk: u64 = 0
+    let shrinkSteps: usize = 0
+    let i: u32 = 0
+    while i < iterations {
+        const v = rng.nextU64()
+        checked = i + 1
+        if !prop.checkU64(v) {
+            passed = false
+            failIter = i
+            counterexample = v
+            break
+        }
+        i += 1
+    }
+    if !passed {
+        let cur = counterexample
+        let delta: u64 = 1 << 63
+        while delta > 0 {
+            if cur >= delta {
+                const cand = cur - delta
+                if !prop.checkU64(cand) {
+                    cur = cand
+                    shrinkSteps += 1
+                    continue
+                }
+            }
+            delta = delta >> 1
+        }
+        shrunk = cur
+    }
+    return FuzzResult {
+        passed: passed,
+        iterations: checked,
+        seed: seed,
+        failIter: failIter,
+        counterexampleU64: counterexample,
+        shrunkU64: shrunk,
+        shrinkSteps: shrinkSteps
+    }
+}
+
+// Fills `out` with exactly `len` deterministic bytes for (seed, tag, len).
+private func generateBytes(
+    seed: u64,
+    tag: u64,
+    len: u64,
+    inout out: List<u8>
+) uses { Alloc.Heap } {
+    let rng = FuzzRng.seeded(mixDigest(seed, tag))
+    out.clear()
+    let i: usize = 0
+    while i < len.toUsize() {
+        out.push(0)
+        i += 1
+    }
+    let view = out.asMutSlice()
+    rng.fillBytes(inout view)
+}
+
+// Variable-length byte-slice property runner with deterministic shrinking of
+// the failing length. `counterexampleU64` / `shrunkU64` report byte lengths.
+export func runPropertyBytes(
+    seed: u64,
+    iterations: u32,
+    maxLen: u32,
+    in prop: poly<IAssuranceProperty>
+): FuzzResult uses { Alloc.Heap } {
+    let bytes = List<u8>.new()
+    let passed = true
+    let checked: u32 = 0
+    let failIter: u32 = 0
+    let counterexample: u64 = 0
+    let shrunk: u64 = 0
+    let shrinkSteps: usize = 0
+    let limit = maxLen.toU64()
+    let i: u32 = 0
+    while i < iterations {
+        let lenRng = FuzzRng.seeded(mixDigest(seed, i.toU64()))
+        const len = lenRng.nextRange(limit + 1)
+        generateBytes(seed, i.toU64(), len, inout bytes)
+        checked = i + 1
+        if !prop.checkBytes(bytes.asSlice()) {
+            passed = false
+            failIter = i
+            counterexample = len
+            break
+        }
+        i += 1
+    }
+    if !passed {
+        let candBytes = List<u8>.new()
+        let cur = counterexample
+        let delta: u64 = 1 << 63
+        while delta > 0 {
+            if cur >= delta {
+                const cand = cur - delta
+                generateBytes(seed, failIter.toU64(), cand, inout candBytes)
+                if !prop.checkBytes(candBytes.asSlice()) {
+                    cur = cand
+                    shrinkSteps += 1
+                    continue
+                }
+            }
+            delta = delta >> 1
+        }
+        shrunk = cur
+    }
+    return FuzzResult {
+        passed: passed,
+        iterations: checked,
+        seed: seed,
+        failIter: failIter,
+        counterexampleU64: counterexample,
+        shrunkU64: shrunk,
+        shrinkSteps: shrinkSteps
+    }
 }
