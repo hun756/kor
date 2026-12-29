@@ -19,6 +19,10 @@ import sys.sync { CancelErr }
 import std.slot_map { SlotMap }
 import std.flat_map { newU64 }
 import std.frozen_map { FrozenMap }
+import std.compute { GridConfig, ComputeBuffer, ComputeKernel, LaunchId, dispatch1D }
+import std.assurance { BenchErr }
+import flagship_assurance { runFlagshipAssurance }
+import sys.simd { Simd }
 
 // ------------------------------------------------------------------
 // RFC-0017 capability realms, leases and sinks
@@ -246,6 +250,47 @@ func checkCollections(): i32 uses { Alloc.Heap } {
     return 0
 }
 
+// ------------------------------------------------------------------
+// Section 4: compute kernel + Simd<f32, 4> deterministic dispatch
+// ------------------------------------------------------------------
+
+export class FlagshipKernel {
+    export src: ComputeBuffer<f32>
+    export dst: ComputeBuffer<f32>
+    export alpha: f32
+
+    export inout func run(id: LaunchId) {
+        const offset = id.globalIndex.toUsize() * 4
+        const s = this.src.asSlice()
+        let d = this.dst.asMutSlice()
+        const v = Simd<f32, 4>.load(s, offset)
+        const r = v * Simd<f32, 4>.splat(this.alpha)
+        r.store(inout d, offset)
+    }
+}
+
+func checkCompute(): i32 uses { Alloc.Heap } {
+    let srcRaw: f32[] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    let dstRaw: f32[] = [0.0; 8]
+    let src = ComputeBuffer<f32>.new(srcRaw)
+    let dst = ComputeBuffer<f32>.new(dstRaw)
+    let kernel = FlagshipKernel { src: src, dst: dst, alpha: 2.0 }
+    const cfg = GridConfig.d1(2, 2)
+    const _ = cfg
+    const ran = dispatch1D(2, 2, inout kernel) catch (_) => return 1
+    if ran != 2 {
+        return 2
+    }
+    let i: usize = 0
+    while i < 8 {
+        if dstRaw[i] != 2.0 * srcRaw[i] {
+            return 3
+        }
+        i += 1
+    }
+    return 0
+}
+
 export func main(): i32 uses { Alloc.Heap, Alloc.Frame, Atomic } {
     if checkTimeAndCancel() != 0 {
         return 1
@@ -255,6 +300,21 @@ export func main(): i32 uses { Alloc.Heap, Alloc.Frame, Atomic } {
     }
     if checkCollections() != 0 {
         return 3
+    }
+    if checkCompute() != 0 {
+        return 4
+    }
+    let code: i32 = 0
+    const ares = runFlagshipAssurance() catch (e) => switch e {
+        BenchErr.EmptySamples => { code = 101 }
+        BenchErr.ZeroIterations => { code = 102 }
+        BenchErr.Overflow => { code = 103 }
+    }
+    if code != 0 {
+        return code
+    }
+    if ares != 0 {
+        return 5
     }
     return 42
 }
