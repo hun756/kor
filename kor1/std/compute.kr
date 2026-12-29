@@ -1,0 +1,336 @@
+module std.compute
+
+// RFC-0009 Compute Kernel Foundation (KOR-1 portable subset):
+//   - Grid/workgroup descriptors and canonical LaunchId coordinates
+//   - Bounds-checked ComputeBuffer<T> over an ordinary slice
+//   - Fail-closed ComputeRealm allow-list for kernel bodies
+//   - Deterministic CPU fallback executor (later commit)
+//
+// All descriptors are plain value structs with checked arithmetic; no
+// syscalls, no clock dependence, no hidden global state. The same grid and
+// launch order replays bit-identically on every target.
+
+// ------------------------------------------------------------------
+// Error algebra
+// ------------------------------------------------------------------
+
+export enum ComputeErr: u8 {
+    Overflow,
+    ZeroDim,
+    OutOfBounds,
+    InvalidWorkgroup,
+    AlignmentError
+}
+
+// RFC-0017 fail-closed capability realm for kernel bodies: atomics only.
+// No Alloc.Heap, Fs, Net, Clock, Rand, Suspend, Blocking or Foreign.
+export realm ComputeRealm = allow { Atomic }
+
+meta const MAX_WORKGROUP_THREADS: u64 = 1024
+meta const U32_MAX: u64 = 0xFFFFFFFF
+
+// ------------------------------------------------------------------
+// Grid / workgroup descriptors
+// ------------------------------------------------------------------
+
+@layout(.c)
+export struct ComputeDim3 {
+    export x: u32
+    export y: u32
+    export z: u32
+
+    @inline(.always) export pure static func of(x: u32, y: u32, z: u32): ComputeDim3 =>
+    ComputeDim3 { x: x, y: y, z: z }
+
+    @inline(.always) export pure static func d1(x: u32): ComputeDim3 =>
+    ComputeDim3 { x: x, y: 1, z: 1 }
+
+    @inline(.always) export pure static func d2(x: u32, y: u32): ComputeDim3 =>
+    ComputeDim3 { x: x, y: y, z: 1 }
+
+    // Zero-based coordinate constructors for blockId / threadId.
+    @inline(.always) export pure static func coord(x: u32, y: u32, z: u32): ComputeDim3 =>
+    ComputeDim3 { x: x, y: y, z: z }
+
+    @inline(.always) export pure static func coord1(x: u32): ComputeDim3 =>
+    ComputeDim3 { x: x, y: 0, z: 0 }
+
+    @inline(.always) export pure func isZero(): bool =>
+    this.x == 0 || this.y == 0 || this.z == 0
+
+    // Checked x * y * z in u64; null on zero dimension or overflow.
+    @inline(.always) export pure func elemCount(): u64? {
+        if this.isZero() {
+            return null
+        }
+        if const xy = this.x.toU64() *? this.y.toU64() {
+            if const xyz = xy *? this.z.toU64() {
+                return xyz
+            }
+        }
+        return null
+    }
+}
+
+@layout(.c)
+export struct GridConfig {
+    export grid: ComputeDim3
+    export block: ComputeDim3
+
+    @inline(.always) export pure static func new(grid: ComputeDim3, block: ComputeDim3): GridConfig =>
+    GridConfig { grid: grid, block: block }
+
+    @inline(.always) export pure static func d1(count: u32, blockSize: u32): GridConfig =>
+    GridConfig { grid: ComputeDim3.d1(count), block: ComputeDim3.d1(blockSize) }
+
+    // Validates both dimensions, the workgroup size bound, and total threads.
+    export pure func validate(): void ! ComputeErr {
+        if this.grid.isZero() || this.block.isZero() {
+            throw ComputeErr.ZeroDim
+        }
+        if const blocks = this.grid.elemCount() {
+            if const locals = this.block.elemCount() {
+                if locals > MAX_WORKGROUP_THREADS {
+                    throw ComputeErr.InvalidWorkgroup
+                }
+                if const _total = blocks *? locals {
+                    return
+                }
+            }
+        }
+        throw ComputeErr.Overflow
+    }
+
+    @inline(.always) export pure func blockCount(): u64?=> this.grid.elemCount()
+
+    @inline(.always) export pure func blockThreads(): u64?=> this.block.elemCount()
+
+    export pure func totalThreads(): u64? {
+        if const blocks = this.grid.elemCount() {
+            if const locals = this.block.elemCount() {
+                return blocks *? locals
+            }
+        }
+        return null
+    }
+}
+
+// Canonical coordinate tuple for one launch: blockId indexes the grid,
+// threadId indexes within the block, globalId = blockId * block + threadId,
+// localIndex/globalIndex are row-major linear indices (x fastest).
+@layout(.c)
+export struct LaunchId {
+    export blockId: ComputeDim3
+    export threadId: ComputeDim3
+    export globalId: ComputeDim3
+    export localIndex: u64
+    export globalIndex: u64
+
+    export pure static func of(
+        config: GridConfig,
+        blockId: ComputeDim3,
+        threadId: ComputeDim3
+    ): LaunchId ! ComputeErr {
+        try config.validate()
+        const gx = config.grid.x.toU64()
+        const gy = config.grid.y.toU64()
+        const gz = config.grid.z.toU64()
+        const bx = config.block.x.toU64()
+        const by = config.block.y.toU64()
+        const bz = config.block.z.toU64()
+        if blockId.x.toU64() >= gx || blockId.y.toU64() >= gy || blockId.z.toU64() >= gz {
+            throw ComputeErr.OutOfBounds
+        }
+        if threadId.x.toU64() >= bx || threadId.y.toU64() >= by || threadId.z.toU64() >= bz {
+            throw ComputeErr.OutOfBounds
+        }
+        const globalX = blockId.x.toU64() * bx + threadId.x.toU64()
+        const globalY = blockId.y.toU64() * by + threadId.y.toU64()
+        const globalZ = blockId.z.toU64() * bz + threadId.z.toU64()
+        if globalX > U32_MAX || globalY > U32_MAX || globalZ > U32_MAX {
+            throw ComputeErr.Overflow
+        }
+        const localIndex = threadId.z.toU64() * (bx * by) + threadId.y.toU64() * bx + threadId.x.toU64()
+        const blockLinear = blockId.z.toU64() * (gx * gy) + blockId.y.toU64() * gx + blockId.x.toU64()
+        const blockThreads = bx * by * bz
+        const globalIndex = blockLinear * blockThreads + localIndex
+        return LaunchId {
+            blockId: blockId,
+            threadId: threadId,
+            globalId: ComputeDim3 { x: globalX.toU32(), y: globalY.toU32(), z: globalZ.toU32() },
+            localIndex: localIndex,
+            globalIndex: globalIndex
+        }
+    }
+}
+
+// ------------------------------------------------------------------
+// Bounds-checked buffer view
+// ------------------------------------------------------------------
+
+export class ComputeBuffer<T> {
+    private data: T[]
+
+    @inline(.always) export static func new(s: T[]): ComputeBuffer<T> =>
+    ComputeBuffer<T> { data: s }
+
+    @inline(.always) export in func len(): usize => this.data.len
+
+    @inline(.always) export in func asSlice(): T[] => this.data
+
+    @inline(.always) export inout func asMutSlice(): T[] => this.data
+
+    export in func get(index: u64): T ! ComputeErr {
+        if index >= this.data.len.toU64() {
+            throw ComputeErr.OutOfBounds
+        }
+        return raw { ptrRead(ptrAdd(this.data.ptr, index.toUsize())) }
+    }
+
+    export inout func set(index: u64, value: T): void ! ComputeErr {
+        if index >= this.data.len.toU64() {
+            throw ComputeErr.OutOfBounds
+        }
+        raw { ptrWrite(ptrAdd(this.data.ptr, index.toUsize()), value) }
+    }
+
+    // Bounds-checked subview, with optional element-stride alignment check.
+    export in func subview(start: u64, count: u64, align: u64 = 1): ComputeBuffer<T> ! ComputeErr {
+        try checkAlignment(start, align)
+        if const end = start +? count {
+            if end <= this.data.len.toU64() {
+                const ptr = raw { ptrAdd(this.data.ptr, start.toUsize()) }
+                const slice: T[] = raw { ptrSlice<T>(ptr, count.toUsize()) }
+                return ComputeBuffer<T> { data: slice }
+            }
+        }
+        throw ComputeErr.OutOfBounds
+    }
+}
+
+// Portable alignment validation: power-of-two alignment and aligned offset.
+export pure func checkAlignment(offset: u64, align: u64): void ! ComputeErr {
+    if align == 0 || (align & (align - 1)) != 0 {
+        throw ComputeErr.AlignmentError
+    }
+    if offset % align != 0 {
+        throw ComputeErr.AlignmentError
+    }
+}
+
+// ------------------------------------------------------------------
+// Kernel interface
+// ------------------------------------------------------------------
+
+export interface ComputeKernel {
+    export inout func run(id: LaunchId)
+}
+
+// ------------------------------------------------------------------
+// Deterministic CPU fallback executor
+// ------------------------------------------------------------------
+// Every (block, thread) pair is visited in canonical row-major order:
+// blockId (z, y, x) outer, threadId (z, y, x) inner, x fastest. No OS
+// clock, thread pool, RNG or allocation is used by the executor itself,
+// so repeated dispatches of the same grid produce bit-identical traces.
+
+// Grid of `ceil(count / blockSize)` blocks, each with `blockSize` threads.
+export pure func gridFor1D(count: u32, blockSize: u32): GridConfig ! ComputeErr {
+    if count == 0 || blockSize == 0 {
+        throw ComputeErr.ZeroDim
+    }
+    if blockSize.toU64() > MAX_WORKGROUP_THREADS {
+        throw ComputeErr.InvalidWorkgroup
+    }
+    const blocks = (count.toU64() + blockSize.toU64() - 1) / blockSize.toU64()
+    if blocks > U32_MAX {
+        throw ComputeErr.Overflow
+    }
+    return GridConfig.d1(blocks.toU32(), blockSize)
+}
+
+export func dispatchCpu(
+    config: GridConfig,
+    inout kernel: poly<ComputeKernel, inline: 160>
+): usize ! ComputeErr uses { Alloc.Heap } {
+    try config.validate()
+    const totalOpt = config.totalThreads()
+    if totalOpt == null {
+        throw ComputeErr.Overflow
+    }
+    const gx = config.grid.x.toU64()
+    const gy = config.grid.y.toU64()
+    const gz = config.grid.z.toU64()
+    const bx = config.block.x.toU64()
+    const by = config.block.y.toU64()
+    const bz = config.block.z.toU64()
+    let bzIdx: u64 = 0
+    while bzIdx < gz {
+        let byIdx: u64 = 0
+        while byIdx < gy {
+            let bxIdx: u64 = 0
+            while bxIdx < gx {
+                const blockId = ComputeDim3.coord(bxIdx.toU32(), byIdx.toU32(), bzIdx.toU32())
+                let tzIdx: u64 = 0
+                while tzIdx < bz {
+                    let tyIdx: u64 = 0
+                    while tyIdx < by {
+                        let txIdx: u64 = 0
+                        while txIdx < bx {
+                            const threadId = ComputeDim3.coord(txIdx.toU32(), tyIdx.toU32(), tzIdx.toU32())
+                            const id = try LaunchId.of(config, blockId, threadId)
+                            kernel.run(id)
+                            txIdx += 1
+                        }
+                        tyIdx += 1
+                    }
+                    tzIdx += 1
+                }
+                bxIdx += 1
+            }
+            byIdx += 1
+        }
+        bzIdx += 1
+    }
+    return (totalOpt ?? 0).toUsize()
+}
+
+export func dispatchCpu1D(
+    count: u32,
+    blockSize: u32,
+    inout kernel: poly<ComputeKernel, inline: 160>
+): usize ! ComputeErr uses { Alloc.Heap } {
+    const config = try gridFor1D(count, blockSize)
+    return try dispatchCpu(config, inout kernel)
+}
+
+// Tiled 1D dispatch with clean tail handling: grid covers ceil(count /
+// blockSize) blocks, but threads whose globalId.x >= count are never run,
+// so kernels receive only in-range indices without per-thread bounds guards.
+export func dispatch1D(
+    count: u32,
+    blockSize: u32,
+    inout kernel: poly<ComputeKernel, inline: 160>
+): usize ! ComputeErr uses { Alloc.Heap } {
+    const config = try gridFor1D(count, blockSize)
+    try config.validate()
+    const limit = count.toU64()
+    const gx = config.grid.x.toU64()
+    const bx = config.block.x.toU64()
+    let bxIdx: u64 = 0
+    while bxIdx < gx {
+        let txIdx: u64 = 0
+        while txIdx < bx {
+            const globalX = bxIdx * bx + txIdx
+            if globalX < limit {
+                const blockId = ComputeDim3.coord1(bxIdx.toU32())
+                const threadId = ComputeDim3.coord1(txIdx.toU32())
+                const id = try LaunchId.of(config, blockId, threadId)
+                kernel.run(id)
+            }
+            txIdx += 1
+        }
+        bxIdx += 1
+    }
+    return limit.toUsize()
+}
