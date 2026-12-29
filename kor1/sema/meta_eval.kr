@@ -50,6 +50,7 @@ import sema.scan {
     META_KIND_INT,
     META_KIND_STR,
     META_KIND_SLICE,
+    META_KIND_BUILDER,
     isTrivia,
     intLitU32,
     metaVariantOf,
@@ -84,6 +85,75 @@ func metaKindOfConst(prog: SemaProgram, idx: usize): u8 {
         return prog.metaKinds.asSlice()[idx]
     }
     return META_KIND_INT
+}
+
+// RFC-0008 compile-time StructBuilder schema: value is a small index into
+// parallel builder pools; field name/type strings are interned handles.
+meta const META_BUILDER_MAX_FIELDS: u32 = 64
+
+export func metaBuilderCreate(inout prog: SemaProgram, nameHandle: i64): i64 {
+    const idx = prog.metaBuilderName.len()
+    prog.metaBuilderName.push(nameHandle.toU32())
+    prog.metaBuilderFieldStart.push(prog.metaBuilderFieldName.len())
+    prog.metaBuilderFieldCount.push(0)
+    return idx.toI64()
+}
+
+export func metaBuilderCount(prog: SemaProgram, handle: i64): usize {
+    if handle < 0 || handle.toUsize() >= prog.metaBuilderName.len() {
+        return 0
+    }
+    return prog.metaBuilderFieldCount.asSlice()[handle.toUsize()].toUsize()
+}
+
+export func metaBuilderAddField(inout prog: SemaProgram, handle: i64, nameHandle: i64, typeHandle: i64): bool {
+    if handle < 0 || handle.toUsize() >= prog.metaBuilderName.len() {
+        return false
+    }
+    const hi = handle.toUsize()
+    const count = metaBuilderCount(prog, handle)
+    if count >= META_BUILDER_MAX_FIELDS.toUsize() {
+        return false
+    }
+    prog.metaBuilderFieldName.push(nameHandle.toU32())
+    prog.metaBuilderFieldType.push(typeHandle.toU32())
+    const _ = prog.metaBuilderFieldCount.set(hi, (count + 1).toU32())
+    return true
+}
+
+export func metaBuilderNameAt(prog: SemaProgram, handle: i64): i64 {
+    if handle < 0 || handle.toUsize() >= prog.metaBuilderName.len() {
+        return 0
+    }
+    return prog.metaBuilderName.asSlice()[handle.toUsize()].toI64()
+}
+
+export func metaBuilderFieldNameAt(prog: SemaProgram, handle: i64, idx: usize): i64 {
+    if idx >= metaBuilderCount(prog, handle) {
+        return 0
+    }
+    const at = prog.metaBuilderFieldStart.asSlice()[handle.toUsize()] + idx
+    return prog.metaBuilderFieldName.asSlice()[at].toI64()
+}
+
+export func metaBuilderFieldTypeAt(prog: SemaProgram, handle: i64, idx: usize): i64 {
+    if idx >= metaBuilderCount(prog, handle) {
+        return 0
+    }
+    const at = prog.metaBuilderFieldStart.asSlice()[handle.toUsize()] + idx
+    return prog.metaBuilderFieldType.asSlice()[at].toI64()
+}
+
+export func metaBuilderHasField(prog: SemaProgram, handle: i64, nameHandle: i64): bool {
+    const count = metaBuilderCount(prog, handle)
+    let i: usize = 0
+    while i < count {
+        if metaBuilderFieldNameAt(prog, handle, i) == nameHandle {
+            return true
+        }
+        i += 1
+    }
+    return false
 }
 
 // RFC-0008 meta integer slice: value = (offset << 32) | len into
@@ -818,6 +888,85 @@ export func evalMetaUnary(
 
 // Postfix chain: `.len` / `.bytes` on meta strings, byte index and range
 // slicing `s[a..b]` / `s[a..=b]`, and `.field` on flat meta aggregates.
+// Evaluates a `StructBuilder` method call in the meta VM.
+func evalMetaBuilderMethod(
+    inout prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    stop: usize,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout visiting: List<u32>,
+    inout st: MetaEval,
+    inout hook: dyn MetaCallHook.{call},
+    handle: i64,
+    member: str,
+    argsFrom: usize,
+    argsTo: usize
+): i64 uses { Alloc.Heap } {
+    const comma = metaSliceComma(src, toks, argsFrom, argsTo)
+    let ap = argsFrom
+    let arg0: i64 = 0
+    let arg1: i64 = 0
+    if ap < argsTo {
+        arg0 = evalMetaLogicalOr(inout prog, src, toks, inout ap, comma, modSyms, modStarts, modEnds, inout visiting, inout st, inout hook)
+    }
+    if comma < argsTo {
+        ap = comma + 1
+        arg1 = evalMetaLogicalOr(inout prog, src, toks, inout ap, argsTo, modSyms, modStarts, modEnds, inout visiting, inout st, inout hook)
+    }
+    if metaStopped(st) {
+        st.ok = false
+        return 0
+    }
+    if strEq(member, "name") {
+        st.lastKind = META_KIND_STR
+        return metaBuilderNameAt(prog, handle)
+    }
+    if strEq(member, "fieldCount") {
+        st.lastKind = META_KIND_INT
+        return metaBuilderCount(prog, handle).toI64()
+    }
+    if strEq(member, "hasField") {
+        if st.lastKind != META_KIND_STR {
+            st.evalErr = true
+            return 0
+        }
+        const lastStr = st.lastKind
+        st.lastKind = META_KIND_INT
+        st.boolResult = true
+        const _ = lastStr
+        return if metaBuilderHasField(prog, handle, arg0) {
+            1
+        } else {
+            0
+        }
+    }
+    if strEq(member, "fieldName") || strEq(member, "fieldType") {
+        if arg0 < 0 {
+            st.evalErr = true
+            return 0
+        }
+        st.lastKind = META_KIND_STR
+        return if strEq(member, "fieldName") {
+            metaBuilderFieldNameAt(prog, handle, arg0.toUsize())
+        } else {
+            metaBuilderFieldTypeAt(prog, handle, arg0.toUsize())
+        }
+    }
+    if strEq(member, "addField") {
+        if !metaBuilderAddField(inout prog, handle, arg0, arg1) {
+            st.evalErr = true
+        }
+        st.lastKind = META_KIND_INT
+        return 0
+    }
+    st.ok = false
+    return 0
+}
+
 func evalMetaPostfix(
     inout prog: SemaProgram,
     src: Str,
@@ -840,6 +989,21 @@ func evalMetaPostfix(
         }
         let q = nextSig(toks, pos)
         if q >= stop || q >= toks.len {
+            break
+        }
+        if kind == META_KIND_BUILDER && tokIs(src, toks, q, ".") {
+            const mt = nextSig(toks, q + 1)
+            const lp = nextSig(toks, mt + 1)
+            if lp < stop && tokIs(src, toks, lp, "(") {
+                const cp = matchDelim(src, toks, lp, stop, "(", ")")
+                if cp >= stop || cp >= toks.len {
+                    st.ok = false
+                    return 0
+                }
+                const member = tokText(src, toks[mt])
+                pos = cp + 1
+                return evalMetaBuilderMethod(inout prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st, inout hook, v, member, lp + 1, cp)
+            }
             break
         }
         if tokIs(src, toks, q, ".") {
@@ -1271,6 +1435,22 @@ func evalMetaPrimary(
         if strEq(name, "Type") {
             const d = nextSig(toks, pos + 1)
             if d < stop && tokIs(src, toks, d, "<") {
+                const gt = matchAngle(src, toks, d, stop)
+                const dot2 = nextSig(toks, gt + 1)
+                if dot2 < stop && tokIs(src, toks, dot2, ".") {
+                    const seg = nextSig(toks, dot2 + 1)
+                    if seg < stop && (toks[seg].kind == .Ident || toks[seg].kind == .Keyword)
+                    && strEq(tokText(src, toks[seg]), "name") {
+                        let ts = d + 1
+                        skipTrivia(toks, inout ts)
+                        if ts < gt {
+                            const typeName = tokText(src, toks[ts])
+                            pos = seg + 1
+                            st.lastKind = META_KIND_STR
+                            return metaInternStr(inout prog, typeName)
+                        }
+                    }
+                }
                 const val = evalMetaTypeLen(inout prog, src, toks, pos, stop, inout st)
                 if st.ok {
                     const lt = nextSig(toks, pos + 1)
@@ -1333,6 +1513,29 @@ func evalMetaPrimary(
                         } else {
                             lay.align.toI64()
                         }
+                    }
+                }
+            }
+        }
+        // RFC-0008 StructBuilder.create("Name") -> compile-time schema handle.
+        if strEq(name, "StructBuilder") {
+            const dot = nextSig(toks, pos + 1)
+            if dot < stop && tokIs(src, toks, dot, ".") {
+                const seg = nextSig(toks, dot + 1)
+                if seg < stop && (toks[seg].kind == .Ident || toks[seg].kind == .Keyword)
+                && strEq(tokText(src, toks[seg]), "create") {
+                    const lp = nextSig(toks, seg + 1)
+                    if lp < stop && tokIs(src, toks, lp, "(") {
+                        const cp = matchDelim(src, toks, lp, stop, "(", ")")
+                        let ap = lp + 1
+                        const nameVal = evalMetaLogicalOr(inout prog, src, toks, inout ap, cp, modSyms, modStarts, modEnds, inout visiting, inout st, inout hook)
+                        pos = cp + 1
+                        if metaStopped(st) || st.lastKind != META_KIND_STR {
+                            st.ok = false
+                            return 0
+                        }
+                        st.lastKind = META_KIND_BUILDER
+                        return metaBuilderCreate(inout prog, nameVal)
                     }
                 }
             }
