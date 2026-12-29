@@ -1,5 +1,6 @@
 module std.assurance
 
+import core.time { SimClock }
 import std.list { List }
 import std.sim.types { mixDigest, splitMix64 }
 
@@ -271,4 +272,128 @@ export func runPropertyBytes(
         shrunkU64: shrunk,
         shrinkSteps: shrinkSteps
     }
+}
+
+// ------------------------------------------------------------------
+// Micro-benchmark harness
+// ------------------------------------------------------------------
+
+export enum BenchErr: u8 {
+    EmptySamples,
+    ZeroIterations,
+    Overflow
+}
+
+@layout(.c)
+export struct BenchStats {
+    export iterations: u64
+    export totalNs: u64
+    export minNs: u64
+    export maxNs: u64
+    export meanNs: u64
+    export p50Ns: u64
+    export p95Ns: u64
+    export p99Ns: u64
+    export opsPerSec: u64
+}
+
+// Optimization barrier hints: KIR lowers these by name to opaque barriers;
+// the pure fallback bodies keep the seed compiler bootstrap-compatible.
+@inline(.never)
+export pure func blackBoxU64(x: u64): u64 => x
+
+@inline(.never)
+export pure func blackBoxI64(x: i64): i64 => x
+
+// Computes order statistics from raw nanosecond samples. Sorts a scratch
+// copy so the caller's slice is untouched; percentiles use the nearest-rank
+// index `p * (n - 1) / 100`.
+export func computeBenchStats(samplesNs: u64[]): BenchStats ! BenchErr uses { Alloc.Heap } {
+    const n = samplesNs.len.toU64()
+    if n == 0 {
+        throw BenchErr.EmptySamples
+    }
+    let sorted = List<u64>.new()
+    let i: usize = 0
+    while i < samplesNs.len {
+        sorted.push(samplesNs[i])
+        i += 1
+    }
+    i = 1
+    while i < sorted.len() {
+        const key = sorted.get(i) ?? 0
+        let j = i
+        while j > 0 && (sorted.get(j - 1) ?? 0) > key {
+            const _ = sorted.set(j, sorted.get(j - 1) ?? 0)
+            j -= 1
+        }
+        const _ = sorted.set(j, key)
+        i += 1
+    }
+    let total: u64 = 0
+    i = 0
+    while i < sorted.len() {
+        if const next = total +? (sorted.get(i) ?? 0) {
+            total = next
+        } else {
+            throw BenchErr.Overflow
+        }
+        i += 1
+    }
+    const last = n - 1
+    if const p50 = 50.toU64() *? last {
+        if const p95 = 95.toU64() *? last {
+            if const p99 = 99.toU64() *? last {
+                if const rate = 1_000_000_000 *? n {
+                    return BenchStats {
+                        iterations: n,
+                        totalNs: total,
+                        minNs: sorted.get(0) ?? 0,
+                        maxNs: sorted.get(sorted.len() - 1) ?? 0,
+                        meanNs: total / n,
+                        p50Ns: sorted.get((p50 / 100).toUsize()) ?? 0,
+                        p95Ns: sorted.get((p95 / 100).toUsize()) ?? 0,
+                        p99Ns: sorted.get((p99 / 100).toUsize()) ?? 0,
+                        opsPerSec: if total == 0 { 0 } else { rate / total }
+                    }
+                }
+            }
+        }
+    }
+    throw BenchErr.Overflow
+}
+
+// Deterministic simulated benchmark operation.
+export interface BenchOp {
+    export inout func run(): u64
+}
+
+// Zero-syscall micro-benchmark driven by SimClock: each iteration advances
+// virtual time by `(blackBox(work.run()) % 7) + 1` ns, giving bit-identical
+// BenchStats for the same (warmup, iters, work) on every replay.
+export func runBenchDeterministic(
+    warmup: u32,
+    iters: u32,
+    inout clock: SimClock,
+    inout work: poly<BenchOp>
+): BenchStats ! BenchErr uses { Alloc.Heap } {
+    if iters == 0 {
+        throw BenchErr.ZeroIterations
+    }
+    let w: u32 = 0
+    while w < warmup {
+        const v = blackBoxU64(work.run())
+        clock.advanceNs((v % 7) + 1)
+        w += 1
+    }
+    let samples = List<u64>.new()
+    let i: u32 = 0
+    while i < iters {
+        const v = blackBoxU64(work.run())
+        const costNs = (v % 7) + 1
+        clock.advanceNs(costNs)
+        samples.push(costNs)
+        i += 1
+    }
+    return try computeBenchStats(samples.asSlice())
 }
