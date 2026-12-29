@@ -49,6 +49,7 @@ import sema.scan {
     META_KIND_AGG,
     META_KIND_INT,
     META_KIND_STR,
+    META_KIND_SLICE,
     isTrivia,
     intLitU32,
     metaVariantOf,
@@ -83,6 +84,45 @@ func metaKindOfConst(prog: SemaProgram, idx: usize): u8 {
         return prog.metaKinds.asSlice()[idx]
     }
     return META_KIND_INT
+}
+
+// RFC-0008 meta integer slice: value = (offset << 32) | len into
+// prog.metaSliceVals. Deterministic, compact and hashable by contents.
+export func metaSliceLen(v: i64): usize => (v & 0xFFFFFFFF).toUsize()
+
+export func metaSliceAt(prog: SemaProgram, v: i64, idx: usize): i64 {
+    const off = (v >> 32).toUsize()
+    if idx >= metaSliceLen(v) {
+        return 0
+    }
+    return prog.metaSliceVals.get(off + idx) ?? 0
+}
+
+export func metaSliceNew(inout prog: SemaProgram, vals: List<i64>): i64 {
+    const off = prog.metaSliceVals.len()
+    let i: usize = 0
+    while i < vals.len() {
+        prog.metaSliceVals.push(vals.get(i) ?? 0)
+        i += 1
+    }
+    return ((off.toU64() << 32) | vals.len().toU64()).toI64()
+}
+
+// Top-level comma inside a meta array literal `[a, b, c]`.
+func metaSliceComma(src: Str, toks: Token[], from: usize, stop: usize): usize {
+    let depth: i32 = 0
+    let i = from
+    while i < stop && i < toks.len {
+        if tokIs(src, toks, i, "(") || tokIs(src, toks, i, "[") || tokIs(src, toks, i, "{") {
+            depth += 1
+        } else if tokIs(src, toks, i, ")") || tokIs(src, toks, i, "]") || tokIs(src, toks, i, "}") {
+            depth -= 1
+        } else if depth == 0 && tokIs(src, toks, i, ",") {
+            return i
+        }
+        i += 1
+    }
+    return stop
 }
 
 func metaIsTypeKind(k: HirItemKind): bool => switch k {
@@ -831,6 +871,15 @@ func evalMetaPostfix(
                 }
                 break
             }
+            if kind == META_KIND_SLICE {
+                if strEq(member, "len") {
+                    v = metaSliceLen(v).toI64()
+                    kind = META_KIND_INT
+                    pos = mt + 1
+                    continue
+                }
+                break
+            }
             if kind == META_KIND_AGG {
                 const fi = metaAggFieldIndex(prog, v, toks[mt].sym)
                 if fi >= 0 {
@@ -845,6 +894,23 @@ func evalMetaPostfix(
                 break
             }
             break
+        }
+        if tokIs(src, toks, q, "[") && kind == META_KIND_SLICE {
+            const close = matchDelim(src, toks, q, stop, "[", "]")
+            if close >= stop || close >= toks.len {
+                st.ok = false
+                return 0
+            }
+            let idxPos = q + 1
+            const idx = evalMetaLogicalOr(inout prog, src, toks, inout idxPos, close, modSyms, modStarts, modEnds, inout visiting, inout st, inout hook)
+            if metaStopped(st) || idx < 0 || idx.toUsize() >= metaSliceLen(v) {
+                st.ok = false
+                return 0
+            }
+            v = metaSliceAt(prog, v, idx.toUsize())
+            kind = META_KIND_INT
+            pos = close + 1
+            continue
         }
         if tokIs(src, toks, q, "[") {
             if kind != META_KIND_STR {
@@ -1091,6 +1157,32 @@ func evalMetaPrimary(
             pos += 1
         }
         return v
+    }
+    if tokIs(src, toks, pos, "[") {
+        const close = matchDelim(src, toks, pos, stop, "[", "]")
+        if close >= stop || close >= toks.len {
+            st.ok = false
+            return 0
+        }
+        let vals = List<i64>.new()
+        let p = pos + 1
+        while p < close && !metaStopped(st) {
+            skipTrivia(toks, inout p)
+            if p >= close || tokIs(src, toks, p, "]") {
+                break
+            }
+            const comma = metaSliceComma(src, toks, p, close)
+            const elemStop = if comma < close { comma } else { close }
+            const v = evalMetaLogicalOr(inout prog, src, toks, p, elemStop, modSyms, modStarts, modEnds, inout visiting, inout st, inout hook)
+            vals.push(v)
+            if comma >= close {
+                break
+            }
+            p = comma + 1
+        }
+        pos = close + 1
+        st.lastKind = META_KIND_SLICE
+        return metaSliceNew(inout prog, vals)
     }
     if tokIs(src, toks, pos, ".") {
         const d = nextSig(toks, pos + 1)
