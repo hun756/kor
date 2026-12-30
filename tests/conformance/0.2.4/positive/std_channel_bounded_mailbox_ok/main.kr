@@ -1,0 +1,92 @@
+// #expect_result(42)
+module conformance.std_channel_bounded_mailbox_ok
+
+import std.channel { BoundedChanU64, ChanErr }
+import std.executor { ITask, POLL_DONE, TaskExecutor }
+import std.list { List }
+
+// RFC-0007 bounded FIFO channel + cooperative TaskExecutor producer/consumer
+// integration: backpressure (Full), ring wrap-around, close semantics, and
+// deterministic drain with zero syscalls.
+
+class ConsumerTask: ITask {
+    export chan: BoundedChanU64
+    export sum: u64
+
+    export inout func poll(tag: u64, nowNs: u64): i64 {
+        let batch = List<u64>.new()
+        defer {
+            (move batch).free()
+        }
+        const n = this.chan.drainInto(inout batch, tag.toUsize())
+        let i: usize = 0
+        while i < n {
+            if const v = batch.get(i) {
+                this.sum += v
+            }
+            i += 1
+        }
+        return POLL_DONE
+    }
+}
+
+export func main(): i32 {
+    let ch = BoundedChanU64.withPower(2) // capacity 4
+    if ch.capacity() != 4 || !ch.isEmpty() {
+        return 1
+    }
+
+    try ch.trySend(5) catch (e) => { return 2 }
+    try ch.trySend(7) catch (e) => { return 3 }
+    try ch.trySend(10) catch (e) => { return 4 }
+    try ch.trySend(20) catch (e) => { return 5 }
+    if !ch.isFull() {
+        return 6
+    }
+
+    let gotFull = false
+    ch.trySend(99) catch (e) => {
+        if e == ChanErr.Full {
+            gotFull = true
+        }
+    }
+    if !gotFull {
+        return 7
+    }
+
+    // Wrap-around check: pop 1 (5), push 5 back at wrapped slot.
+    let first: u64 = 0
+    if const v = ch.pop() {
+        first = v
+    } else {
+        return 8
+    }
+    if first != 5 {
+        return 9
+    }
+    try ch.trySend(5) catch (e) => { return 10 }
+    ch.close()
+
+    let gotClosed = false
+    ch.trySend(1) catch (e) => {
+        if e == ChanErr.Closed {
+            gotClosed = true
+        }
+    }
+    if !gotClosed || !ch.isClosed() {
+        return 11
+    }
+
+    // Run cooperative executor consumer to drain buffered 7 + 10 + 20 + 5 = 42.
+    let exec = TaskExecutor.new()
+    let consumer = ConsumerTask { chan: move ch, sum: 0 }
+    const _ = exec.spawn(4)
+    const _ = exec.runUntilIdle(inout consumer)
+    if consumer.sum != 42 {
+        return 12
+    }
+    if consumer.chan.totalSent() != 5 || consumer.chan.totalReceived() != 5 {
+        return 13
+    }
+    return 42
+}
