@@ -1,0 +1,103 @@
+// #expect_result(42)
+module conformance.rfc0007_actor_sim_end_to_end_ok
+
+import std.channel { BoundedChanU64, SelectCursor }
+import std.executor { ITask, POLL_DONE, TaskExecutor }
+import std.supervisor { BackoffPolicy, TaskGroup }
+import std.time { CancelToken }
+
+// Full RFC-0007 deterministic actor/runtime showcase:
+// combines TaskExecutor, TaskGroup, BackoffPolicy, CancelToken,
+// BoundedChanU64 (backpressure + wrap-around), and SelectCursor
+// fair round-robin multiplexing with zero syscalls.
+
+class RouterActor: ITask {
+    export chanA: BoundedChanU64
+    export chanB: BoundedChanU64
+    export cursor: SelectCursor
+    export sum: u64
+    export picked: u64
+
+    export inout func poll(tag: u64, nowNs: u64): i64 {
+        // tag 1..=99: enqueue into chanA; tag 100..=199: enqueue into chanB; tag 900: drain fairly.
+        if tag < 100 {
+            try this.chanA.trySend(tag) catch (e) => {
+                return POLL_DONE
+            }
+            return POLL_DONE
+        }
+        if tag < 200 {
+            try this.chanB.trySend(tag - 100) catch (e) => {
+                return POLL_DONE
+            }
+            return POLL_DONE
+        }
+        if tag == 900 {
+            let drained: u64 = 0
+            while drained < 4 {
+                const branch = this.cursor.pickReady2(!this.chanA.isEmpty(), !this.chanB.isEmpty())
+                if branch == -1 {
+                    break
+                }
+                if branch == 0 {
+                    if const v = this.chanA.pop() {
+                        this.sum += v
+                    }
+                } else {
+                    if const v = this.chanB.pop() {
+                        this.sum += v
+                    }
+                }
+                this.picked += 1
+                drained += 1
+            }
+        }
+        return POLL_DONE
+    }
+}
+
+export func main(): i32 {
+    const bp = BackoffPolicy.new(5, 20, 4)
+    const retry0 = bp.delayForAttempt(0) ?? 0
+    const retry1 = bp.delayForAttempt(1) ?? 0
+    const retry2 = bp.delayForAttempt(2) ?? 0
+    if retry0 != 5 || retry1 != 10 || retry2 != 20 {
+        return 1
+    }
+
+    let exec = TaskExecutor.new()
+    let group = TaskGroup.new()
+    let actor = RouterActor {
+        chanA: BoundedChanU64.withPower(2),
+        chanB: BoundedChanU64.withPower(2),
+        cursor: SelectCursor.new(),
+        sum: 0,
+        picked: 0
+    }
+
+    // Two producers scheduled via TaskGroup at staggered virtual deadlines:
+    // chanA gets 6 + 14 = 20; chanB gets 10 + 12 = 22 -> total 42.
+    const _ = group.spawn(inout exec, 6)
+    const _ = group.spawnAfter(inout exec, retry0, 110)
+    const _ = group.spawnAfter(inout exec, retry1, 14)
+    const _ = group.spawnAfter(inout exec, retry2, 112)
+    // Consumer drain runs at t=25.
+    const _ = group.spawnAfter(inout exec, 25, 900)
+    // Late rogue task at t=200 must be cancelled before firing.
+    const rogue = group.spawnAfter(inout exec, 200, 99)
+
+    let tok = CancelToken.new()
+    tok.cancel()
+    if !exec.cancelIfSignalled(rogue, tok) {
+        return 2
+    }
+
+    const _ = exec.runUntil(30, inout actor)
+    if actor.picked != 4 || actor.sum != 42 {
+        return 3
+    }
+    if !group.allSettled(exec) {
+        return 4
+    }
+    return 42
+}
