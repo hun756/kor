@@ -1679,7 +1679,8 @@ fn checks_workspaces_with_kor1_sema() {
     // 183 after sema.intrinsics and kir.intrinsics joined (+2).
     // 184 after core.text joined via std.text / std.string.
     // 190 after std.flat_core joined via the Wave-1 FlatMap/FrozenMap upgrade.
-    assert_eq!(tokens.get(1), Some(&"197"), "{stdout}");
+    // 198 after sema.meta_builder was extracted from sema.meta_eval (RFC-0008).
+    assert_eq!(tokens.get(1), Some(&"198"), "{stdout}");
     assert!(
         tokens
             .get(2)
