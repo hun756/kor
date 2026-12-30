@@ -1,0 +1,68 @@
+// #expect_result(42)
+module conformance.std_executor_coop_scheduler_ok
+
+import std.executor { ITask, POLL_DONE, TaskExecutor }
+import std.time { CancelToken }
+
+// RFC-0007 cooperative executor exercising immediate spawn, delayed
+// TimerWheel wakeups, idempotent cancellation, CancelToken integration,
+// and dyn ITask.{poll} dispatch without syscalls.
+
+struct AccumTask: ITask {
+    export total: u64
+    export orderCheck: u64
+
+    export inout func poll(tag: u64, nowNs: u64): i64 {
+        if tag == 99 {
+            // Cancelled before firing; must never run.
+            this.total = 999
+            return POLL_DONE
+        }
+        this.total += tag
+        this.orderCheck = this.orderCheck * 10 + (nowNs / 10)
+        return POLL_DONE
+    }
+}
+
+export func main(): i32 {
+    let exec = TaskExecutor.new()
+    let task = AccumTask { total: 0, orderCheck: 0 }
+
+    const t1 = exec.spawn(10)
+    const t2 = exec.spawnAfter(20, 12)
+    const t3 = exec.spawnAfter(50, 20)
+    const tCancel = exec.spawnAfter(30, 99)
+
+    let tok = CancelToken.new()
+    tok.cancel()
+    if !exec.cancelIfSignalled(tCancel, tok) {
+        return 1
+    }
+    // Second cancel must be idempotent (false).
+    if exec.cancel(tCancel) {
+        return 2
+    }
+    if !exec.isCancelled(tCancel) {
+        return 3
+    }
+
+    const _ = exec.runUntilIdle(inout task)
+    if !exec.isDone(t1) || task.total != 10 {
+        return 4
+    }
+
+    const _ = exec.runUntil(25, inout task)
+    if !exec.isDone(t2) || task.total != 22 {
+        return 5
+    }
+
+    const _ = exec.runUntil(60, inout task)
+    if !exec.isDone(t3) || task.total != 42 {
+        return 6
+    }
+
+    if exec.completedCount() != 3 || exec.cancelledCount() != 1 || exec.activeCount() != 0 {
+        return 7
+    }
+    return 42
+}
