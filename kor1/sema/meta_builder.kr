@@ -32,6 +32,11 @@ meta const META_REPR_GPU_STD140: u8 = 3
 meta const META_REPR_GPU_STD430: u8 = 4
 meta const META_REPR_NONE: u8 = 255
 
+export meta const META_TYPE_VALUE_STRUCT: u8 = 0
+export meta const META_TYPE_OWNED_CLASS: u8 = 1
+export meta const META_TYPE_LINEAR_CLASS: u8 = 2
+meta const META_TYPE_KIND_NONE: u8 = 255
+
 export func metaBuilderSetErr(inout prog: SemaProgram, inout st: MetaEval, msg: Str) {
     if !st.evalErr {
         prog.metaErrMsgStart = prog.exprText.len()
@@ -86,14 +91,55 @@ export func metaBuilderReprFromVal(inout prog: SemaProgram, val: i64, kind: u8):
     return META_REPR_NONE
 }
 
+export func metaBuilderTypeKindFromVal(inout prog: SemaProgram, val: i64, kind: u8): u8 {
+    if kind == META_KIND_STR {
+        if metaStrEq(prog, val, metaInternStr(inout prog, "ValueStruct")) {
+            return META_TYPE_VALUE_STRUCT
+        }
+        if metaStrEq(prog, val, metaInternStr(inout prog, "OwnedClass")) {
+            return META_TYPE_OWNED_CLASS
+        }
+        if metaStrEq(prog, val, metaInternStr(inout prog, "LinearClass")) {
+            return META_TYPE_LINEAR_CLASS
+        }
+        return META_TYPE_KIND_NONE
+    }
+    if kind == META_KIND_INT && val >= 0 && val <= 2 {
+        return val.toU8()
+    }
+    return META_TYPE_KIND_NONE
+}
+
 export func metaBuilderCreate(inout prog: SemaProgram, nameHandle: i64, repr: u8): i64 {
     const idx = prog.metaBuilderName.len()
     prog.metaBuilderName.push(nameHandle.toU32())
     prog.metaBuilderFieldStart.push(prog.metaBuilderFieldName.len())
     prog.metaBuilderFieldCount.push(0)
     prog.metaBuilderRepr.push(repr)
+    prog.metaBuilderTypeKind.push(META_TYPE_VALUE_STRUCT)
+    prog.metaBuilderViewStart.push(prog.metaBuilderViewName.len())
+    prog.metaBuilderViewCount.push(0)
     prog.metaBuilderOrderStart.push(prog.metaBuilderOrder.len())
     return idx.toI64()
+}
+
+export func metaBuilderSetKind(inout prog: SemaProgram, handle: i64, val: i64, kind: u8): bool {
+    if handle < 0 || handle.toUsize() >= prog.metaBuilderName.len() {
+        return false
+    }
+    const tk = metaBuilderTypeKindFromVal(inout prog, val, kind)
+    if tk == META_TYPE_KIND_NONE {
+        return false
+    }
+    const _ = prog.metaBuilderTypeKind.set(handle.toUsize(), tk)
+    return true
+}
+
+export func metaBuilderKindAt(prog: SemaProgram, handle: i64): i64 {
+    if handle < 0 || handle.toUsize() >= prog.metaBuilderName.len() {
+        return 0
+    }
+    return prog.metaBuilderTypeKind.asSlice()[handle.toUsize()].toI64()
 }
 
 export func metaBuilderCount(prog: SemaProgram, handle: i64): usize {
@@ -115,7 +161,7 @@ export func metaBuilderSetRepr(inout prog: SemaProgram, handle: i64, val: i64, k
     return true
 }
 
-export func metaBuilderAddField(inout prog: SemaProgram, handle: i64, nameHandle: i64, typeHandle: i64): bool {
+export func metaBuilderAddFieldOrigin(inout prog: SemaProgram, handle: i64, nameHandle: i64, typeHandle: i64, originTok: u32): bool {
     if handle < 0 || handle.toUsize() >= prog.metaBuilderName.len() {
         return false
     }
@@ -126,9 +172,39 @@ export func metaBuilderAddField(inout prog: SemaProgram, handle: i64, nameHandle
     }
     prog.metaBuilderFieldName.push(nameHandle.toU32())
     prog.metaBuilderFieldType.push(typeHandle.toU32())
+    prog.metaBuilderFieldOrigin.push(originTok)
     prog.metaBuilderOrder.push(count.toU32())
     const _ = prog.metaBuilderFieldCount.set(hi, (count + 1).toU32())
     return true
+}
+
+export func metaBuilderAddField(inout prog: SemaProgram, handle: i64, nameHandle: i64, typeHandle: i64): bool =>
+metaBuilderAddFieldOrigin(inout prog, handle, nameHandle, typeHandle, 0)
+
+export func metaBuilderFieldOriginAt(prog: SemaProgram, handle: i64, idx: usize): i64 {
+    if idx >= metaBuilderCount(prog, handle) {
+        return 0
+    }
+    const at = prog.metaBuilderFieldStart.asSlice()[handle.toUsize()] + idx
+    return prog.metaBuilderFieldOrigin.asSlice()[at].toI64()
+}
+
+export func metaBuilderDefineView(inout prog: SemaProgram, handle: i64, viewNameHandle: i64): bool {
+    if handle < 0 || handle.toUsize() >= prog.metaBuilderName.len() {
+        return false
+    }
+    const hi = handle.toUsize()
+    const vc = prog.metaBuilderViewCount.asSlice()[hi]
+    prog.metaBuilderViewName.push(viewNameHandle.toU32())
+    const _ = prog.metaBuilderViewCount.set(hi, vc + 1)
+    return true
+}
+
+export func metaBuilderViewCountAt(prog: SemaProgram, handle: i64): i64 {
+    if handle < 0 || handle.toUsize() >= prog.metaBuilderName.len() {
+        return 0
+    }
+    return prog.metaBuilderViewCount.asSlice()[handle.toUsize()].toI64()
 }
 
 export func metaBuilderNameAt(prog: SemaProgram, handle: i64): i64 {
@@ -459,6 +535,16 @@ export func metaBuilderOptimizePadding(inout prog: SemaProgram, handle: i64, ino
     return true
 }
 
+export func metaBuilderAssertCacheLine(inout prog: SemaProgram, handle: i64, inout st: MetaEval): bool uses { Alloc.Heap } {
+    const size = metaBuilderLayoutNumber(inout prog, handle, 0)
+    const align = metaBuilderLayoutNumber(inout prog, handle, 1)
+    if size == 0 || (size % 64 != 0 && align < 64) {
+        metaBuilderSetErr(inout prog, inout st, "TypeBuilder struct is not cache-line aligned")
+        return false
+    }
+    return true
+}
+
 export func metaBuilderAssertBudget(inout prog: SemaProgram, handle: i64, maxVal: i64, padding: bool, inout st: MetaEval): bool uses { Alloc.Heap } {
     const actual = metaBuilderLayoutNumber(inout prog, handle, if padding { 2 } else { 0 })
     if actual > maxVal {
@@ -497,6 +583,7 @@ export func metaBuilderFinish(inout prog: SemaProgram, handle: i64, modIdx: u32,
     const start = prog.metaBuilderFieldStart.asSlice()[hi]
     prog.metaSynthName.push(prog.metaBuilderName.asSlice()[hi])
     prog.metaSynthMod.push(modIdx)
+    prog.metaSynthKind.push(prog.metaBuilderTypeKind.asSlice()[hi])
     prog.metaSynthFieldStart.push(prog.metaSynthFieldName.len())
     prog.metaSynthFieldCount.push(count.toU32())
     let i: usize = 0
@@ -504,6 +591,7 @@ export func metaBuilderFinish(inout prog: SemaProgram, handle: i64, modIdx: u32,
         const orig = metaBuilderFieldIndex(prog, handle, i)
         prog.metaSynthFieldName.push(prog.metaBuilderFieldName.asSlice()[start + orig])
         prog.metaSynthFieldType.push(prog.metaBuilderFieldType.asSlice()[start + orig])
+        prog.metaSynthFieldOrigin.push(prog.metaBuilderFieldOrigin.asSlice()[start + orig])
         i += 1
     }
     return count.toI64()
