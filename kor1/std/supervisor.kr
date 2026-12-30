@@ -1,0 +1,112 @@
+module std.supervisor
+
+import std.executor { TaskExecutor, TaskId }
+import std.list { List }
+import std.time { CancelToken }
+
+// RFC-0007 structured concurrency primitives:
+//   - TaskGroup tracks child TaskIds so cancellation propagates atomically
+//     to every live child before the group exits.
+//   - BackoffPolicy computes deterministic, overflow-safe retry delays
+//     with no syscalls and no floating point.
+
+export realm SupervisorRealm = allow { Alloc.Heap, Alloc.Frame, Reclaim.Local }
+
+export class BackoffPolicy {
+    export initialNs: u64
+    export maxNs: u64
+    export maxRetries: u32
+
+    export static func new(initialNs: u64, maxNs: u64, maxRetries: u32): BackoffPolicy =>
+    BackoffPolicy { initialNs: initialNs, maxNs: maxNs, maxRetries: maxRetries }
+
+    // Returns the delay in virtual ns for `attempt` (0-indexed), or null
+    // once `maxRetries` is exhausted.
+    export in func delayForAttempt(attempt: u32): u64? {
+        if attempt >= this.maxRetries {
+            return null
+        }
+        let d = this.initialNs
+        let i: u32 = 0
+        while i < attempt && d < this.maxNs {
+            const doubled = d +| d
+            d = if doubled > this.maxNs {
+                this.maxNs
+            } else {
+                doubled
+            }
+            i += 1
+        }
+        let res = d
+        if res > this.maxNs {
+            res = this.maxNs
+        }
+        return res
+    }
+}
+
+export class TaskGroup {
+    private tasks: List<TaskId>
+    private token: CancelToken
+    private cancelledFlag: u8
+
+    export static func new(): TaskGroup {
+        return TaskGroup {
+            tasks: List<TaskId>.new(),
+            token: CancelToken.new(),
+            cancelledFlag: 0
+        }
+    }
+
+    export pure in func len(): usize => this.tasks.len()
+    export pure in func isCancelled(): bool => this.cancelledFlag != 0 || this.token.isCancelled()
+
+    realm SupervisorRealm
+    export inout func spawn(inout exec: TaskExecutor, tag: u64): TaskId uses { Alloc.Heap } {
+        const id = exec.spawn(tag)
+        this.tasks.push(id)
+        return id
+    }
+
+    realm SupervisorRealm
+    export inout func spawnAfter(inout exec: TaskExecutor, delayNs: u64, tag: u64): TaskId uses { Alloc.Heap } {
+        const id = exec.spawnAfter(delayNs, tag)
+        this.tasks.push(id)
+        return id
+    }
+
+    // Signals the group CancelToken and cancels every still-active child task.
+    // Returns the number of live tasks actually cancelled.
+    export inout func cancelAll(inout exec: TaskExecutor): usize {
+        this.cancelledFlag = 1
+        this.token.cancel()
+        let count: usize = 0
+        let i: usize = 0
+        while i < this.tasks.len() {
+            if const id = this.tasks.get(i) {
+                if exec.cancel(id) {
+                    count += 1
+                }
+            }
+            i += 1
+        }
+        return count
+    }
+
+    // Counts child tasks that are still active (Ready or Sleeping).
+    export in func activeCount(in exec: TaskExecutor): usize {
+        let count: usize = 0
+        let i: usize = 0
+        while i < this.tasks.len() {
+            if const id = this.tasks.get(i) {
+                if exec.isActive(id) {
+                    count += 1
+                }
+            }
+            i += 1
+        }
+        return count
+    }
+
+    export in func allSettled(in exec: TaskExecutor): bool => this.activeCount(exec) == 0
+}
