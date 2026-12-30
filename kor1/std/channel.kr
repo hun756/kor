@@ -1,0 +1,187 @@
+module std.channel
+
+import std.list { List }
+
+// RFC-0007 deterministic bounded FIFO channel / actor mailbox.
+// Power-of-two ring buffer with zero syscalls, fail-closed ChannelRealm,
+// explicit backpressure (Full / Closed / Empty), and cooperative drain.
+
+export realm ChannelRealm = allow { Alloc.Heap, Alloc.Frame, Reclaim.Local }
+
+export enum ChanErr: u8 {
+    Empty = 1,
+    Full = 2,
+    Closed = 3
+}
+
+export class BoundedChanU64 {
+    private slots: List<u64>
+    private head: usize
+    private count: usize
+    private mask: usize
+    private closedFlag: u8
+    private sentTotal: u64
+    private recvTotal: u64
+
+    // Creates a bounded ring channel with capacity `2^power` (power in 1..=16).
+    export static func withPower(power: u8 in 1..=16): BoundedChanU64 uses { Alloc.Heap } {
+        const cap: usize = (1 as usize) << power.toUsize()
+        let slots = List<u64>.withCapacity(cap)
+        let i: usize = 0
+        while i < cap {
+            slots.push(0)
+            i += 1
+        }
+        return BoundedChanU64 {
+            slots: move slots,
+            head: 0,
+            count: 0,
+            mask: cap - 1,
+            closedFlag: 0,
+            sentTotal: 0,
+            recvTotal: 0
+        }
+    }
+
+    export pure in func capacity(): usize => this.mask + 1
+    export pure in func len(): usize => this.count
+    export pure in func isEmpty(): bool => this.count == 0
+    export pure in func isFull(): bool => this.count > this.mask
+    export pure in func isClosed(): bool => this.closedFlag != 0
+    export pure in func totalSent(): u64 => this.sentTotal
+    export pure in func totalReceived(): u64 => this.recvTotal
+
+    // Stops accepting new sends; buffered items remain readable until drained.
+    export inout func close() {
+        this.closedFlag = 1
+    }
+
+    realm ChannelRealm
+    export inout func trySend(value: u64): void ! ChanErr {
+        if this.closedFlag != 0 {
+            throw ChanErr.Closed
+        }
+        if this.count > this.mask {
+            throw ChanErr.Full
+        }
+        const tail = (this.head + this.count) & this.mask
+        const _ = this.slots.set(tail, value)
+        this.count += 1
+        this.sentTotal += 1
+    }
+
+    realm ChannelRealm
+    export inout func tryRecv(): u64 ! ChanErr {
+        if this.count == 0 {
+            if this.closedFlag != 0 {
+                throw ChanErr.Closed
+            }
+            throw ChanErr.Empty
+        }
+        const val = this.slots.get(this.head) ?? 0
+        this.head = (this.head + 1) & this.mask
+        this.count -= 1
+        this.recvTotal += 1
+        return val
+    }
+
+    // Convenience non-throwing pop returning null when empty/closed.
+    realm ChannelRealm
+    export inout func pop(): u64? {
+        if this.count == 0 {
+            return null
+        }
+        const val = this.slots.get(this.head) ?? 0
+        this.head = (this.head + 1) & this.mask
+        this.count -= 1
+        this.recvTotal += 1
+        return val
+    }
+
+    // Drains up to `limit` buffered messages into `out`, returning how many moved.
+    realm ChannelRealm
+    export inout func drainInto(inout out: List<u64>, limit: usize): usize uses { Alloc.Heap } {
+        let moved: usize = 0
+        while moved < limit && this.count > 0 {
+            const val = this.slots.get(this.head) ?? 0
+            this.head = (this.head + 1) & this.mask
+            this.count -= 1
+            this.recvTotal += 1
+            out.push(val)
+            moved += 1
+        }
+        return moved
+    }
+}
+
+// Fair round-robin cursor preventing starvation across multiplexed channels.
+export class SelectCursor {
+    export nextIdx: u64
+
+    export static func new(): SelectCursor => SelectCursor { nextIdx: 0 }
+
+    // Deterministic fair round-robin 2-way readiness selector.
+    export inout func pickReady2(aReady: bool, bReady: bool): i32 {
+        if (this.nextIdx & 1) == 0 {
+            if aReady {
+                this.nextIdx = 1
+                return 0
+            }
+            if bReady {
+                this.nextIdx = 0
+                return 1
+            }
+        } else {
+            if bReady {
+                this.nextIdx = 0
+                return 1
+            }
+            if aReady {
+                this.nextIdx = 1
+                return 0
+            }
+        }
+        return -1
+    }
+
+    // Deterministic fair round-robin 3-way readiness selector.
+    export inout func pickReady3(aReady: bool, bReady: bool, cReady: bool): i32 {
+        const s = this.nextIdx
+        let chosen: i32 = -1
+        if s == 0 {
+            if aReady {
+                this.nextIdx = 1
+                chosen = 0
+            } else if bReady {
+                this.nextIdx = 2
+                chosen = 1
+            } else if cReady {
+                this.nextIdx = 0
+                chosen = 2
+            }
+        } else if s == 1 {
+            if bReady {
+                this.nextIdx = 2
+                chosen = 1
+            } else if cReady {
+                this.nextIdx = 0
+                chosen = 2
+            } else if aReady {
+                this.nextIdx = 1
+                chosen = 0
+            }
+        } else {
+            if cReady {
+                this.nextIdx = 0
+                chosen = 2
+            } else if aReady {
+                this.nextIdx = 1
+                chosen = 0
+            } else if bReady {
+                this.nextIdx = 2
+                chosen = 1
+            }
+        }
+        return chosen
+    }
+}
