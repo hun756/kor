@@ -1,0 +1,551 @@
+module sema.meta_builder
+
+// RFC-0008 compile-time StructBuilder / TypeBuilder schema pools and layout
+// arithmetic. Split from sema.meta_eval to keep both modules bounded.
+
+import hir.types { HirItemKind }
+import sema.model { NONE_ITEM, SemaProgram }
+import sema.scan { META_KIND_INT, META_KIND_STR, MetaEval }
+import sema.scan_decl {
+    MetaLayout,
+    metaFindTypeItem,
+    metaInternStr,
+    metaLayoutOfTy,
+    metaStrEq,
+    targetPtrBytes
+}
+import sema.ty { TY_NONE, TY_UNKNOWN, TyId }
+import std.list { List }
+import std.str { Str, strEq }
+import syntax.kind { Token }
+import syntax.parser_core { tokIs }
+
+// RFC-0008 compile-time builder schema: value is a small index into parallel
+// builder pools; field name/type strings are interned handles.
+meta const META_BUILDER_MAX_FIELDS: u32 = 1024
+meta const META_STRUCT_MAX_SIZE: u32 = 16777216
+
+meta const META_REPR_KOR: u8 = 0
+meta const META_REPR_C: u8 = 1
+meta const META_REPR_PACKED: u8 = 2
+meta const META_REPR_GPU_STD140: u8 = 3
+meta const META_REPR_GPU_STD430: u8 = 4
+meta const META_REPR_NONE: u8 = 255
+
+export func metaBuilderSetErr(inout prog: SemaProgram, inout st: MetaEval, msg: Str) {
+    if !st.evalErr {
+        prog.metaErrMsgStart = prog.exprText.len()
+        for i in 0..msg.len {
+            prog.exprText.push(msg[i])
+        }
+        prog.metaErrMsgLen = msg.len
+    }
+    st.evalErr = true
+}
+
+func metaBuilderNameMatches(prog: SemaProgram, handle: i64, name: Str): bool {
+    if handle < 0 || handle.toUsize() >= prog.metaStrStart.len() {
+        return false
+    }
+    const at = prog.metaStrStart.asSlice()[handle.toUsize()]
+    const len = prog.metaStrLen.asSlice()[handle.toUsize()]
+    if len != name.len || at + len > prog.exprText.len() {
+        return false
+    }
+    const expr = prog.exprText.asSlice()
+    for i in 0..len {
+        if expr[at + i] != name[i] {
+            return false
+        }
+    }
+    return true
+}
+
+export func metaBuilderReprFromVal(inout prog: SemaProgram, val: i64, kind: u8): u8 {
+    if kind == META_KIND_STR {
+        if metaStrEq(prog, val, metaInternStr(inout prog, "Kor")) {
+            return META_REPR_KOR
+        }
+        if metaStrEq(prog, val, metaInternStr(inout prog, "C")) {
+            return META_REPR_C
+        }
+        if metaStrEq(prog, val, metaInternStr(inout prog, "Packed")) {
+            return META_REPR_PACKED
+        }
+        if metaStrEq(prog, val, metaInternStr(inout prog, "GpuStd140")) {
+            return META_REPR_GPU_STD140
+        }
+        if metaStrEq(prog, val, metaInternStr(inout prog, "GpuStd430")) {
+            return META_REPR_GPU_STD430
+        }
+        return META_REPR_NONE
+    }
+    if kind == META_KIND_INT && val >= 0 && val <= 4 {
+        return val.toU8()
+    }
+    return META_REPR_NONE
+}
+
+export func metaBuilderCreate(inout prog: SemaProgram, nameHandle: i64, repr: u8): i64 {
+    const idx = prog.metaBuilderName.len()
+    prog.metaBuilderName.push(nameHandle.toU32())
+    prog.metaBuilderFieldStart.push(prog.metaBuilderFieldName.len())
+    prog.metaBuilderFieldCount.push(0)
+    prog.metaBuilderRepr.push(repr)
+    prog.metaBuilderOrderStart.push(prog.metaBuilderOrder.len())
+    return idx.toI64()
+}
+
+export func metaBuilderCount(prog: SemaProgram, handle: i64): usize {
+    if handle < 0 || handle.toUsize() >= prog.metaBuilderName.len() {
+        return 0
+    }
+    return prog.metaBuilderFieldCount.asSlice()[handle.toUsize()].toUsize()
+}
+
+export func metaBuilderSetRepr(inout prog: SemaProgram, handle: i64, val: i64, kind: u8): bool {
+    if handle < 0 || handle.toUsize() >= prog.metaBuilderName.len() {
+        return false
+    }
+    const repr = metaBuilderReprFromVal(inout prog, val, kind)
+    if repr == META_REPR_NONE {
+        return false
+    }
+    const _ = prog.metaBuilderRepr.set(handle.toUsize(), repr)
+    return true
+}
+
+export func metaBuilderAddField(inout prog: SemaProgram, handle: i64, nameHandle: i64, typeHandle: i64): bool {
+    if handle < 0 || handle.toUsize() >= prog.metaBuilderName.len() {
+        return false
+    }
+    const hi = handle.toUsize()
+    const count = metaBuilderCount(prog, handle)
+    if count >= META_BUILDER_MAX_FIELDS.toUsize() {
+        return false
+    }
+    prog.metaBuilderFieldName.push(nameHandle.toU32())
+    prog.metaBuilderFieldType.push(typeHandle.toU32())
+    prog.metaBuilderOrder.push(count.toU32())
+    const _ = prog.metaBuilderFieldCount.set(hi, (count + 1).toU32())
+    return true
+}
+
+export func metaBuilderNameAt(prog: SemaProgram, handle: i64): i64 {
+    if handle < 0 || handle.toUsize() >= prog.metaBuilderName.len() {
+        return 0
+    }
+    return prog.metaBuilderName.asSlice()[handle.toUsize()].toI64()
+}
+
+export func metaBuilderFieldNameAt(prog: SemaProgram, handle: i64, idx: usize): i64 {
+    if idx >= metaBuilderCount(prog, handle) {
+        return 0
+    }
+    const at = prog.metaBuilderFieldStart.asSlice()[handle.toUsize()] + idx
+    return prog.metaBuilderFieldName.asSlice()[at].toI64()
+}
+
+export func metaBuilderFieldTypeAt(prog: SemaProgram, handle: i64, idx: usize): i64 {
+    if idx >= metaBuilderCount(prog, handle) {
+        return 0
+    }
+    const at = prog.metaBuilderFieldStart.asSlice()[handle.toUsize()] + idx
+    return prog.metaBuilderFieldType.asSlice()[at].toI64()
+}
+
+export func metaBuilderFieldIndex(prog: SemaProgram, handle: i64, idx: usize): usize {
+    if idx >= metaBuilderCount(prog, handle) {
+        return 0
+    }
+    const at = prog.metaBuilderOrderStart.asSlice()[handle.toUsize()] + idx
+    return prog.metaBuilderOrder.asSlice()[at].toUsize()
+}
+
+func metaBuilderFindType(prog: SemaProgram, modIdx: u32, typeHandle: i64): u32 {
+    if typeHandle < 0 || typeHandle.toUsize() >= prog.metaStrStart.len() {
+        return NONE_ITEM
+    }
+    const sym = typeHandle.toU32()
+    const direct = metaFindTypeItem(prog, modIdx, sym)
+    if direct != NONE_ITEM {
+        return direct
+    }
+    const at = prog.metaStrStart.asSlice()[sym.toUsize()]
+    const len = prog.metaStrLen.asSlice()[sym.toUsize()]
+    const expr = prog.exprText.asSlice()
+    for i in 0..prog.items.len() {
+        const it = prog.items.asSlice()[i]
+        if it.modIdx != modIdx || it.ownerItemIdx != NONE_ITEM {
+            continue
+        }
+        if it.nameSym.toUsize() >= prog.metaStrStart.len() {
+            continue
+        }
+        const nat = prog.metaStrStart.asSlice()[it.nameSym.toUsize()]
+        if prog.metaStrLen.asSlice()[it.nameSym.toUsize()] != len || nat + len > expr.len {
+            continue
+        }
+        let same = true
+        for j in 0..len {
+            if expr[nat + j] != expr[at + j] {
+                same = false
+                break
+            }
+        }
+        if same && (it.kind == HirItemKind.Struct || it.kind == HirItemKind.Class || it.kind == HirItemKind.LinearClass || it.kind == HirItemKind.ViewStruct || it.kind == HirItemKind.Enum || it.kind == HirItemKind.SealedStruct || it.kind == HirItemKind.TypeAlias || it.kind == HirItemKind.DistinctStruct) {
+            return i.toU32()
+        }
+    }
+    return NONE_ITEM
+}
+
+func metaBuilderSpecLayout(prog: SemaProgram, modIdx: u32, specIdx: u32, depth: u32): MetaLayout uses { Alloc.Heap } {
+    if depth >= 16 || specIdx.toUsize() >= prog.typeSpecs.len() {
+        return MetaLayout { ok: false, size: 0, align: 1 }
+    }
+    const sp = prog.typeSpecs.asSlice()[specIdx.toUsize()]
+    const pb = targetPtrBytes(prog)
+    if sp.hasPtr {
+        return MetaLayout { ok: true, size: pb, align: pb }
+    }
+    if sp.hasSlice {
+        return MetaLayout { ok: true, size: pb * 2, align: pb }
+    }
+    let base = metaBuilderTypeLayout(prog, modIdx, sp.baseSym.toI64(), depth + 1)
+    if !base.ok {
+        return base
+    }
+    if sp.hasArray && sp.arrLen != 0 {
+        return MetaLayout { ok: true, size: base.size * sp.arrLen, align: base.align }
+    }
+    if sp.hasOption {
+        const payload = metaBuilderAlignUp(1, base.align)
+        return MetaLayout { ok: true, size: metaBuilderAlignUp(payload + base.size, base.align), align: base.align }
+    }
+    return base
+}
+
+// Declared struct fields still carry TY_NONE + a TypeRefSpec during `meta const`
+// folding, so compute their layout from the unresolved spec spelling.
+func metaBuilderItemLayout(prog: SemaProgram, modIdx: u32, itemIdx: u32, depth: u32): MetaLayout uses { Alloc.Heap } {
+    if depth >= 16 || itemIdx.toUsize() >= prog.items.len() {
+        return MetaLayout { ok: false, size: 0, align: 1 }
+    }
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    if it.kind != HirItemKind.Struct && it.kind != HirItemKind.ViewStruct && it.kind != HirItemKind.Class && it.kind != HirItemKind.LinearClass && it.kind != HirItemKind.Enum && it.kind != HirItemKind.SealedStruct && it.kind != HirItemKind.DistinctStruct {
+        return MetaLayout { ok: false, size: 0, align: 1 }
+    }
+    const fend = if it.fieldStart + it.fieldCount > prog.fields.len() {
+        prog.fields.len()
+    } else {
+        it.fieldStart + it.fieldCount
+    }
+    let none = List<TyId>.new()
+    defer {
+        (move none).free()
+    }
+    let offset: u32 = 0
+    let maxAlign: u32 = 1
+    for f in it.fieldStart..fend {
+        const fld = prog.fields.asSlice()[f]
+        let fl = MetaLayout { ok: false, size: 0, align: 1 }
+        if fld.tyId != TY_NONE && fld.tyId != TY_UNKNOWN {
+            fl = metaLayoutOfTy(prog, fld.tyId, none.asSlice(), depth + 1)
+        }
+        if !fl.ok {
+            fl = metaBuilderSpecLayout(prog, modIdx, fld.specIdx, depth + 1)
+        }
+        if !fl.ok {
+            return fl
+        }
+        offset = metaBuilderAlignUp(offset, fl.align) + fl.size
+        if fl.align > maxAlign {
+            maxAlign = fl.align
+        }
+    }
+    return MetaLayout { ok: true, size: metaBuilderAlignUp(offset, maxAlign), align: maxAlign }
+}
+
+func metaBuilderTypeLayout(prog: SemaProgram, modIdx: u32, typeHandle: i64, depth: u32): MetaLayout uses { Alloc.Heap } {
+    if depth >= 16 {
+        return MetaLayout { ok: false, size: 0, align: 1 }
+    }
+    const pb = targetPtrBytes(prog)
+    if metaBuilderNameMatches(prog, typeHandle, "bool") || metaBuilderNameMatches(prog, typeHandle, "i8") || metaBuilderNameMatches(prog, typeHandle, "u8") {
+        return MetaLayout { ok: true, size: 1, align: 1 }
+    }
+    if metaBuilderNameMatches(prog, typeHandle, "i16") || metaBuilderNameMatches(prog, typeHandle, "u16") {
+        return MetaLayout { ok: true, size: 2, align: 2 }
+    }
+    if metaBuilderNameMatches(prog, typeHandle, "i32") || metaBuilderNameMatches(prog, typeHandle, "u32") || metaBuilderNameMatches(prog, typeHandle, "f32") {
+        return MetaLayout { ok: true, size: 4, align: 4 }
+    }
+    if metaBuilderNameMatches(prog, typeHandle, "i64") || metaBuilderNameMatches(prog, typeHandle, "u64") || metaBuilderNameMatches(prog, typeHandle, "f64") {
+        return MetaLayout { ok: true, size: 8, align: 8 }
+    }
+    if metaBuilderNameMatches(prog, typeHandle, "i128") || metaBuilderNameMatches(prog, typeHandle, "u128") {
+        return MetaLayout { ok: true, size: 16, align: 16 }
+    }
+    if metaBuilderNameMatches(prog, typeHandle, "isize") || metaBuilderNameMatches(prog, typeHandle, "usize") {
+        return MetaLayout { ok: true, size: pb, align: pb }
+    }
+    if metaBuilderNameMatches(prog, typeHandle, "Str") || metaBuilderNameMatches(prog, typeHandle, "str") || metaBuilderNameMatches(prog, typeHandle, "String") {
+        return MetaLayout { ok: true, size: pb * 2, align: pb }
+    }
+    const itemIdx = metaBuilderFindType(prog, modIdx, typeHandle)
+    if itemIdx != NONE_ITEM {
+        return metaBuilderItemLayout(prog, modIdx, itemIdx, depth + 1)
+    }
+    return MetaLayout { ok: false, size: 0, align: 1 }
+}
+
+func metaBuilderAlignUp(v: u32, a: u32): u32 {
+    const al = if a == 0 {
+        1
+    } else {
+        a
+    }
+    return (v + al - 1) / al * al
+}
+
+// Computes deterministic field offsets, size, alignment and padding bytes for
+// the builder's current repr and field order.
+export func metaBuilderCompute(
+    inout prog: SemaProgram,
+    handle: i64,
+    inout offsets: List<u32>,
+    inout pad: u32
+): MetaLayout uses { Alloc.Heap } {
+    const bad = MetaLayout { ok: false, size: 0, align: 1 }
+    if handle < 0 || handle.toUsize() >= prog.metaBuilderName.len() {
+        return bad
+    }
+    const hi = handle.toUsize()
+    const count = metaBuilderCount(prog, handle)
+    const repr = prog.metaBuilderRepr.asSlice()[hi]
+    const modIdx = prog.evalModIdx
+    let offset: u32 = 0
+    let maxAlign: u32 = 1
+    let totalFields: u32 = 0
+    let i: usize = 0
+    while i < count {
+        const orig = metaBuilderFieldIndex(prog, handle, i)
+        const fl = metaBuilderTypeLayout(prog, modIdx, metaBuilderFieldTypeAt(prog, handle, orig), 0)
+        if !fl.ok {
+            return bad
+        }
+        if repr == META_REPR_PACKED {
+            offsets.push(offset)
+            offset += fl.size
+        } else {
+            offset = metaBuilderAlignUp(offset, fl.align)
+            offsets.push(offset)
+            offset += fl.size
+            if fl.align > maxAlign {
+                maxAlign = fl.align
+            }
+        }
+        totalFields += fl.size
+        i += 1
+    }
+    if repr == META_REPR_PACKED {
+        maxAlign = 1
+    } else if repr == META_REPR_GPU_STD140 && maxAlign < 16 {
+        maxAlign = 16
+    }
+    const size = if repr == META_REPR_PACKED {
+        offset
+    } else {
+        metaBuilderAlignUp(offset, maxAlign)
+    }
+    if size < totalFields {
+        return bad
+    }
+    pad = size - totalFields
+    return MetaLayout { ok: true, size, align: maxAlign }
+}
+
+// `previewLayout()` returns the meta slice [size, align, padding, off0, ...].
+export func metaBuilderPreview(inout prog: SemaProgram, handle: i64): i64 uses { Alloc.Heap } {
+    let offs = List<u32>.new()
+    defer {
+        (move offs).free()
+    }
+    let pad: u32 = 0
+    const lay = metaBuilderCompute(inout prog, handle, inout offs, inout pad)
+    if !lay.ok {
+        return 0
+    }
+    let vals = List<i64>.withCapacity(offs.len() + 3)
+    defer {
+        (move vals).free()
+    }
+    vals.push(lay.size.toI64())
+    vals.push(lay.align.toI64())
+    vals.push(pad.toI64())
+    for i in 0..offs.len() {
+        vals.push(offs.asSlice()[i].toI64())
+    }
+    return metaSliceNew(inout prog, vals)
+}
+
+export func metaBuilderLayoutNumber(inout prog: SemaProgram, handle: i64, which: u8): i64 uses { Alloc.Heap } {
+    let offs = List<u32>.new()
+    defer {
+        (move offs).free()
+    }
+    let pad: u32 = 0
+    const lay = metaBuilderCompute(inout prog, handle, inout offs, inout pad)
+    if !lay.ok {
+        return 0
+    }
+    return if which == 0 {
+        lay.size.toI64()
+    } else if which == 1 {
+        lay.align.toI64()
+    } else {
+        pad.toI64()
+    }
+}
+
+// Stable sort by descending field alignment; allowed only on the default Kor
+// representation, which permits the compiler to reorder fields.
+export func metaBuilderOptimizePadding(inout prog: SemaProgram, handle: i64, inout st: MetaEval): bool uses { Alloc.Heap } {
+    const badMsg = "optimizePadding requires Kor representation"
+    if handle < 0 || handle.toUsize() >= prog.metaBuilderName.len() {
+        metaBuilderSetErr(inout prog, inout st, badMsg)
+        return false
+    }
+    const hi = handle.toUsize()
+    if prog.metaBuilderRepr.asSlice()[hi] != META_REPR_KOR {
+        metaBuilderSetErr(inout prog, inout st, badMsg)
+        return false
+    }
+    const count = metaBuilderCount(prog, handle)
+    const start = prog.metaBuilderOrderStart.asSlice()[hi]
+    const modIdx = prog.evalModIdx
+    let keys = List<u32>.withCapacity(count)
+    defer {
+        (move keys).free()
+    }
+    let i: usize = 0
+    while i < count {
+        const orig = prog.metaBuilderOrder.asSlice()[start + i]
+        const fl = metaBuilderTypeLayout(prog, modIdx, metaBuilderFieldTypeAt(prog, handle, orig), 0)
+        if !fl.ok {
+            metaBuilderSetErr(inout prog, inout st, "unresolved TypeBuilder field type")
+            return false
+        }
+        keys.push(fl.align)
+        i += 1
+    }
+    i = 1
+    while i < count {
+        const ord = prog.metaBuilderOrder.asSlice()[start + i]
+        const key = keys.asSlice()[i]
+        let j = i
+        while j > 0 && keys.asSlice()[j - 1] < key {
+            const prevOrd = prog.metaBuilderOrder.asSlice()[start + j - 1]
+            const prevKey = keys.asSlice()[j - 1]
+            const _ = prog.metaBuilderOrder.set(start + j, prevOrd)
+            const _ = keys.set(j, prevKey)
+            j -= 1
+        }
+        const _ = prog.metaBuilderOrder.set(start + j, ord)
+        const _ = keys.set(j, key)
+        i += 1
+    }
+    return true
+}
+
+export func metaBuilderAssertBudget(inout prog: SemaProgram, handle: i64, maxVal: i64, padding: bool, inout st: MetaEval): bool uses { Alloc.Heap } {
+    const actual = metaBuilderLayoutNumber(inout prog, handle, if padding { 2 } else { 0 })
+    if actual > maxVal {
+        metaBuilderSetErr(inout prog, inout st, if padding {
+                "TypeBuilder padding budget exceeded"
+            } else {
+                "TypeBuilder size budget exceeded"
+            })
+        return false
+    }
+    return true
+}
+
+// Commits a builder into the pending meta type synthesis queue consumed by
+// checkWorkspace (where the Interner is available), applying the chosen order.
+export func metaBuilderFinish(inout prog: SemaProgram, handle: i64, modIdx: u32, inout st: MetaEval): i64 uses { Alloc.Heap } {
+    if handle < 0 || handle.toUsize() >= prog.metaBuilderName.len() {
+        return 0
+    }
+    let offs = List<u32>.new()
+    defer {
+        (move offs).free()
+    }
+    let pad: u32 = 0
+    const lay = metaBuilderCompute(inout prog, handle, inout offs, inout pad)
+    if !lay.ok {
+        metaBuilderSetErr(inout prog, inout st, "unresolved TypeBuilder field type")
+        return 0
+    }
+    if lay.size > META_STRUCT_MAX_SIZE {
+        metaBuilderSetErr(inout prog, inout st, "TypeBuilder struct exceeds 16 MiB")
+        return 0
+    }
+    const hi = handle.toUsize()
+    const count = metaBuilderCount(prog, handle)
+    const start = prog.metaBuilderFieldStart.asSlice()[hi]
+    prog.metaSynthName.push(prog.metaBuilderName.asSlice()[hi])
+    prog.metaSynthMod.push(modIdx)
+    prog.metaSynthFieldStart.push(prog.metaSynthFieldName.len())
+    prog.metaSynthFieldCount.push(count.toU32())
+    let i: usize = 0
+    while i < count {
+        const orig = metaBuilderFieldIndex(prog, handle, i)
+        prog.metaSynthFieldName.push(prog.metaBuilderFieldName.asSlice()[start + orig])
+        prog.metaSynthFieldType.push(prog.metaBuilderFieldType.asSlice()[start + orig])
+        i += 1
+    }
+    return count.toI64()
+}
+
+export func metaBuilderHasField(prog: SemaProgram, handle: i64, nameHandle: i64): bool {
+    const count = metaBuilderCount(prog, handle)
+    let i: usize = 0
+    while i < count {
+        if metaBuilderFieldNameAt(prog, handle, i) == nameHandle {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// RFC-0008 meta integer slice: value = (offset << 32) | len into
+// prog.metaSliceVals. Deterministic, compact and hashable by contents.
+export func metaSliceNew(inout prog: SemaProgram, vals: List<i64>): i64 {
+    const off = prog.metaSliceVals.len()
+    let i: usize = 0
+    while i < vals.len() {
+        prog.metaSliceVals.push(vals.get(i) ?? 0)
+        i += 1
+    }
+    return ((off.toU64() << 32) | vals.len().toU64()).toI64()
+}
+
+// Top-level comma inside a meta array literal `[a, b, c]`.
+export func metaSliceComma(src: Str, toks: Token[], from: usize, stop: usize): usize {
+    let depth: i32 = 0
+    let i = from
+    while i < stop && i < toks.len {
+        if tokIs(src, toks, i, "(") || tokIs(src, toks, i, "[") || tokIs(src, toks, i, "{") {
+            depth += 1
+        } else if tokIs(src, toks, i, ")") || tokIs(src, toks, i, "]") || tokIs(src, toks, i, "}") {
+            depth -= 1
+        } else if depth == 0 && tokIs(src, toks, i, ",") {
+            return i
+        }
+        i += 1
+    }
+    return stop
+}
