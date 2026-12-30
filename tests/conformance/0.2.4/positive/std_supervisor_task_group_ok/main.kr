@@ -1,0 +1,67 @@
+// #expect_result(42)
+module conformance.std_supervisor_task_group_ok
+
+import std.executor { ITask, POLL_DONE, TaskExecutor }
+import std.supervisor { BackoffPolicy, TaskGroup }
+
+// RFC-0007 structured concurrency test: verifies BackoffPolicy capped
+// exponential progression, TaskGroup spawning, partial completion, and
+// atomic cancelAll propagation to remaining active children.
+
+class SumTask: ITask {
+    export sum: u64
+
+    export inout func poll(tag: u64, nowNs: u64): i64 {
+        this.sum += tag
+        return POLL_DONE
+    }
+}
+
+export func main(): i32 {
+    const bp = BackoffPolicy.new(10, 35, 4)
+    let d0: u64 = 0
+    if const v = bp.delayForAttempt(0) { d0 = v }
+    let d1: u64 = 0
+    if const v = bp.delayForAttempt(1) { d1 = v }
+    let d2: u64 = 0
+    if const v = bp.delayForAttempt(2) { d2 = v }
+    let d3: u64 = 0
+    if const v = bp.delayForAttempt(3) { d3 = v }
+    if d0 != 10 || d1 != 20 || d2 != 35 || d3 != 35 {
+        return 1
+    }
+    if bp.delayForAttempt(4) != none {
+        return 2
+    }
+
+    let exec = TaskExecutor.new()
+    let group = TaskGroup.new()
+    let handler = SumTask { sum: 0 }
+
+    const _ = group.spawn(inout exec, 12)
+    const _ = group.spawnAfter(inout exec, 20, 30)
+    const _ = group.spawnAfter(inout exec, 100, 999)
+    if group.len() != 3 || group.activeCount(exec) != 3 {
+        return 3
+    }
+
+    const _ = exec.runUntil(25, inout handler)
+    if handler.sum != 42 || group.activeCount(exec) != 1 {
+        return 4
+    }
+
+    const cancelled = group.cancelAll(inout exec)
+    if cancelled != 1 || !group.isCancelled() || !group.allSettled(exec) {
+        return 5
+    }
+    // Re-cancelling must be idempotent.
+    if group.cancelAll(inout exec) != 0 {
+        return 6
+    }
+
+    const _ = exec.runUntil(200, inout handler)
+    if handler.sum != 42 {
+        return 7
+    }
+    return 42
+}
