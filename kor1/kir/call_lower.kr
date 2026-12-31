@@ -48,6 +48,7 @@ import kir.ctx_lookup {
     moduleAliasTarget,
     optInnerOf,
     placeE,
+    ptrIsMut,
     semaFieldTypeAt,
     sliceElemOf,
     sliceIsMut,
@@ -59,7 +60,12 @@ import kir.ctx_lookup {
     voidOf
 }
 import kir.ctx_meta { withMember }
-import kir.drop { emitPolyListDropElements, ownedStateDegradeAll }
+import kir.drop {
+    emitDropValue,
+    emitPolyListDropElements,
+    needsDropTyId,
+    ownedStateDegradeAll
+}
 import kir.emit { internPtr, internSlice, valOf }
 import kir.emit_ops {
     atomicCasWeak,
@@ -68,7 +74,9 @@ import kir.emit_ops {
     atomicRmw,
     coerce,
     cpuPause,
-    elemPtr
+    elemPtr,
+    loadAggregate,
+    memStore
 }
 import kir.emit_flow {
     emitTrap,
@@ -112,7 +120,7 @@ import kir.mono { NONE_MONO }
 import kir.tymap { applySubst, isSimdAppTy, isUninitAppTy, structTyOf, valueTyKir }
 import kir.tymap_types { ensureMonoForTyId, ensureMonoMethod, ensureMonoType, returnShape }
 import kir.tymap_generics { fillGenericDefaults }
-import kir.tymap_extra { semaTyOfKir }
+import kir.tymap_extra { semaTyOfKir, typeKirFromToks }
 import kir.tymap_mono { parseTypeArgsFromToks }
 import kir.types {
     KOP_CMP_SGE,
@@ -514,6 +522,126 @@ export func lowerCallNode(
         }
     }
     if callee.member != 0 {
+        if callee.ty != NO_TY && typeTagOf(m, callee.ty) == KTY_PTR {
+            const ptR = pointeeOf(m, callee.ty)
+            const ptOwnerR = if ptR != NO_TY { structOwner(m, c, ptR) } else { NO_ITEM }
+            const hasUserMethodR = ptOwnerR != NO_ITEM && methodItemOf(inout c, ptOwnerR, callee.member) != NO_ITEM
+            const pmName = interner.resolve(callee.member)
+            const isMutR = ptrIsMut(m, callee.ty)
+            let recvP = NO_VAL
+            if !hasUserMethodR {
+                recvP = callee.v
+                if callee.ptr != NO_VAL {
+                    const ptrSlotTy = valueType(m, callee.ptr)
+                    if ptrSlotTy != NO_TY && typeTagOf(m, ptrSlotTy) == KTY_PTR && typeTagOf(m, pointeeOf(m, ptrSlotTy)) == KTY_PTR {
+                        recvP = memLoad(inout m, inout c, callee.ptr, callee.ty)
+                    } else if recvP == NO_VAL {
+                        recvP = memLoad(inout m, inout c, callee.ptr, callee.ty)
+                    }
+                }
+                if recvP != NO_VAL {
+                    const rvTy = valueType(m, recvP)
+                    if rvTy != NO_TY && typeTagOf(m, rvTy) == KTY_PTR && typeTagOf(m, pointeeOf(m, rvTy)) == KTY_PTR {
+                        recvP = memLoad(inout m, inout c, recvP, callee.ty)
+                    }
+                }
+            }
+            if !hasUserMethodR && strEq(pmName, "addr") {
+                const slot = stackSlot(inout m, inout c, callee.ty)
+                memStore(inout m, inout c, slot, recvP)
+                const uptr = internPtr(inout m, usizeOf(c), false)
+                const up = castPtr(inout m, inout c, slot, uptr)
+                return valE(usizeOf(c), memLoad(inout m, inout c, up, usizeOf(c)))
+            }
+            if !hasUserMethodR && strEq(pmName, "castMut") {
+                const mutPtrTy = internPtr(inout m, ptR, true)
+                if isMutR {
+                    return valE(mutPtrTy, castPtr(inout m, inout c, recvP, mutPtrTy))
+                }
+                // Explicit `ro -> mut` strip inside `raw { p.castMut() }`: keeps `castPtr`'s
+                // one-way `ro` invariant intact by round-tripping through a local address slot.
+                const slotR = stackSlot(inout m, inout c, callee.ty)
+                memStore(inout m, inout c, slotR, recvP)
+                const uptrR = internPtr(inout m, usizeOf(c), false)
+                const upR = castPtr(inout m, inout c, slotR, uptrR)
+                const addrVal = memLoad(inout m, inout c, upR, usizeOf(c))
+                const slotM = stackSlot(inout m, inout c, mutPtrTy)
+                const uptrM = internPtr(inout m, usizeOf(c), true)
+                const upM = castPtr(inout m, inout c, slotM, uptrM)
+                memStore(inout m, inout c, upM, addrVal)
+                return valE(mutPtrTy, memLoad(inout m, inout c, slotM, mutPtrTy))
+            }
+            if !hasUserMethodR && strEq(pmName, "cast") {
+                let dstPt = if callee.lit == LIT_NONE && callee.hi > callee.lo {
+                    typeKirFromToks(inout m, inout c, callee.lo.toUsize(), callee.hi.toUsize(), inout interner, mv)
+                } else if want != NO_TY && typeTagOf(m, want) == KTY_PTR {
+                    pointeeOf(m, want)
+                } else {
+                    u8Of(c)
+                }
+                const dstPtrTy = internPtr(inout m, dstPt, isMutR)
+                return valE(dstPtrTy, castPtr(inout m, inout c, recvP, dstPtrTy))
+            }
+            if !hasUserMethodR && strEq(pmName, "readMove") {
+                if isAggregateKir(m, ptR) || typeTagOf(m, ptR) == KTY_ARRAY {
+                    return valE(ptR, loadAggregate(inout m, inout c, recvP, ptR, 0))
+                }
+                return valE(ptR, memLoad(inout m, inout c, recvP, ptR))
+            }
+            if !hasUserMethodR && strEq(pmName, "writeInit") && argListId != NO_NODE {
+                const rawArgW = firstChildOf(mv.nodes, argListId)
+                const argIdW = if rawArgW != NO_NODE && mv.nodes[rawArgW.toUsize()].kind == NodeKind.Arg {
+                    firstChildOf(mv.nodes, rawArgW)
+                } else {
+                    rawArgW
+                }
+                if argIdW != NO_NODE {
+                    const wv = hook.expr(inout m, inout c, inout interner, argIdW, ptR, false, mv, inout hook)
+                    if isAggregateKir(m, ptR) || typeTagOf(m, ptR) == KTY_ARRAY {
+                        const wSrc = if wv.ptr != NO_VAL { wv.ptr } else { wv.v }
+                        copyAggregate(inout m, inout c, recvP, wSrc, ptR)
+                    } else {
+                        memStore(inout m, inout c, recvP, coerce(inout m, inout c, wv, ptR))
+                    }
+                    return valE(voidOf(c), c.types.voidVal)
+                }
+            }
+            if !hasUserMethodR && strEq(pmName, "dropInPlace") {
+                const ptSema = semaTyOfKir(inout m, inout c, ptR)
+                if ptSema != TY_NONE && needsDropTyId(inout m, inout c, inout interner, ptSema, 0) {
+                    emitDropValue(inout m, inout c, inout interner, recvP, ptSema, 0, false)
+                }
+                return valE(voidOf(c), c.types.voidVal)
+            }
+            if !hasUserMethodR && (strEq(pmName, "asSlice") || strEq(pmName, "asMutSlice")) && argListId != NO_NODE {
+                const rawArgS = firstChildOf(mv.nodes, argListId)
+                const argIdS = if rawArgS != NO_NODE && mv.nodes[rawArgS.toUsize()].kind == NodeKind.Arg {
+                    firstChildOf(mv.nodes, rawArgS)
+                } else {
+                    rawArgS
+                }
+                if argIdS != NO_NODE {
+                    const wantMut = strEq(pmName, "asMutSlice")
+                    const lv = hook.expr(inout m, inout c, inout interner, argIdS, usizeOf(c), false, mv, inout hook)
+                    const lenU = coerce(inout m, inout c, lv, usizeOf(c))
+                    const st = internSlice(inout m, ptR, wantMut)
+                    return valE(st, sliceMake(inout m, inout c, recvP, lenU, ptR, wantMut))
+                }
+            }
+            if !hasUserMethodR && strEq(pmName, "wrappingAdd") && argListId != NO_NODE {
+                const rawArgN = firstChildOf(mv.nodes, argListId)
+                const argIdN = if rawArgN != NO_NODE && mv.nodes[rawArgN.toUsize()].kind == NodeKind.Arg {
+                    firstChildOf(mv.nodes, rawArgN)
+                } else {
+                    rawArgN
+                }
+                if argIdN != NO_NODE {
+                    const nv = hook.expr(inout m, inout c, inout interner, argIdN, usizeOf(c), false, mv, inout hook)
+                    const idxU = coerce(inout m, inout c, nv, usizeOf(c))
+                    return valE(callee.ty, elemPtr(inout m, inout c, recvP, idxU, isMutR))
+                }
+            }
+        }
         if strEq(interner.resolve(callee.member), "mutPtr") && callee.ty != NO_TY && typeTagOf(m, callee.ty) == KTY_SLICE {
             let recvV = callee.v
             if recvV == NO_VAL && callee.ptr != NO_VAL {
