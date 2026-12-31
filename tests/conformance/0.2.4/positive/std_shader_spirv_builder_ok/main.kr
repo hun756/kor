@@ -1,0 +1,96 @@
+// #expect_result(42)
+module conformance.std_shader_spirv_builder_ok
+
+import std.compute { GridConfig }
+import std.shader {
+    SPV_OP_CAPABILITY,
+    SPV_OP_EXECUTION_MODE,
+    SPV_OP_FUNCTION,
+    SPV_OP_FUNCTION_END,
+    SPV_OP_LABEL,
+    SPV_OP_MEMORY_MODEL,
+    SPV_OP_RETURN,
+    SPV_OP_TYPE_FUNCTION,
+    SPV_OP_TYPE_VOID,
+    SPIRV_MAGIC,
+    SPIRV_VERSION_1_3,
+    SpirvModule,
+    spvOpWord
+}
+
+// RFC-0009 portable SPIR-V 1.3 compute shader builder test:
+// emits header + shader capability + GLSL450 memory model + LocalSize
+// from GridConfig + minimal entry function, checks header invariants,
+// bound backpatching, instruction word framing, and deterministic checksum.
+
+func buildKernel(): SpirvModule uses { Alloc.Heap } {
+    let spv = SpirvModule.compute13()
+    spv.emitShaderCapability()
+    spv.emitGlsl450MemoryModel()
+
+    const voidTy = spv.allocId()
+    const fnTy = spv.allocId()
+    const entryId = spv.allocId()
+    const labelId = spv.allocId()
+
+    const cfg = GridConfig.d1(4, 64)
+    let localErr = false
+    spv.emitLocalSize(entryId, cfg) catch (e) => {
+        localErr = true
+    }
+    if localErr {
+        return move spv
+    }
+
+    spv.emitOp(SPV_OP_TYPE_VOID, 2)
+    spv.emitWord(voidTy)
+    spv.emitOp(SPV_OP_TYPE_FUNCTION, 3)
+    spv.emitWord(fnTy)
+    spv.emitWord(voidTy)
+    spv.emitOp(SPV_OP_FUNCTION, 5)
+    spv.emitWord(voidTy)
+    spv.emitWord(entryId)
+    spv.emitWord(0)
+    spv.emitWord(fnTy)
+    spv.emitOp(SPV_OP_LABEL, 2)
+    spv.emitWord(labelId)
+    spv.emitOp(SPV_OP_RETURN, 1)
+    spv.emitOp(SPV_OP_FUNCTION_END, 1)
+    spv.finalizeHeader()
+    return move spv
+}
+
+export func main(): i32 uses { Alloc.Heap } {
+    const a = buildKernel()
+    const b = buildKernel()
+    if !a.validateHeader() {
+        return 1
+    }
+    if a.wordAt(0) != SPIRV_MAGIC || a.wordAt(1) != SPIRV_VERSION_1_3 {
+        return 2
+    }
+    // 4 allocated IDs (1..=4) -> bound word must be 5.
+    if a.wordAt(3) != 5 {
+        return 3
+    }
+    // Check OpCapability (2 words) and OpMemoryModel (3 words) framing.
+    if a.wordAt(5) != spvOpWord(SPV_OP_CAPABILITY, 2) {
+        return 4
+    }
+    if a.wordAt(7) != spvOpWord(SPV_OP_MEMORY_MODEL, 3) {
+        return 5
+    }
+    if a.wordAt(10) != spvOpWord(SPV_OP_EXECUTION_MODE, 6) {
+        return 6
+    }
+    if a.wordAt(13) != 64 || a.wordAt(14) != 1 || a.wordAt(15) != 1 {
+        return 7
+    }
+    if a.checksum() == 0 || a.checksum() != b.checksum() {
+        return 8
+    }
+    if a.byteLen() != a.wordCount() * 4 {
+        return 9
+    }
+    return 42
+}
