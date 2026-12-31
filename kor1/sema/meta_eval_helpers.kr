@@ -1,0 +1,269 @@
+module sema.meta_eval_helpers
+
+// Leaf literal, slice, aggregate-equality, and deferral helpers for RFC-0008
+// meta evaluation. Split from sema.meta_eval to keep both modules bounded.
+
+import hir.types { HirItemKind }
+import sema.model { MetaPendingEval, NONE_ITEM, SemaProgram }
+import sema.scan {
+    META_KIND_AGG,
+    META_KIND_INT,
+    META_KIND_SLICE,
+    META_KIND_STR,
+    delimDelta,
+    intLitU32,
+    isTrivia,
+    nextSig,
+    tokIs,
+    tokText
+}
+import sema.scan_decl {
+    metaAggFieldCountOf,
+    metaAggFieldKindAt,
+    metaAggFieldValAt,
+    metaAggItemOf,
+    metaFindTypeItem,
+    metaStrEq
+}
+import std.list { List }
+import std.str { Str, strEq }
+import sema.derive {
+    MetaForEntry,
+    MetaForHeader,
+    collectMetaEntries,
+    parseMetaForHeader
+}
+import syntax.kind { Token }
+
+export func metaKindOfConst(prog: SemaProgram, idx: usize): u8 {
+    if idx < prog.metaKinds.len() {
+        return prog.metaKinds.asSlice()[idx]
+    }
+    return META_KIND_INT
+}
+
+// RFC-0008 meta integer slice: value = (offset << 32) | len into
+// prog.metaSliceVals. Deterministic, compact and hashable by contents.
+export func metaSliceLen(v: i64): usize => (v & 0xFFFFFFFF).toUsize()
+
+export func metaSliceAt(prog: SemaProgram, v: i64, idx: usize): i64 {
+    const off = (v >> 32).toUsize()
+    if idx >= metaSliceLen(v) {
+        return 0
+    }
+    return prog.metaSliceVals.get(off + idx) ?? 0
+}
+
+export func metaIsTypeKind(k: HirItemKind): bool => switch k {
+    .Struct, .Class, .LinearClass, .ViewStruct, .Enum, .Interface, .TypeAlias, .Unit, .Mixin, .SealedStruct, .DistinctStruct => true
+    _ => false
+}
+
+export func metaIntLit(src: Str, toks: Token[], idx: usize): i64 {
+    if idx >= toks.len {
+        return 0
+    }
+    const t = toks[idx]
+    const end = t.start + t.len
+    let base: u64 = 10
+    let i = t.start
+    if t.len > 2 && src[i] == b'0' {
+        const p = src[i + 1]
+        if p == b'x' || p == b'X' {
+            base = 16
+            i += 2
+        } else if p == b'b' || p == b'B' {
+            base = 2
+            i += 2
+        } else if p == b'o' || p == b'O' {
+            base = 8
+            i += 2
+        }
+    }
+    let v: u64 = 0
+    while i < end {
+        const b = src[i]
+        i += 1
+        if b == b'_' {
+            continue
+        }
+        let d: u64 = 0
+        if b >= b'0' && b <= b'9' {
+            d = (b - b'0').toU64()
+        } else if b >= b'a' && b <= b'f' {
+            d = (b - b'a' + 10).toU64()
+        } else if b >= b'A' && b <= b'F' {
+            d = (b - b'A' + 10).toU64()
+        } else {
+            break
+        }
+        v = v *% base +% d
+    }
+    return v.toI64()
+}
+
+export func metaByteLit(src: Str, toks: Token[], idx: usize): u64 {
+    if idx >= toks.len {
+        return 0
+    }
+    const t = toks[idx]
+    const end = t.start + t.len
+    let i = t.start
+    while i < end && src[i] != b'\'' {
+        i += 1
+    }
+    if i >= end {
+        return 0
+    }
+    i += 1
+    if i >= end {
+        return 0
+    }
+    if src[i] == b'\\' && i + 1 < end {
+        const e = src[i + 1]
+        return switch e {
+            b'n' => 10
+            b't' => 9
+            b'r' => 13
+            b'0' => 0
+            b'\\' => 92
+            b'\'' => 39
+            _ => e.toU64()
+        }
+    }
+    return src[i].toU64()
+}
+export func metaFindTypeAny(prog: SemaProgram, sym: u32): u32 {
+    const local = metaFindTypeItem(prog, prog.evalModIdx, sym)
+    if local != NONE_ITEM {
+        return local
+    }
+    for i in 0..prog.items.len() {
+        const it = prog.items.asSlice()[i]
+        if it.ownerItemIdx == NONE_ITEM && it.nameSym == sym && metaIsTypeKind(it.kind) {
+            return i.toU32()
+        }
+    }
+    return NONE_ITEM
+}
+
+export func metaAggEq(prog: SemaProgram, a: i64, b: i64, depth: u32): bool {
+    if a == b {
+        return true
+    }
+    if depth >= 8 {
+        return false
+    }
+    if metaAggItemOf(prog, a) != metaAggItemOf(prog, b) {
+        return false
+    }
+    const n = metaAggFieldCountOf(prog, a)
+    if n != metaAggFieldCountOf(prog, b) {
+        return false
+    }
+    for i in 0..n.toUsize() {
+        const ka = metaAggFieldKindAt(prog, a, i)
+        const kb = metaAggFieldKindAt(prog, b, i)
+        const va = metaAggFieldValAt(prog, a, i)
+        const vb = metaAggFieldValAt(prog, b, i)
+        if ka != kb {
+            return false
+        }
+        if ka == META_KIND_STR {
+            if !metaStrEq(prog, va, vb) {
+                return false
+            }
+        } else if ka == META_KIND_AGG {
+            if !metaAggEq(prog, va, vb, depth + 1) {
+                return false
+            }
+        } else if va != vb {
+            return false
+        }
+    }
+    return true
+}
+// Wave 3B (WP0): comparison layer (`== != < <= > >=`) above the bitwise
+// chain; results are 0/1 and marked boolean for meta assert / if meta.
+
+export func metaSkipLogicalOperand(src: Str, toks: Token[], inout pos: usize, stop: usize, opA: Str, opB: Str) {
+    let depth: i32 = 0
+    while pos < stop && pos < toks.len {
+        const d = delimDelta(src, toks, pos)
+        if d != 0 {
+            depth += d
+            if depth < 0 {
+                depth = 0
+            }
+            pos += 1
+            continue
+        }
+        if depth == 0 && (tokIs(src, toks, pos, opA) || tokIs(src, toks, pos, opB)) {
+            return
+        }
+        pos += 1
+    }
+}
+
+// Wave 3B (WP0): `&&` over comparison results.
+
+export func evalMetaTypeLen(
+    inout prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    from: usize,
+    stop: usize,
+    inout st: MetaEval
+): i64 uses { Alloc.Heap } {
+    const h = parseMetaForHeader(src, toks, from, stop)
+    if !h.ok || !h.hasLen {
+        st.ok = false
+        return 0
+    }
+    const itemIdx = metaFindTypeItem(prog, prog.evalModIdx, h.typeNameSym)
+    let entries = List<MetaForEntry>.new()
+    defer {
+        (move entries).free()
+    }
+    if !collectMetaEntries(prog.items.asSlice(), prog.fields.asSlice(), itemIdx, h.isVariants, inout entries) {
+        st.ok = false
+        return 0
+    }
+    return entries.len().toI64()
+}
+
+
+export func deferMetaEval(
+    inout prog: SemaProgram,
+    kind: u8,
+    nameSym: u32,
+    modSym: u32,
+    exprFrom: usize,
+    exprTo: usize,
+    atByte: usize,
+    src: Str,
+    toks: Token[]
+) uses { Alloc.Heap } {
+    const srcStart = prog.metaFuncSrc.len()
+    for i in 0..src.len {
+        prog.metaFuncSrc.push(src[i])
+    }
+    const tokBase = prog.metaFuncToks.len()
+    for j in 0..toks.len {
+        prog.metaFuncToks.push(toks[j])
+    }
+    prog.metaPending.push(MetaPendingEval {
+            kind: kind,
+            nameSym: nameSym,
+            modSym: modSym,
+            modIdx: prog.evalModIdx,
+            exprFrom: exprFrom,
+            exprTo: exprTo,
+            atByte: atByte,
+            srcStart: srcStart,
+            srcLen: src.len(),
+            tokBase: tokBase,
+            tokCount: toks.len()
+        })
+}
+
