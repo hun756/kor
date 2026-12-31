@@ -177,6 +177,87 @@ export func kriCacheActive(root: Str): bool {
 // signature is unchanged, files whose srcHash still matches a bodyClean
 // cache record skip body checking entirely (diagnostics identical by
 // construction: the file bytes are unchanged since the clean check).
+export func reconcileRealmImportDiags(
+    prog: SemaProgram,
+    db: QueryDb,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) uses { Alloc.Heap } {
+    if diags.len() == 0 {
+        return
+    }
+    let hasUnresolved = false
+    for di in 0..diags.len() {
+        const d = diags.asSlice()[di]
+        if d.kind == .UnresolvedImport && d.msgSym == 0 {
+            hasUnresolved = true
+            break
+        }
+    }
+    if !hasUnresolved {
+        return
+    }
+    let realms = RealmEnv.new()
+    let throwaway = List<SemaDiag>.new()
+    for fi in 0..db.fileCount() {
+        const fid = FileId { value: fi.toU32() }
+        const slot = db.slotAt(fid)
+        if slot.modIdx == 0xFFFFFFFF { continue }
+        collectRealmDecls(
+            inout realms,
+            db.srcSlice(fid),
+            db.tokSlice(fid),
+            db.nodeSlice(fid),
+            fi.toU32(),
+            prog.modules.asSlice()[slot.modIdx.toUsize()].modSym,
+            inout interner,
+            inout throwaway
+        )
+    }
+    (move throwaway).free()
+    let keptDiags = List<SemaDiag>.new()
+    const impSlice = prog.imports.asSlice()
+    const selSlice = prog.selectors.asSlice()
+    const modSlice = prog.modules.asSlice()
+    for di in 0..diags.len() {
+        let d = diags.asSlice()[di]
+        if d.kind == .UnresolvedImport && d.msgSym == 0 {
+            let realmHit: i32 = 0
+            for ii in 0..impSlice.len {
+                const imp = impSlice[ii]
+                if imp.fromModIdx.toUsize() >= modSlice.len { continue }
+                if modSlice[imp.fromModIdx.toUsize()].modSym != d.modSym { continue }
+                if imp.targetModIdx < 0 { continue }
+                let selected = false
+                for si in 0..imp.selCount {
+                    if imp.selStart + si < selSlice.len && selSlice[imp.selStart + si] == d.subjectSym {
+                        selected = true
+                        break
+                    }
+                }
+                if !selected { continue }
+                for ri in 0..realms.names.len() {
+                    if realms.names.asSlice()[ri] == d.subjectSym && realms.modSyms.asSlice()[ri] == imp.targetModSym {
+                        realmHit = if realms.isExported.asSlice()[ri] { 1 } else { 2 }
+                        break
+                    }
+                }
+                if realmHit != 0 { break }
+            }
+            if realmHit == 1 { continue }
+            if realmHit == 2 {
+                d.kind = .PrivateImport
+            }
+        }
+        keptDiags.push(d)
+    }
+    diags.clear()
+    for di in 0..keptDiags.len() {
+        diags.push(keptDiags.asSlice()[di])
+    }
+    (move keptDiags).free()
+}
+
 export func checkDbBodies(
     inout prog: SemaProgram,
     db: QueryDb,
@@ -207,9 +288,6 @@ export func checkDbBodies(
         )
     }
     checkCapSlices(inout prog, inout capSlices, inout interner, inout diags)
-    if diags.len() > 0 {
-        return 0
-    }
     // RFC-0017 Phase 1: fail-closed effect realms (allow-list ceilings).
     // Collected before body checks so `fn(...) realm R` signatures can resolve
     // their realm ceiling during closure/function coercion checks.
@@ -230,6 +308,54 @@ export func checkDbBodies(
         )
     }
     resolveRealmDecls(inout realms, inout interner, inout diags)
+    // RFC-0017: allow importing `export realm` declarations by name (and
+    // report `E0561` instead of `E0203` when the realm exists but is private).
+    if diags.len() > 0 {
+        let keptDiags = List<SemaDiag>.new()
+        const impSlice = prog.imports.asSlice()
+        const selSlice = prog.selectors.asSlice()
+        const modSlice = prog.modules.asSlice()
+        for di in 0..diags.len() {
+            let d = diags.asSlice()[di]
+            if d.kind == .UnresolvedImport && d.msgSym == 0 {
+                let realmHit: i32 = 0
+                for ii in 0..impSlice.len {
+                    const imp = impSlice[ii]
+                    if imp.fromModIdx.toUsize() >= modSlice.len { continue }
+                    if modSlice[imp.fromModIdx.toUsize()].modSym != d.modSym { continue }
+                    if imp.targetModIdx < 0 { continue }
+                    let selected = false
+                    for si in 0..imp.selCount {
+                        if imp.selStart + si < selSlice.len && selSlice[imp.selStart + si] == d.subjectSym {
+                            selected = true
+                            break
+                        }
+                    }
+                    if !selected { continue }
+                    for ri in 0..realms.names.len() {
+                        if realms.names.asSlice()[ri] == d.subjectSym && realms.modSyms.asSlice()[ri] == imp.targetModSym {
+                            realmHit = if realms.isExported.asSlice()[ri] { 1 } else { 2 }
+                            break
+                        }
+                    }
+                    if realmHit != 0 { break }
+                }
+                if realmHit == 1 { continue }
+                if realmHit == 2 {
+                    d.kind = .PrivateImport
+                }
+            }
+            keptDiags.push(d)
+        }
+        diags.clear()
+        for di in 0..keptDiags.len() {
+            diags.push(keptDiags.asSlice()[di])
+        }
+        (move keptDiags).free()
+    }
+    if diags.len() > 0 {
+        return 0
+    }
     prog.realmNames.clear()
     prog.realmMasks.clear()
     for rti in 0..realms.names.len() {
