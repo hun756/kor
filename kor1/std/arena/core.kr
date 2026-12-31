@@ -1,0 +1,157 @@
+module std.arena.core
+
+import core.atomic { Atomic, Ordering }
+import std.alloc { AllocErr }
+import std.arena { checkedAlignUp }
+
+// RFC-0016/0017 production chained arena core:
+//   - Unique `ArenaId` for `ScratchPool` conflict checks and `ArenaToken` binding.
+//   - `ArenaConfig` & `ArenaStats` telemetry (live, peak, committed, wasted pad, chunks, drops).
+//   - Intrusive `ChunkHeader` (lives at offset 0 of each slab — zero separate metadata alloc).
+//   - Intrusive LIFO `DropNode` (POD allocations pay 0 bytes).
+//   - `linear class ArenaToken` (zero raw `Arena*` pointer — preserves `inout` exclusivity
+//     and makes forgotten/double rewinds a compile-time error).
+
+export meta const CACHE_LINE_BYTES: usize = 64
+export meta const DEFAULT_MIN_CHUNK: usize = 16 * 1024
+export meta const DEFAULT_MAX_CHUNK: usize = 4 * 1024 * 1024
+export meta const DEFAULT_POISON_BYTE: u8 = 0xDD
+
+private static mut NEXT_ARENA_ID: u64 = 1
+
+export struct ArenaId {
+    export value: u64
+
+    export static pure func none(): ArenaId => ArenaId { value: 0 }
+
+    export static func fresh(): ArenaId uses { Atomic } {
+        const id = NEXT_ARENA_ID
+        NEXT_ARENA_ID = id +% 1
+        return ArenaId { value: id }
+    }
+
+    export pure in func isNone(): bool => this.value == 0
+}
+
+export pure func (in a: ArenaId) == (in b: ArenaId): bool => a.value == b.value
+
+export pure func (in a: ArenaId) != (in b: ArenaId): bool => a.value != b.value
+
+export struct ArenaConfig {
+    export minChunkBytes: usize
+    export maxChunkBytes: usize
+    export largeThreshold: usize
+    export maxTotalBytes: usize
+    export poisonOnRewind: bool
+
+    export static pure func compilerDefault(): ArenaConfig => ArenaConfig {
+        minChunkBytes: 64 * 1024,
+        maxChunkBytes: 8 * 1024 * 1024,
+        largeThreshold: 32 * 1024,
+        maxTotalBytes: 0,
+        poisonOnRewind: false
+    }
+
+    export static pure func frameDefault(budgetBytes: usize): ArenaConfig => ArenaConfig {
+        minChunkBytes: DEFAULT_MIN_CHUNK,
+        maxChunkBytes: DEFAULT_MAX_CHUNK,
+        largeThreshold: 8 * 1024,
+        maxTotalBytes: budgetBytes,
+        poisonOnRewind: false
+    }
+
+    export static pure func strictDebug(budgetBytes: usize): ArenaConfig => ArenaConfig {
+        minChunkBytes: 4 * 1024,
+        maxChunkBytes: 1024 * 1024,
+        largeThreshold: 2 * 1024,
+        maxTotalBytes: budgetBytes,
+        poisonOnRewind: true
+    }
+}
+
+export struct ArenaStats {
+    export liveBytes: usize
+    export peakLiveBytes: usize
+    export committedBytes: usize
+    export wastedPadBytes: usize
+    export activeChunks: u32
+    export warmChunks: u32
+    export oversizedCount: u32
+    export dropCount: u32
+    export allocCount: u64
+    export resetCount: u64
+}
+
+export struct DropNode {
+    export prev: DropNode*
+    export target: u8*
+    export dropFn: fn(u8*): void
+}
+
+export struct ChunkHeader {
+    export prev: ChunkHeader*
+    export totalBytes: usize
+    export allocAlign: usize
+    export used: usize
+    export lastPtr: u8*
+    export lastSize: usize
+    export isOversized: bool
+}
+
+export pure func chunkDataOffset(alignBytes: usize): usize ! AllocErr {
+    const minAlign: usize = if alignBytes > CACHE_LINE_BYTES {
+        alignBytes
+    } else {
+        CACHE_LINE_BYTES
+    }
+    const hdrSize = sizeOf<ChunkHeader>()
+    if minAlign == 0 || (minAlign & (minAlign - 1)) != 0 {
+        throw AllocErr.InvalidLayout
+    }
+    const mask = minAlign - 1
+    return (hdrSize + mask) & ~mask
+}
+
+// `linear class ArenaToken`: holds ZERO pointers (only opaque `usize`
+// addresses + `ArenaId` + `depth`), preserving `inout` exclusivity and
+// making forgotten/double rewinds a compile-time error (E0303 / E0302).
+export linear class ArenaToken {
+    export arenaId: ArenaId
+    export depth: u32
+    export savedActiveAddr: usize
+    export savedUsed: usize
+    export savedLastPtrAddr: usize
+    export savedLastSize: usize
+    export savedDropHeadAddr: usize
+    export savedOversizedAddr: usize
+    export savedLiveBytes: usize
+    export savedDropCount: u32
+
+    export static pure func create(
+        arenaId: ArenaId,
+        depth: u32,
+        savedActiveAddr: usize,
+        savedUsed: usize,
+        savedLastPtrAddr: usize,
+        savedLastSize: usize,
+        savedDropHeadAddr: usize,
+        savedOversizedAddr: usize,
+        savedLiveBytes: usize,
+        savedDropCount: u32
+    ): ArenaToken => ArenaToken {
+        arenaId: arenaId,
+        depth: depth,
+        savedActiveAddr: savedActiveAddr,
+        savedUsed: savedUsed,
+        savedLastPtrAddr: savedLastPtrAddr,
+        savedLastSize: savedLastSize,
+        savedDropHeadAddr: savedDropHeadAddr,
+        savedOversizedAddr: savedOversizedAddr,
+        savedLiveBytes: savedLiveBytes,
+        savedDropCount: savedDropCount
+    }
+
+    export move func consumeToken() {
+        consume(move this)
+    }
+}

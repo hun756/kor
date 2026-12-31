@@ -1,0 +1,63 @@
+module std.arena.scratch
+
+import core.atomic { Atomic }
+import std.alloc { AllocErr, FrameAllocRealm, HeapAlloc, IAllocator, MemLayout }
+import std.arena.core { ArenaConfig, ArenaId, ArenaToken }
+import std.arena.slab { SlabArena }
+
+// 2-slot conflict-free scratch arena pool (RAD Debugger / compiler pass standard).
+// `pickSlot(conflict)` always returns a slot whose `ArenaId != conflict`, and
+// `beginScratch(slot)` returns a `linear class ArenaToken`, preventing temporary
+// rewind from ever aliasing or wiping an output arena.
+
+export class ScratchPool<A: IAllocator = HeapAlloc> {
+    private slot0: SlabArena<A>
+    private slot1: SlabArena<A>
+
+    export static func create(
+        move alloc0: A,
+        move alloc1: A,
+        cfg: ArenaConfig
+    ): ScratchPool<A> uses { Atomic } => ScratchPool<A> {
+        slot0: SlabArena<A>.create(move alloc0, cfg),
+        slot1: SlabArena<A>.create(move alloc1, cfg)
+    }
+
+    export static func withHeap(cfg: ArenaConfig): ScratchPool<HeapAlloc> uses { Atomic } =>
+    ScratchPool<HeapAlloc>.create(HeapAlloc {}, HeapAlloc {}, cfg)
+
+    export pure in func slotId(slot: u8): ArenaId =>
+    if slot == 0 { this.slot0.id() } else { this.slot1.id() }
+
+    export pure in func pickSlot(conflict: ArenaId): u8 =>
+    if this.slot0.id() != conflict { 0 } else { 1 }
+
+    export inout func beginScratch(slot: u8): ArenaToken {
+        if slot == 0 {
+            return this.slot0.beginScope()
+        }
+        return this.slot1.beginScope()
+    }
+
+    // TODO(kor1-E0276): uses A.allocate
+    export inout func allocIn(slot: u8, layout: MemLayout): u8* ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
+        if slot == 0 {
+            return try this.slot0.allocate(layout)
+        }
+        return try this.slot1.allocate(layout)
+    }
+
+    realm FrameAllocRealm
+    export inout func endScratch(slot: u8, move tok: ArenaToken) uses { Reclaim.Local } {
+        if slot == 0 {
+            this.slot0.rewind(move tok)
+        } else {
+            this.slot1.rewind(move tok)
+        }
+    }
+
+    export inout func trimAll(keepPerSlotBytes: usize) uses { Reclaim.Memory } {
+        this.slot0.trim(keepPerSlotBytes)
+        this.slot1.trim(keepPerSlotBytes)
+    }
+}
