@@ -519,6 +519,25 @@ fn sys_rt_extern_count_reduced_and_check_types_split_verified() {
 }
 
 #[test]
+fn kor1_rejects_retired_forbids_syntax() {
+    let kor1 = build_kor1_stage1();
+    let tmp = std::env::temp_dir().join("kor1_forbids_retired_test.kr");
+    std::fs::write(&tmp, "module main\nfunc legacy() forbids { Blocking } {}\nexport func main(): i32 => 0\n").unwrap();
+    let out = Command::new(kor1)
+        .args(["check", "--machine"])
+        .arg(&tmp)
+        .output()
+        .expect("run kor1 check --machine");
+    let _ = std::fs::remove_file(&tmp);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "kor1 must reject retired `forbids` syntax; stdout={stdout}");
+    assert!(
+        stdout.contains("KOR1_CHECK_PARSE_FAIL"),
+        "expected KOR1_CHECK_PARSE_FAIL for retired `forbids`, got: {stdout}"
+    );
+}
+
+#[test]
 fn flagship_sim_opaque_handle_zero_rt_ctx_and_bit_exact_checksum() {
     let root = kor1_root();
     let sim = root.join("examples/flagship_sim/sim.kr");
