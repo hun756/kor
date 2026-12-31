@@ -1,0 +1,279 @@
+module std.alloc.compose
+
+import core.intrinsics { memMove, memSet }
+import std.alloc.core {
+    AllocErr,
+    FrameAllocRealm,
+    HeapAllocRealm,
+    IAllocator,
+    ISIZE_MAX,
+    MemLayout,
+    RawSpan,
+    checkedAlignUp
+}
+
+export struct FallbackAlloc<P: IAllocator, S: IAllocator> : IAllocator {
+    export primary: P
+    export secondary: S
+
+    export inout func allocate(layout: MemLayout): RawSpan ! AllocErr uses { this.primary.allocate, this.secondary.allocate } {
+        return this.primary.allocate(layout) catch (e) => this.secondary.allocate(layout) catch (e2) => throw e2
+    }
+
+    export inout func allocateZeroed(layout: MemLayout): RawSpan ! AllocErr uses { this.primary.allocate, this.secondary.allocate } {
+        const span = try this.allocate(layout)
+        if !layout.isZeroSized() { raw { memSet(span.ptr, 0, layout.size()) } }
+        return span
+    }
+
+    export inout func tryResizeInPlace(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): bool =>
+        if this.primary.owns(ptr) {
+            this.primary.tryResizeInPlace(ptr, oldLayout, newLayout)
+        } else {
+            this.secondary.tryResizeInPlace(ptr, oldLayout, newLayout)
+        }
+
+    export inout func grow(
+        ptr: u8*,
+        oldLayout: MemLayout,
+        newLayout: MemLayout
+    ): RawSpan ! AllocErr uses { this.primary.grow, this.primary.deallocate, this.secondary.allocate, this.secondary.grow } {
+        if this.primary.owns(ptr) {
+            return this.primary.grow(ptr, oldLayout, newLayout) catch (e) => {
+                const np = this.secondary.allocate(newLayout) catch (e2) => throw e2
+                if !oldLayout.isZeroSized() {
+                    raw { memMove(np.ptr, ptr, oldLayout.size()) }
+                    this.primary.deallocate(ptr, oldLayout)
+                }
+                return np
+            }
+        }
+        return this.secondary.grow(ptr, oldLayout, newLayout) catch (e) => throw e
+    }
+
+    export inout func growZeroed(
+        ptr: u8*,
+        oldLayout: MemLayout,
+        newLayout: MemLayout
+    ): RawSpan ! AllocErr uses { this.primary.grow, this.primary.deallocate, this.secondary.allocate, this.secondary.grow } {
+        const span = try this.grow(ptr, oldLayout, newLayout)
+        if newLayout.size() > oldLayout.size() {
+            raw { memSet(span.ptr.wrappingAdd(oldLayout.size()), 0, newLayout.size() - oldLayout.size()) }
+        }
+        return span
+    }
+
+    export inout func shrink(
+        ptr: u8*,
+        oldLayout: MemLayout,
+        newLayout: MemLayout
+    ): RawSpan ! AllocErr uses { this.primary.shrink, this.secondary.shrink } {
+        if this.primary.owns(ptr) {
+            return this.primary.shrink(ptr, oldLayout, newLayout) catch (e) => throw e
+        }
+        return this.secondary.shrink(ptr, oldLayout, newLayout) catch (e) => throw e
+    }
+
+    export inout func deallocate(ptr: u8*, layout: MemLayout) uses { this.primary.deallocate, this.secondary.deallocate } {
+        if layout.isZeroSized() { return }
+        if this.primary.owns(ptr) {
+            this.primary.deallocate(ptr, layout)
+        } else {
+            this.secondary.deallocate(ptr, layout)
+        }
+    }
+
+    export pure in func owns(ptr: u8*): bool => this.primary.owns(ptr) || this.secondary.owns(ptr)
+}
+
+export struct SegregatedAlloc<Small: IAllocator, Large: IAllocator> : IAllocator {
+    export thresholdBytes: usize
+    export small: Small
+    export large: Large
+
+    export inout func allocate(layout: MemLayout): RawSpan ! AllocErr uses { this.small.allocate, this.large.allocate } {
+        if layout.size() <= this.thresholdBytes {
+            return this.small.allocate(layout) catch (e) => throw e
+        }
+        return this.large.allocate(layout) catch (e) => throw e
+    }
+
+    export inout func allocateZeroed(layout: MemLayout): RawSpan ! AllocErr uses { this.small.allocate, this.large.allocate } {
+        const span = try this.allocate(layout)
+        if !layout.isZeroSized() { raw { memSet(span.ptr, 0, layout.size()) } }
+        return span
+    }
+
+    export inout func tryResizeInPlace(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): bool =>
+        if this.small.owns(ptr) {
+            newLayout.size() <= this.thresholdBytes && this.small.tryResizeInPlace(ptr, oldLayout, newLayout)
+        } else {
+            this.large.tryResizeInPlace(ptr, oldLayout, newLayout)
+        }
+
+    export inout func grow(
+        ptr: u8*,
+        oldLayout: MemLayout,
+        newLayout: MemLayout
+    ): RawSpan ! AllocErr uses { this.small.grow, this.small.deallocate, this.large.allocate, this.large.grow } {
+        if this.small.owns(ptr) {
+            if newLayout.size() <= this.thresholdBytes {
+                return this.small.grow(ptr, oldLayout, newLayout) catch (e) => throw e
+            }
+            const np = this.large.allocate(newLayout) catch (e) => throw e
+            if !oldLayout.isZeroSized() {
+                raw { memMove(np.ptr, ptr, oldLayout.size()) }
+                this.small.deallocate(ptr, oldLayout)
+            }
+            return np
+        }
+        return this.large.grow(ptr, oldLayout, newLayout) catch (e) => throw e
+    }
+
+    export inout func growZeroed(
+        ptr: u8*,
+        oldLayout: MemLayout,
+        newLayout: MemLayout
+    ): RawSpan ! AllocErr uses { this.small.grow, this.small.deallocate, this.large.allocate, this.large.grow } {
+        const span = try this.grow(ptr, oldLayout, newLayout)
+        if newLayout.size() > oldLayout.size() {
+            raw { memSet(span.ptr.wrappingAdd(oldLayout.size()), 0, newLayout.size() - oldLayout.size()) }
+        }
+        return span
+    }
+
+    export inout func shrink(
+        ptr: u8*,
+        oldLayout: MemLayout,
+        newLayout: MemLayout
+    ): RawSpan ! AllocErr uses { this.small.shrink, this.large.shrink } {
+        if this.small.owns(ptr) {
+            return this.small.shrink(ptr, oldLayout, newLayout) catch (e) => throw e
+        }
+        return this.large.shrink(ptr, oldLayout, newLayout) catch (e) => throw e
+    }
+
+    export inout func deallocate(ptr: u8*, layout: MemLayout) uses { this.small.deallocate, this.large.deallocate } {
+        if layout.isZeroSized() { return }
+        if this.small.owns(ptr) {
+            this.small.deallocate(ptr, layout)
+        } else {
+            this.large.deallocate(ptr, layout)
+        }
+    }
+
+    export pure in func owns(ptr: u8*): bool => this.small.owns(ptr) || this.large.owns(ptr)
+}
+
+struct AlignedTag {
+    rawBase: u8*
+    totalSize: usize
+}
+
+export struct AlignedAdapter<Inner: IAllocator> : IAllocator {
+    export inner: Inner
+    export nativeAlign: usize
+
+    export inout func allocate(layout: MemLayout): RawSpan ! AllocErr uses this.inner.allocate {
+        if layout.isZeroSized() { return RawSpan.empty(layout) }
+        if layout.align() <= this.nativeAlign {
+            return this.inner.allocate(layout) catch (e) => throw e
+        }
+        const tagSize = sizeOf<AlignedTag>()
+        const extra = (layout.align() - 1) + tagSize
+        if layout.size() > ISIZE_MAX - extra { throw AllocErr.CapacityOverflow }
+        const totalLay = try MemLayout.checked(layout.size() + extra, this.nativeAlign)
+        const span = this.inner.allocate(totalLay) catch (e) => throw e
+        const minUser = span.ptr.addr() + tagSize
+        const userAddr = checkedAlignUp(minUser, layout.align()) ?? throw AllocErr.CapacityOverflow
+        raw {
+            const tagPtr = ptrFromAddr<AlignedTag>(userAddr - tagSize)
+            tagPtr.writeInit(AlignedTag { rawBase: span.ptr, totalSize: totalLay.size() })
+        }
+        return RawSpan { ptr: raw { ptrFromAddr<u8>(userAddr) }, usableBytes: layout.size() }
+    }
+
+    export inout func allocateZeroed(layout: MemLayout): RawSpan ! AllocErr uses this.inner.allocate {
+        const span = try this.allocate(layout)
+        if !layout.isZeroSized() { raw { memSet(span.ptr, 0, layout.size()) } }
+        return span
+    }
+
+    export inout func tryResizeInPlace(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): bool =>
+        oldLayout.align() <= this.nativeAlign
+        && newLayout.align() <= this.nativeAlign
+        && this.inner.tryResizeInPlace(ptr, oldLayout, newLayout)
+
+    export inout func grow(
+        ptr: u8*,
+        oldLayout: MemLayout,
+        newLayout: MemLayout
+    ): RawSpan ! AllocErr uses { this.inner.allocate, this.inner.grow, this.inner.deallocate } {
+        if oldLayout.align() <= this.nativeAlign && newLayout.align() <= this.nativeAlign {
+            return this.inner.grow(ptr, oldLayout, newLayout) catch (e) => throw e
+        }
+        const np = try this.allocate(newLayout)
+        if !oldLayout.isZeroSized() {
+            raw { memMove(np.ptr, ptr, oldLayout.size()) }
+            this.deallocate(ptr, oldLayout)
+        }
+        return np
+    }
+
+    export inout func growZeroed(
+        ptr: u8*,
+        oldLayout: MemLayout,
+        newLayout: MemLayout
+    ): RawSpan ! AllocErr uses { this.inner.allocate, this.inner.grow, this.inner.deallocate } {
+        const span = try this.grow(ptr, oldLayout, newLayout)
+        if newLayout.size() > oldLayout.size() {
+            raw { memSet(span.ptr.wrappingAdd(oldLayout.size()), 0, newLayout.size() - oldLayout.size()) }
+        }
+        return span
+    }
+
+    export inout func shrink(
+        ptr: u8*,
+        oldLayout: MemLayout,
+        newLayout: MemLayout
+    ): RawSpan ! AllocErr uses { this.inner.allocate, this.inner.shrink, this.inner.deallocate } {
+        if oldLayout.align() <= this.nativeAlign && newLayout.align() <= this.nativeAlign {
+            return this.inner.shrink(ptr, oldLayout, newLayout) catch (e) => throw e
+        }
+        if newLayout.isZeroSized() {
+            this.deallocate(ptr, oldLayout)
+            return RawSpan.empty(newLayout)
+        }
+        const np = try this.allocate(newLayout)
+        raw { memMove(np.ptr, ptr, newLayout.size()) }
+        this.deallocate(ptr, oldLayout)
+        return np
+    }
+
+    export inout func deallocate(ptr: u8*, layout: MemLayout) uses this.inner.deallocate {
+        if layout.isZeroSized() { return }
+        if layout.align() <= this.nativeAlign {
+            this.inner.deallocate(ptr, layout)
+            return
+        }
+        let rawBase: u8* = raw { ptrNull<u8>() }
+        let totalSize: usize = 0
+        raw {
+            const tagPtr = ptrFromAddr<AlignedTag>(ptr.addr() - sizeOf<AlignedTag>())
+            rawBase = tagPtr.*.rawBase
+            totalSize = tagPtr.*.totalSize
+        }
+        const totalLay = MemLayout.checked(totalSize, this.nativeAlign) catch (e) => MemLayout.empty()
+        this.inner.deallocate(rawBase, totalLay)
+    }
+
+    export pure in func owns(ptr: u8*): bool => this.inner.owns(ptr)
+}
+
+export type AnyAlloc = dyn IAllocator.{
+    allocate, allocateZeroed, tryResizeInPlace, grow, growZeroed, shrink, deallocate, owns
+} realm HeapAllocRealm
+
+export type AnyFrameAlloc = dyn IAllocator.{
+    allocate, allocateZeroed, tryResizeInPlace, grow, growZeroed, shrink, deallocate, owns
+} realm FrameAllocRealm

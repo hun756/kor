@@ -1,0 +1,311 @@
+module std.alloc.bump
+
+import core.intrinsics { memMove, memSet }
+import std.alloc.core {
+    AllocErr,
+    AllocPureRealm,
+    FrameAllocRealm,
+    IAllocator,
+    MemLayout,
+    MemViolation,
+    RawSpan,
+    checkedAlignUp,
+    trapMemViolation
+}
+
+export meta const BUMP_POISON_BYTE: u8   = 0xDD
+private meta const STACK_LIVE_MAGIC: u64 = 0x4B4F525F53544B31 // "KOR_STK1"
+
+export struct BumpState {
+    export base: u8*
+    export cap: usize
+    export used: usize
+    export peak: usize
+    export lastPtr: u8*
+    export lastSize: usize
+    export depth: u32
+    export poisonOnRewind: bool
+}
+
+// `linear class BumpScope`: forgotten rewind is a compile-time error (E0303).
+export linear class BumpScope {
+    export savedUsed: usize
+    export savedLastPtrAddr: usize
+    export savedLastSize: usize
+    export savedDepth: u32
+
+    static pure func open(in s: BumpState, nextDepth: u32): BumpScope =>
+        BumpScope {
+            savedUsed: s.used,
+            savedLastPtrAddr: s.lastPtr.addr(),
+            savedLastSize: s.lastSize,
+            savedDepth: nextDepth
+        }
+}
+
+export class FixedBufAlloc : IAllocator {
+    private state: BumpState
+
+    export static pure func over(inout buf: u8[], poisonOnRewind: bool): FixedBufAlloc =>
+        FixedBufAlloc {
+            state: BumpState {
+                base: raw { buf.ptr }, cap: buf.len, used: 0, peak: 0,
+                lastPtr: raw { ptrNull<u8>() }, lastSize: 0, depth: 0, poisonOnRewind: poisonOnRewind
+            }
+        }
+
+    export pure in func usedBytes(): usize => this.state.used
+    export pure in func peakBytes(): usize => this.state.peak
+    export pure in func remainingBytes(): usize => this.state.cap - this.state.used
+
+    export inout func beginScope(): BumpScope {
+        this.state.depth += 1
+        return BumpScope.open(this.state, this.state.depth)
+    }
+
+    realm FrameAllocRealm
+    export inout func rewind(move scope: BumpScope) uses { Reclaim.Local } {
+        const savedUsed = scope.savedUsed
+        const savedLastAddr = scope.savedLastPtrAddr
+        const savedLastS = scope.savedLastSize
+        const expectedDepth = scope.savedDepth
+        consume(move scope)
+        if expectedDepth != this.state.depth { trapMemViolation(.OutOfOrderScope) }
+        this.state.depth -= 1
+        if this.state.poisonOnRewind && this.state.used > savedUsed {
+            raw { memSet(this.state.base.wrappingAdd(savedUsed), BUMP_POISON_BYTE, this.state.used - savedUsed) }
+        }
+        this.state.used = savedUsed
+        this.state.lastPtr = raw { ptrFromAddr<u8>(savedLastAddr) }
+        this.state.lastSize = savedLastS
+    }
+
+    export inout func commit(move scope: BumpScope) {
+        const expectedDepth = scope.savedDepth
+        consume(move scope)
+        if expectedDepth != this.state.depth { trapMemViolation(.OutOfOrderScope) }
+        this.state.depth -= 1
+    }
+
+    realm FrameAllocRealm
+    export inout func reset() uses { Reclaim.Local } {
+        if this.state.depth != 0 { trapMemViolation(.OutOfOrderScope) }
+        if this.state.poisonOnRewind && this.state.used > 0 {
+            raw { memSet(this.state.base, BUMP_POISON_BYTE, this.state.used) }
+        }
+        this.state.used = 0
+        this.state.lastPtr = raw { ptrNull<u8>() }
+        this.state.lastSize = 0
+    }
+
+    realm FrameAllocRealm
+    export inout func allocate(layout: MemLayout): RawSpan ! AllocErr uses { Alloc.Frame } {
+        if layout.isZeroSized() { return RawSpan.empty(layout) }
+        const aligned = checkedAlignUp(this.state.used, layout.align()) ?? throw AllocErr.OutOfMemory
+        if aligned > this.state.cap || layout.size() > this.state.cap - aligned {
+            throw AllocErr.OutOfMemory
+        }
+        const newUsed = aligned + layout.size()
+        const ptr = raw { this.state.base.wrappingAdd(aligned) }
+        this.state.used = newUsed
+        if newUsed > this.state.peak { this.state.peak = newUsed }
+        this.state.lastPtr = ptr
+        this.state.lastSize = layout.size()
+        return RawSpan { ptr: ptr, usableBytes: layout.size() }
+    }
+
+    realm FrameAllocRealm
+    export inout func allocateZeroed(layout: MemLayout): RawSpan ! AllocErr uses { Alloc.Frame } {
+        const span = try this.allocate(layout)
+        if !layout.isZeroSized() { raw { memSet(span.ptr, 0, layout.size()) } }
+        return span
+    }
+
+    realm FrameAllocRealm
+    export inout func tryResizeInPlace(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): bool {
+        if newLayout.align() > oldLayout.align() { return false }
+        const isTail = this.state.lastPtr.addr() == ptr.addr() && this.state.lastSize == oldLayout.size()
+        if newLayout.size() <= oldLayout.size() {
+            if isTail {
+                this.state.used -= (oldLayout.size() - newLayout.size())
+                this.state.lastSize = newLayout.size()
+            }
+            return true
+        }
+        if !isTail { return false }
+        const delta = newLayout.size() - oldLayout.size()
+        if delta > this.state.cap - this.state.used { return false }
+        this.state.used += delta
+        if this.state.used > this.state.peak { this.state.peak = this.state.used }
+        this.state.lastSize = newLayout.size()
+        return true
+    }
+
+    realm FrameAllocRealm
+    export inout func grow(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): RawSpan ! AllocErr uses { Alloc.Frame } {
+        if newLayout.size() < oldLayout.size() { throw AllocErr.InvalidLayout }
+        if this.tryResizeInPlace(ptr, oldLayout, newLayout) {
+            return RawSpan { ptr: ptr, usableBytes: newLayout.size() }
+        }
+        const np = try this.allocate(newLayout)
+        if !oldLayout.isZeroSized() { raw { memMove(np.ptr, ptr, oldLayout.size()) } }
+        return np
+    }
+
+    realm FrameAllocRealm
+    export inout func growZeroed(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): RawSpan ! AllocErr uses { Alloc.Frame } {
+        const span = try this.grow(ptr, oldLayout, newLayout)
+        if newLayout.size() > oldLayout.size() {
+            raw { memSet(span.ptr.wrappingAdd(oldLayout.size()), 0, newLayout.size() - oldLayout.size()) }
+        }
+        return span
+    }
+
+    realm FrameAllocRealm
+    export inout func shrink(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): RawSpan ! AllocErr uses { Alloc.Frame } {
+        if newLayout.size() > oldLayout.size() { throw AllocErr.InvalidLayout }
+        if newLayout.isZeroSized() {
+            const _ = this.tryResizeInPlace(ptr, oldLayout, newLayout)
+            return RawSpan.empty(newLayout)
+        }
+        if this.tryResizeInPlace(ptr, oldLayout, newLayout) {
+            return RawSpan { ptr: ptr, usableBytes: newLayout.size() }
+        }
+        const np = try this.allocate(newLayout)
+        raw { memMove(np.ptr, ptr, newLayout.size()) }
+        return np
+    }
+
+    realm AllocPureRealm
+    export inout func deallocate(ptr: u8*, layout: MemLayout) {}
+
+    realm AllocPureRealm
+    export pure in func owns(ptr: u8*): bool {
+        const a = ptr.addr()
+        const b = this.state.base.addr()
+        return a >= b && a < b + this.state.cap
+    }
+}
+
+struct StackHeader {
+    magic: u64
+    prevUsed: usize
+}
+
+export class LifoStackAlloc : IAllocator {
+    private base: u8*
+    private cap: usize
+    private used: usize
+    private peak: usize
+
+    export static pure func over(inout buf: u8[]): LifoStackAlloc =>
+        LifoStackAlloc { base: raw { buf.ptr }, cap: buf.len, used: 0, peak: 0 }
+
+    export pure in func usedBytes(): usize => this.used
+    export pure in func peakBytes(): usize => this.peak
+
+    realm FrameAllocRealm
+    export inout func allocate(layout: MemLayout): RawSpan ! AllocErr uses { Alloc.Frame } {
+        if layout.isZeroSized() { return RawSpan.empty(layout) }
+        const hdrSize = sizeOf<StackHeader>()
+        const reqAlign = if layout.align() >= alignOf<StackHeader>() { layout.align() } else { alignOf<StackHeader>() }
+        const baseAddr = this.base.addr()
+        if hdrSize > this.cap - this.used { throw AllocErr.OutOfMemory }
+        const minUserAddr = baseAddr + this.used + hdrSize
+        const userAddr = checkedAlignUp(minUserAddr, reqAlign) ?? throw AllocErr.OutOfMemory
+        const userOff = userAddr - baseAddr
+        if userOff > this.cap || layout.size() > this.cap - userOff {
+            throw AllocErr.OutOfMemory
+        }
+        raw {
+            const hdrPtr = ptrFromAddr<StackHeader>(userAddr - hdrSize)
+            hdrPtr.writeInit(StackHeader { magic: STACK_LIVE_MAGIC, prevUsed: this.used })
+        }
+        this.used = userOff + layout.size()
+        if this.used > this.peak { this.peak = this.used }
+        return RawSpan { ptr: raw { ptrFromAddr<u8>(userAddr) }, usableBytes: layout.size() }
+    }
+
+    realm FrameAllocRealm
+    export inout func allocateZeroed(layout: MemLayout): RawSpan ! AllocErr uses { Alloc.Frame } {
+        const span = try this.allocate(layout)
+        if !layout.isZeroSized() { raw { memSet(span.ptr, 0, layout.size()) } }
+        return span
+    }
+
+    realm FrameAllocRealm
+    export inout func tryResizeInPlace(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): bool {
+        if newLayout.align() > oldLayout.align() { return false }
+        const isTop = ptr.addr() + oldLayout.size() == this.base.addr() + this.used
+        if !isTop { return newLayout.size() <= oldLayout.size() }
+        if newLayout.size() <= oldLayout.size() {
+            this.used -= (oldLayout.size() - newLayout.size())
+            return true
+        }
+        const delta = newLayout.size() - oldLayout.size()
+        if delta > this.cap - this.used { return false }
+        this.used += delta
+        if this.used > this.peak { this.peak = this.used }
+        return true
+    }
+
+    realm FrameAllocRealm
+    export inout func grow(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): RawSpan ! AllocErr uses { Alloc.Frame } {
+        if newLayout.size() < oldLayout.size() { throw AllocErr.InvalidLayout }
+        if this.tryResizeInPlace(ptr, oldLayout, newLayout) { return RawSpan { ptr: ptr, usableBytes: newLayout.size() } }
+        const np = try this.allocate(newLayout)
+        if !oldLayout.isZeroSized() { raw { memMove(np.ptr, ptr, oldLayout.size()) } }
+        return np
+    }
+
+    realm FrameAllocRealm
+    export inout func growZeroed(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): RawSpan ! AllocErr uses { Alloc.Frame } {
+        const span = try this.grow(ptr, oldLayout, newLayout)
+        if newLayout.size() > oldLayout.size() {
+            raw { memSet(span.ptr.wrappingAdd(oldLayout.size()), 0, newLayout.size() - oldLayout.size()) }
+        }
+        return span
+    }
+
+    realm FrameAllocRealm
+    export inout func shrink(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): RawSpan ! AllocErr uses { Alloc.Frame } {
+        if newLayout.size() > oldLayout.size() { throw AllocErr.InvalidLayout }
+        if newLayout.isZeroSized() {
+            this.deallocate(ptr, oldLayout)
+            return RawSpan.empty(newLayout)
+        }
+        if this.tryResizeInPlace(ptr, oldLayout, newLayout) { return RawSpan { ptr: ptr, usableBytes: newLayout.size() } }
+        const np = try this.allocate(newLayout)
+        raw { memMove(np.ptr, ptr, newLayout.size()) }
+        return np
+    }
+
+    realm AllocPureRealm
+    export inout func deallocate(ptr: u8*, layout: MemLayout) {
+        if layout.isZeroSized() { return }
+        const baseAddr = this.base.addr()
+        const ptrAddr = ptr.addr()
+        if !this.owns(ptr) || ptrAddr < baseAddr + sizeOf<StackHeader>() {
+            trapMemViolation(.WildPointer)
+        }
+        if ptrAddr + layout.size() != baseAddr + this.used {
+            return
+        }
+        let prevUsed: usize = 0
+        raw {
+            let hdrPtr = ptrFromAddr<StackHeader>(ptrAddr - sizeOf<StackHeader>())
+            if hdrPtr.*.magic != STACK_LIVE_MAGIC { trapMemViolation(.WildPointer) }
+            prevUsed = hdrPtr.*.prevUsed
+            hdrPtr.*.magic = 0
+            hdrPtr.*.prevUsed = 0
+        }
+        this.used = prevUsed
+    }
+
+    realm AllocPureRealm
+    export pure in func owns(ptr: u8*): bool {
+        const a = ptr.addr()
+        const b = this.base.addr()
+        return a >= b && a < b + this.cap
+    }
+}

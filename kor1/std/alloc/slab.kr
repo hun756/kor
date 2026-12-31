@@ -1,0 +1,362 @@
+module std.alloc.slab
+
+import core.intrinsics { memMove, memSet }
+import std.alloc.core {
+    AllocErr,
+    CACHE_LINE_BYTES,
+    HeapAlloc,
+    IAllocator,
+    MemLayout,
+    MemViolation,
+    RawSpan,
+    trapMemViolation
+}
+
+export meta const SLAB_NUM_BINS: usize  = 8
+export meta const SLAB_MAX_CLASS: usize = 2048
+private meta const SLAB_PAGE_MAGIC: u64 = 0x4B4F525F534C4142 // "KOR_SLAB"
+
+// Exactly 1 CPU cache line (64 B on 64-bit) — lives at offset 0 of each slab page.
+struct SlabPageHeader {
+    magic: u64
+    freeMask: u64      // 1 = free slot, 0 = live slot (`TZCNT` -> O(1) alloc)
+    prev: u8*
+    next: u8*
+    bin: u8
+    slotCount: u8      // 60..63 -> `(1 << slotCount) - 1` never overflows
+    inPartial: u8
+    pad0: u8
+    liveCount: u32
+    pageBytes: usize   // 64 * stride (size == align -> single-AND header lookup)
+    dataOffset: usize  // max(64, stride)
+    stride: usize      // 16 << bin
+}
+
+@inline(.always)
+pure func binStride(bin: usize): usize => 16 << bin
+
+@inline(.always)
+pure func binPageBytes(bin: usize): usize => 1024 << bin
+
+@inline(.always)
+pure func binDataOffset(bin: usize): usize {
+    const s = binStride(bin)
+    return if s > CACHE_LINE_BYTES { s } else { CACHE_LINE_BYTES }
+}
+
+@inline(.always)
+export pure func sizeToBin(effSize: usize): usize {
+    if effSize <= 16 { return 0 }
+    if effSize <= 32 { return 1 }
+    if effSize <= 64 { return 2 }
+    if effSize <= 128 { return 3 }
+    if effSize <= 256 { return 4 }
+    if effSize <= 512 { return 5 }
+    if effSize <= 1024 { return 6 }
+    return 7
+}
+
+export struct SlabStats {
+    export liveSlots: u64
+    export liveBytes: usize
+    export activePages: u32
+    export warmPages: u32
+    export inPlaceResizes: u64
+    export largeBypasses: u64
+}
+
+export class SizeClassAlloc<Upstream: IAllocator = HeapAlloc> : IAllocator {
+    private upstream: Upstream
+    private partialHead: usize[8]
+    private warmPage: usize[8]
+    private statsVal: SlabStats
+
+    export static pure func create(move upstream: Upstream): SizeClassAlloc<Upstream> =>
+        SizeClassAlloc<Upstream> {
+            upstream: move upstream,
+            partialHead: [0; 8],
+            warmPage: [0; 8],
+            statsVal: SlabStats {
+                liveSlots: 0, liveBytes: 0, activePages: 0,
+                warmPages: 0, inPlaceResizes: 0, largeBypasses: 0
+            }
+        }
+
+    export static pure func withHeap(): SizeClassAlloc<HeapAlloc> =>
+        SizeClassAlloc<HeapAlloc>.create(HeapAlloc {})
+
+    export pure in func stats(): SlabStats => this.statsVal
+
+    // O(1) in-place intrusive list links (zero 64 B header copies).
+    inout func linkPartial(bin: usize, pagePtr: u8*) {
+        const oldHead: u8* = raw { ptrFromAddr<u8>(this.partialHead[bin]) }
+        raw {
+            let hdr = pagePtr.cast<SlabPageHeader>()
+            hdr.*.prev = ptrNull<u8>()
+            hdr.*.next = oldHead
+            hdr.*.inPartial = 1
+        }
+        if oldHead.addr() != 0 {
+            raw {
+                let oldHdr = oldHead.cast<SlabPageHeader>()
+                oldHdr.*.prev = pagePtr
+            }
+        }
+        this.partialHead[bin] = pagePtr.addr()
+    }
+
+    inout func unlinkPartial(bin: usize, pagePtr: u8*) {
+        const inList = raw { pagePtr.cast<SlabPageHeader>().*.inPartial }
+        if inList == 0 { return }
+        const p = raw { pagePtr.cast<SlabPageHeader>().*.prev }
+        const n = raw { pagePtr.cast<SlabPageHeader>().*.next }
+        if p.addr() == 0 {
+            this.partialHead[bin] = n.addr()
+        } else {
+            raw {
+                let pHdr = p.cast<SlabPageHeader>()
+                pHdr.*.next = n
+            }
+        }
+        if n.addr() != 0 {
+            raw {
+                let nHdr = n.cast<SlabPageHeader>()
+                nHdr.*.prev = p
+            }
+        }
+        raw {
+            let hdr = pagePtr.cast<SlabPageHeader>()
+            hdr.*.prev = ptrNull<u8>()
+            hdr.*.next = ptrNull<u8>()
+            hdr.*.inPartial = 0
+        }
+    }
+
+    inout func acquirePage(bin: usize): u8* ! AllocErr uses this.upstream.allocate {
+        if this.warmPage[bin] != 0 {
+            const wAddr = this.warmPage[bin]
+            this.warmPage[bin] = 0
+            const p: u8* = raw { ptrFromAddr<u8>(wAddr) }
+            this.statsVal.warmPages -= 1
+            this.statsVal.activePages += 1
+            this.linkPartial(bin, p)
+            return p
+        }
+
+        const pBytes = binPageBytes(bin)
+        const lay = try MemLayout.checked(pBytes, pBytes)
+        const span = this.upstream.allocate(lay) catch (e) => throw e
+        const stride = binStride(bin)
+        const dataOff = binDataOffset(bin)
+        const slots = ((pBytes - dataOff) / stride).toU8()
+        const one64: u64 = 1
+        const fullMask: u64 = (one64 << slots.toU64()) - 1
+
+        raw {
+            span.ptr.cast<SlabPageHeader>().writeInit(SlabPageHeader {
+                magic: SLAB_PAGE_MAGIC,
+                freeMask: fullMask,
+                prev: ptrNull<u8>(),
+                next: ptrNull<u8>(),
+                bin: bin.toU8(),
+                slotCount: slots,
+                inPartial: 0,
+                pad0: 0,
+                liveCount: 0,
+                pageBytes: pBytes,
+                dataOffset: dataOff,
+                stride: stride
+            })
+        }
+        this.statsVal.activePages += 1
+        this.linkPartial(bin, span.ptr)
+        return span.ptr
+    }
+
+    export inout func allocate(layout: MemLayout): RawSpan ! AllocErr uses this.upstream.allocate {
+        if layout.isZeroSized() { return RawSpan.empty(layout) }
+        const effSize = if layout.size() >= layout.align() { layout.size() } else { layout.align() }
+        if effSize > SLAB_MAX_CLASS {
+            this.statsVal.largeBypasses += 1
+            return this.upstream.allocate(layout) catch (e) => throw e
+        }
+
+        const bin = sizeToBin(effSize)
+        let pagePtr: u8* = raw { ptrFromAddr<u8>(this.partialHead[bin]) }
+        if pagePtr.addr() == 0 {
+            pagePtr = try this.acquirePage(bin)
+        }
+
+        let idx: u32 = 0
+        let becameFull = false
+        let dataOff: usize = 0
+        let stride: usize = 0
+        const one64b: u64 = 1
+        raw {
+            let hdr = pagePtr.cast<SlabPageHeader>()
+            idx = hdr.*.freeMask.trailingZeros()
+            hdr.*.freeMask &= ~(one64b << idx.toU64())
+            hdr.*.liveCount += 1
+            becameFull = hdr.*.freeMask == 0
+            dataOff = hdr.*.dataOffset
+            stride = hdr.*.stride
+        }
+        if becameFull { this.unlinkPartial(bin, pagePtr) }
+
+        const slotPtr = raw { pagePtr.wrappingAdd(dataOff + (idx.toUsize() << (4 + bin))) }
+        this.statsVal.liveSlots += 1
+        this.statsVal.liveBytes += stride
+        return RawSpan { ptr: slotPtr, usableBytes: stride }
+    }
+
+    export inout func allocateZeroed(layout: MemLayout): RawSpan ! AllocErr uses this.upstream.allocate {
+        const span = try this.allocate(layout)
+        if !layout.isZeroSized() { raw { memSet(span.ptr, 0, layout.size()) } }
+        return span
+    }
+
+    export inout func tryResizeInPlace(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): bool {
+        if oldLayout.isZeroSized() || newLayout.isZeroSized() {
+            return oldLayout.isZeroSized() && newLayout.isZeroSized()
+        }
+        const oldEff = if oldLayout.size() >= oldLayout.align() { oldLayout.size() } else { oldLayout.align() }
+        const newEff = if newLayout.size() >= newLayout.align() { newLayout.size() } else { newLayout.align() }
+        if oldEff > SLAB_MAX_CLASS {
+            return newEff > SLAB_MAX_CLASS && this.upstream.tryResizeInPlace(ptr, oldLayout, newLayout)
+        }
+        if newEff > SLAB_MAX_CLASS { return false }
+        if sizeToBin(oldEff) == sizeToBin(newEff) {
+            this.statsVal.inPlaceResizes += 1
+            return true
+        }
+        return false
+    }
+
+    export inout func grow(
+        ptr: u8*,
+        oldLayout: MemLayout,
+        newLayout: MemLayout
+    ): RawSpan ! AllocErr uses { this.upstream.allocate, this.upstream.deallocate } {
+        if newLayout.size() < oldLayout.size() { throw AllocErr.InvalidLayout }
+        if oldLayout.isZeroSized() { return try this.allocate(newLayout) }
+        if this.tryResizeInPlace(ptr, oldLayout, newLayout) {
+            const eff = if newLayout.size() >= newLayout.align() { newLayout.size() } else { newLayout.align() }
+            const usable = if eff <= SLAB_MAX_CLASS { binStride(sizeToBin(eff)) } else { newLayout.size() }
+            return RawSpan { ptr: ptr, usableBytes: usable }
+        }
+        const np = try this.allocate(newLayout)
+        raw { memMove(np.ptr, ptr, oldLayout.size()) }
+        this.deallocate(ptr, oldLayout)
+        return np
+    }
+
+    export inout func growZeroed(
+        ptr: u8*,
+        oldLayout: MemLayout,
+        newLayout: MemLayout
+    ): RawSpan ! AllocErr uses { this.upstream.allocate, this.upstream.deallocate } {
+        const span = try this.grow(ptr, oldLayout, newLayout)
+        if newLayout.size() > oldLayout.size() {
+            raw { memSet(span.ptr.wrappingAdd(oldLayout.size()), 0, newLayout.size() - oldLayout.size()) }
+        }
+        return span
+    }
+
+    export inout func shrink(
+        ptr: u8*,
+        oldLayout: MemLayout,
+        newLayout: MemLayout
+    ): RawSpan ! AllocErr uses { this.upstream.allocate, this.upstream.deallocate } {
+        if newLayout.size() > oldLayout.size() { throw AllocErr.InvalidLayout }
+        if newLayout.isZeroSized() {
+            if !oldLayout.isZeroSized() { this.deallocate(ptr, oldLayout) }
+            return RawSpan.empty(newLayout)
+        }
+        if this.tryResizeInPlace(ptr, oldLayout, newLayout) {
+            const eff = if newLayout.size() >= newLayout.align() { newLayout.size() } else { newLayout.align() }
+            const usable = if eff <= SLAB_MAX_CLASS { binStride(sizeToBin(eff)) } else { newLayout.size() }
+            return RawSpan { ptr: ptr, usableBytes: usable }
+        }
+        const np = try this.allocate(newLayout)
+        raw { memMove(np.ptr, ptr, newLayout.size()) }
+        this.deallocate(ptr, oldLayout)
+        return np
+    }
+
+    export inout func deallocate(ptr: u8*, layout: MemLayout) uses this.upstream.deallocate {
+        if layout.isZeroSized() { return }
+        const effSize = if layout.size() >= layout.align() { layout.size() } else { layout.align() }
+        if effSize > SLAB_MAX_CLASS {
+            this.upstream.deallocate(ptr, layout)
+            return
+        }
+
+        const bin = sizeToBin(effSize)
+        const pBytes = binPageBytes(bin)
+        const addr = ptr.addr()
+        const hdrAddr = addr & ~(pBytes - 1)
+        const pagePtr = raw { ptrFromAddr<u8>(hdrAddr) }
+
+        let wasFull = false
+        let becameEmpty = false
+        let stride: usize = 0
+        const one64c: u64 = 1
+        raw {
+            let hdr = pagePtr.cast<SlabPageHeader>()
+            if hdr.*.magic != SLAB_PAGE_MAGIC { trapMemViolation(.WildPointer) }
+            if hdr.*.bin.toUsize() != bin { trapMemViolation(.LayoutMismatch) }
+            if addr < hdrAddr + hdr.*.dataOffset { trapMemViolation(.WildPointer) }
+
+            const rel = addr - hdrAddr - hdr.*.dataOffset
+            stride = hdr.*.stride
+            if (rel & (stride - 1)) != 0 { trapMemViolation(.WildPointer) }
+
+            const idx: u32 = (rel >> (4 + bin)).toU32()
+            if idx >= hdr.*.slotCount.toU32() { trapMemViolation(.WildPointer) }
+
+            const bit: u64 = one64c << idx.toU64()
+            if (hdr.*.freeMask & bit) != 0 { trapMemViolation(.DoubleFree) }
+
+            wasFull = hdr.*.freeMask == 0
+            hdr.*.freeMask |= bit
+            hdr.*.liveCount -= 1
+            becameEmpty = hdr.*.liveCount == 0
+        }
+
+        this.statsVal.liveSlots -= 1
+        this.statsVal.liveBytes -= stride
+
+        if becameEmpty {
+            this.unlinkPartial(bin, pagePtr)
+            this.statsVal.activePages -= 1
+            if this.warmPage[bin] == 0 {
+                this.warmPage[bin] = pagePtr.addr()
+                this.statsVal.warmPages += 1
+            } else {
+                const lay = MemLayout.checked(pBytes, pBytes) catch (e) => MemLayout.empty()
+                this.upstream.deallocate(pagePtr, lay)
+            }
+        } else if wasFull {
+            this.linkPartial(bin, pagePtr)
+        }
+    }
+
+    export pure in func owns(ptr: u8*): bool => this.upstream.owns(ptr)
+
+    export inout func trimWarmPages() uses this.upstream.deallocate {
+        for bin in 0..SLAB_NUM_BINS {
+            if this.warmPage[bin] != 0 {
+                const p: u8* = raw { ptrFromAddr<u8>(this.warmPage[bin]) }
+                this.warmPage[bin] = 0
+                this.statsVal.warmPages -= 1
+                const pBytes = binPageBytes(bin)
+                const lay = MemLayout.checked(pBytes, pBytes) catch (e) => MemLayout.empty()
+                this.upstream.deallocate(p, lay)
+            }
+        }
+    }
+
+    destroy uses this.upstream.deallocate {
+        this.trimWarmPages()
+    }
+}
