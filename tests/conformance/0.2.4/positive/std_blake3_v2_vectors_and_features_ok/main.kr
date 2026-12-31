@@ -1,0 +1,212 @@
+// #expect_result(42)
+module conformance.std_blake3_v2_vectors_and_features_ok
+
+import std.hash.blake3.types {
+    AuthErr,
+    BLAKE3_CHUNK_LEN,
+    Blake3Err,
+    Blake3Realm,
+    Digest32,
+    SecretKey,
+    digest32Eq
+}
+import std.hash.blake3.core { PrecomputedKdf }
+import std.hash.blake3.merkle { MerkleProof, SubtreeCv }
+import std.hash.blake3 {
+    Hasher,
+    IByteSource,
+    KeyedHasher,
+    Transcript,
+    blake3,
+    blake3DeriveKey,
+    blake3DeriveKeyPrecomputed,
+    blake3Keyed,
+    blake3VerifyMac,
+    blake3Xof,
+    hashUpdateFrom
+}
+
+struct MemReader : IByteSource {
+    data: u8[]
+    pos: usize
+
+    export inout func read(inout buf: u8[]): usize {
+        if this.pos >= this.data.len { return 0 }
+        let rem = this.data.len - this.pos
+        if rem > buf.len { rem = buf.len }
+        for i in 0..rem {
+            buf[i] = this.data[this.pos + i]
+        }
+        this.pos += rem
+        return rem
+    }
+}
+
+func fillPattern(inout buf: u8[]) {
+    for i in 0..buf.len {
+        buf[i] = (i % 251).toU8()
+    }
+}
+
+// 1) Official empty vector + streaming vs one-shot parity across 8-way/4-way/1-way
+func testVectorsAndParity(): i32 {
+    const emptyExpectedHex = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+    const emptyExp = Digest32.fromHex(emptyExpectedHex.bytes()) catch (e) => Digest32.zero()
+    const emptyGot = blake3("".bytes())
+    if !digest32Eq(emptyGot, emptyExp) { return 1 }
+
+    // 16384 B covers 8-way super-block (2x 8192 B), 4-way, and chunk boundaries.
+    let buf: u8[16388] = [0; 16388]
+    fillPattern(inout buf[0..16388])
+
+    let lens: usize[11] = [1, 63, 64, 65, 1023, 1024, 1025, 4096, 8192, 8193, 16384]
+    for li in 0..11 {
+        const n = lens[li]
+        const oneShot = blake3(buf[0..n])
+        let h = Hasher.new()
+        let p: usize = 0
+        while p < n {
+            let step: usize = 333
+            if n - p < step { step = n - p }
+            h.update(buf[p..p + step])
+            p += step
+        }
+        if !digest32Eq(oneShot, h.finalize()) { return 2 }
+    }
+
+    // 2) Unaligned 8-way SIMD slices (addr & 3 != 0)
+    const aligned8 = blake3(buf[0..8192])
+    let unaligned8: u8[8192] = [0; 8192]
+    for i in 0..8192 { unaligned8[i] = buf[i + 3] }
+    const viaCopy = blake3(unaligned8[0..8192])
+    const viaSlice = blake3(buf[3..8195])
+    if !digest32Eq(viaCopy, viaSlice) { return 3 }
+    const _ = aligned8
+
+    // 3) updateFrom pure memory source
+    let mr = MemReader { data: buf[0..10000], pos: 0 }
+    let hs = Hasher.new()
+    const gotBytes = hashUpdateFrom<MemReader>(inout hs, inout mr)
+    if gotBytes != 10000 || !digest32Eq(hs.finalize(), blake3(buf[0..10000])) { return 4 }
+
+    return 0
+}
+
+// 3) MerkleProof (Bao) verify + tamper rejection + 4) SubtreeCv parallel join
+func testMerkleAndSubtree(): i32 {
+    let data: u8[13500] = [0; 13500]
+    fillPattern(inout data[0..13500])
+    const root = blake3(data[0..13500])
+
+    let targets: u64[3] = [0, 7, 13]
+    for ti in 0..3 {
+        const idx = targets[ti]
+        const start = idx.toUsize() * BLAKE3_CHUNK_LEN
+        let end = start + BLAKE3_CHUNK_LEN
+        if end > data.len { end = data.len }
+
+        const proof = MerkleProof.buildForChunk(data[0..13500], idx) catch (e) => {
+            return 10
+        }
+        let ok = true
+        proof.verifyChunk(data[start..end], root) catch (e) => {
+            ok = false
+        }
+        if !ok { return 11 }
+
+        // Flip 1 bit -> MUST fail with AuthErr.ProofMismatch
+        let tampered: u8[1024] = [0; 1024]
+        const clen = end - start
+        for j in 0..clen { tampered[j] = data[start + j] }
+        tampered[0] = tampered[0] ^ 1
+        let rejected = false
+        proof.verifyChunk(tampered[0..clen], root) catch (e) => {
+            rejected = true
+        }
+        if !rejected { return 12 }
+    }
+
+    // Parallel SubtreeCv.join parity on 20000 B ([0..16384] + [16384..20000])
+    let pbuf: u8[20000] = [0; 20000]
+    fillPattern(inout pbuf[0..20000])
+    const left = SubtreeCv.hashRange(pbuf[0..16384], 0) catch (e) => { return 13 }
+    const right = SubtreeCv.hashRange(pbuf[16384..20000], 16) catch (e) => { return 14 }
+    const joined = SubtreeCv.finalizeRoot(left, right) catch (e) => { return 15 }
+    if !digest32Eq(joined, blake3(pbuf[0..20000])) { return 16 }
+    return 0
+}
+
+// 5) Keyed MAC, PrecomputedKdf, Transcript, XOF seek
+func testCryptoAndXof(): i32 {
+    let keyBuf: u8[32] = [0; 32]
+    for i in 0..32 { keyBuf[i] = (i + 7).toU8() }
+    let key = SecretKey.fromSlice(keyBuf[0..32]) catch (e) => { return 20 }
+    const msg = "authenticated payload"
+    const tag = blake3Keyed(key, msg.bytes())
+
+    let macOk = true
+    blake3VerifyMac(key, msg.bytes(), tag) catch (e) => { macOk = false }
+    if !macOk { return 21 }
+
+    let badBytes = tag.bytes
+    badBytes[5] = badBytes[5] ^ 0x01
+    const badTag = Digest32 { bytes: badBytes }
+    let macRejected = false
+    blake3VerifyMac(key, msg.bytes(), badTag) catch (e) => { macRejected = true }
+    (move key).scrub()
+    if !macRejected { return 22 }
+
+    // PrecomputedKdf parity
+    const ctx = "kor 2027 session key"
+    const mat = "seed-material"
+    let out1: u8[32] = [0; 32]
+    let out2: u8[32] = [0; 32]
+    blake3DeriveKey(ctx.bytes(), mat.bytes(), inout out1[0..32])
+    const pre = PrecomputedKdf.fromContext(ctx.bytes())
+    blake3DeriveKeyPrecomputed(pre, mat.bytes(), inout out2[0..32])
+    for i in 0..32 {
+        if out1[i] != out2[i] { return 23 }
+    }
+
+    // Transcript collision resistance, ratchet, and fork
+    let t1 = Transcript.new("dom".bytes())
+    t1.appendBytes("x".bytes(), "ab".bytes())
+    t1.appendBytes("y".bytes(), "c".bytes())
+    let t2 = Transcript.new("dom".bytes())
+    t2.appendBytes("x".bytes(), "a".bytes())
+    t2.appendBytes("y".bytes(), "bc".bytes())
+    if digest32Eq(t1.finalize(), t2.finalize()) { return 24 }
+
+    const n1 = t1.challengeU64("nonce".bytes())
+    const n2 = t1.challengeU64("nonce".bytes())
+    if n1 == n2 { return 25 }
+
+    const fa = t1.fork("a".bytes())
+    const fb = t1.fork("b".bytes())
+    if digest32Eq(fa.finalize(), fb.finalize()) { return 26 }
+
+    // XOF seek parity: seek(137) + 95 B == full[137..232]
+    let fullXof = blake3Xof("xof-seek-test".bytes())
+    let fullOut: u8[232] = [0; 232]
+    fullXof.fill(inout fullOut[0..232])
+    let seekXof = blake3Xof("xof-seek-test".bytes())
+    seekXof.seek(137)
+    let tailOut: u8[95] = [0; 95]
+    seekXof.fill(inout tailOut[0..95])
+    for i in 0..95 {
+        if tailOut[i] != fullOut[137 + i] { return 27 }
+    }
+    fullXof.scrub()
+    seekXof.scrub()
+    return 0
+}
+
+export func main(): i32 {
+    const r1 = testVectorsAndParity()
+    if r1 != 0 { return r1 }
+    const r2 = testMerkleAndSubtree()
+    if r2 != 0 { return r2 }
+    const r3 = testCryptoAndXof()
+    if r3 != 0 { return r3 }
+    return 42
+}
