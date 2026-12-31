@@ -1,0 +1,169 @@
+module std.hash.blake3.types
+
+import core.intrinsics { memSet }
+
+export realm Blake3Realm = allow {}
+
+export meta const BLAKE3_DIGEST_LEN: usize   = 32
+export meta const BLAKE3_DIGEST16_LEN: usize = 16
+export meta const BLAKE3_KEY_LEN: usize      = 32
+export meta const BLAKE3_BLOCK_LEN: usize    = 64
+export meta const BLAKE3_CHUNK_LEN: usize    = 1024
+export meta const BLAKE3_MAX_DEPTH: usize    = 54
+
+export enum Blake3Err: u8 {
+    BufferTooSmall    = 1,
+    InvalidKeyLength  = 2,
+    InvalidHexLength  = 3,
+    InvalidHexChar    = 4,
+    ChunkOutOfRange   = 5,
+    InvalidProofDepth = 6,
+    InvalidSubtree    = 7
+}
+
+export enum AuthErr: u8 {
+    TagMismatch   = 1,
+    ProofMismatch = 2
+}
+
+// =============================================================================
+// 1. Cryptographic Memory Scrubbing & Constant-Time Helpers
+// =============================================================================
+
+// TODO(kor1-volatile): lower to volatileWrite<u8> once core.intrinsics exposes it.
+realm Blake3Realm
+export pure func scrubBytes(ptr: u8*, len: usize) {
+    if len == 0 || ptr.addr() == 0 { return }
+    raw { memSet(ptr, 0, len) }
+}
+
+@inline(.always)
+pure func hexNibble(v: u8): u8 =>
+    if v < 10 { b'0' + v } else { b'a' + (v - 10) }
+
+@inline(.always)
+pure func parseHexNibble(c: u8): u8 ! Blake3Err {
+    if c >= b'0' && c <= b'9' { return c - b'0' }
+    if c >= b'a' && c <= b'f' { return c - b'a' + 10 }
+    if c >= b'A' && c <= b'F' { return c - b'A' + 10 }
+    throw Blake3Err.InvalidHexChar
+}
+
+// =============================================================================
+// 2. First-Class Digest Types (`Digest32`, `Digest16`) — Constant-Time `==`
+// =============================================================================
+
+export struct Digest16 {
+    export bytes: u8[16]
+
+    export static pure func zero(): Digest16 => Digest16 { bytes: [0; 16] }
+
+    export pure in func toHex(inout out: u8[]): void ! Blake3Err {
+        if out.len < 32 { throw Blake3Err.BufferTooSmall }
+        for i in 0..16 {
+            const b = this.bytes[i]
+            out[i * 2] = hexNibble(b >> 4)
+            out[i * 2 + 1] = hexNibble(b & 0x0F)
+        }
+    }
+}
+
+export pure func digest16Eq(in a: Digest16, in b: Digest16): bool {
+    let diff: u8 = 0
+    for i in 0..16 {
+        diff = diff | (a.bytes[i] ^ b.bytes[i])
+    }
+    return diff == 0
+}
+
+export struct Digest32 {
+    export bytes: u8[32]
+
+    export static pure func zero(): Digest32 => Digest32 { bytes: [0; 32] }
+
+    export static pure func fromSlice(src: u8[]): Digest32 ! Blake3Err {
+        if src.len != 32 { throw Blake3Err.BufferTooSmall }
+        let b: u8[32] = [0; 32]
+        for i in 0..32 { b[i] = src[i] }
+        return Digest32 { bytes: b }
+    }
+
+    export static pure func fromHex(hex: u8[]): Digest32 ! Blake3Err {
+        if hex.len != 64 { throw Blake3Err.InvalidHexLength }
+        let b: u8[32] = [0; 32]
+        for i in 0..32 {
+            const hi = try parseHexNibble(hex[i * 2])
+            const lo = try parseHexNibble(hex[i * 2 + 1])
+            b[i] = (hi << 4) | lo
+        }
+        return Digest32 { bytes: b }
+    }
+
+    export pure in func toHex(inout out: u8[]): void ! Blake3Err {
+        if out.len < 64 { throw Blake3Err.BufferTooSmall }
+        for i in 0..32 {
+            const b = this.bytes[i]
+            out[i * 2] = hexNibble(b >> 4)
+            out[i * 2 + 1] = hexNibble(b & 0x0F)
+        }
+    }
+
+    export pure in func truncate16(): Digest16 {
+        let b: u8[16] = [0; 16]
+        for i in 0..16 { b[i] = this.bytes[i] }
+        return Digest16 { bytes: b }
+    }
+
+    export pure in func isZero(): bool {
+        let acc: u8 = 0
+        for i in 0..32 { acc = acc | this.bytes[i] }
+        return acc == 0
+    }
+}
+
+export pure func digest32Eq(in a: Digest32, in b: Digest32): bool {
+    let diff: u8 = 0
+    for i in 0..32 {
+        diff = diff | (a.bytes[i] ^ b.bytes[i])
+    }
+    return diff == 0
+}
+
+@reject("Cryptographic digests cannot be added")
+export pure func (Digest32) + (Digest32)
+
+@reject("Cryptographic digests cannot be ordered; use constant-time equality")
+export pure func (Digest32) < (Digest32)
+
+// =============================================================================
+// 3. `linear class SecretKey`: Compile-Time Leak & Copy Prevention (E0303)
+// =============================================================================
+
+export linear class SecretKey {
+    private rawBytes: u8[32]
+
+    realm Blake3Realm
+    export static pure func fromSlice(src: u8[]): SecretKey ! Blake3Err {
+        if src.len != 32 { throw Blake3Err.InvalidKeyLength }
+        let b: u8[32] = [0; 32]
+        for i in 0..32 { b[i] = src[i] }
+        return SecretKey { rawBytes: b }
+    }
+
+    realm Blake3Realm
+    export static pure func takeAndScrub(inout src: u8[]): SecretKey ! Blake3Err {
+        if src.len != 32 { throw Blake3Err.InvalidKeyLength }
+        let b: u8[32] = [0; 32]
+        for i in 0..32 { b[i] = src[i] }
+        scrubBytes(raw { ptrAddrOf(inout src[0]) }, 32)
+        return SecretKey { rawBytes: b }
+    }
+
+    export pure in func byteAt(idx: usize): u8 => this.rawBytes[idx]
+
+    realm Blake3Realm
+    export pure move func scrub() {
+        scrubBytes(raw { ptrAddrOf(inout this.rawBytes[0]) }, 32)
+        consume(move this)
+    }
+}
