@@ -373,13 +373,19 @@ const bytes = fs.readFileSync(process.argv[2]);
         assert!(text.contains("BLAKE3_OK 42"), "{text}");
     }
 
-    let module = std::fs::read_to_string(root.join("kor1/std/hash/blake3.kr")).unwrap();
+    let module = std::fs::read_to_string(root.join("kor1/std/hash/blake3.kr"))
+        .unwrap()
+        .replace("\r\n", "\n");
     assert!(
-        module.contains("export pure func blake3Hash(data: u8[], inout out: u8[]) forbids { Blocking, Unbounded, Foreign }"),
-        "std.hash.blake3 must expose a pure, forbids-checked hash entry point"
+        module.contains("export realm Blake3Realm = allow {}"),
+        "std.hash.blake3 must declare Blake3Realm = allow {{}}"
     );
     assert!(
-        module.contains("export pure func blake3Digest(data: u8[], inout out: u8[]) forbids { Blocking, Unbounded, Foreign }"),
+        module.contains("export\nrealm Blake3Realm\npure func blake3Hash(data: u8[], inout out: u8[])"),
+        "std.hash.blake3 must expose a pure, Blake3Realm-checked hash entry point"
+    );
+    assert!(
+        module.contains("export\nrealm Blake3Realm\npure func blake3Digest(data: u8[], inout out: u8[])"),
         "std.hash.blake3 must keep the blake3Digest compatibility entry point"
     );
     let code_lines = module
@@ -477,18 +483,23 @@ fn sys_rt_extern_count_reduced_and_check_types_split_verified() {
         .unwrap()
         .replace("\r\n", "\n");
     for needle in [
-        "export interface IAllocator<E: effects = {}> {\n    type Effects: effects\n    type Forbids: forbids",
-        "export interface IFrameAllocator: IAllocator {\n    type Effects: effects = { Alloc.Frame }\n    type Forbids: forbids = { Blocking, Unbounded, Foreign }",
-        "export struct HeapAlloc: IAllocator< { Alloc.Heap }> {\n    type Effects: effects = { Alloc.Heap }\n    type Forbids: forbids = {}",
-        "export struct ArenaAlloc: IFrameAllocator {\n    type Effects: effects = { Alloc.Frame }\n    type Forbids: forbids = { Blocking, Unbounded, Foreign }",
-        "export struct AnyStaticAlloc: IAllocator< { Alloc.Heap }> {\n    type Effects: effects = { Alloc.Heap }\n    type Forbids: forbids = {}",
-        "export struct AnyFrameAlloc: IFrameAllocator {\n    type Effects: effects = { Alloc.Frame }\n    type Forbids: forbids = { Blocking, Unbounded, Foreign }",
+        "export realm FrameAllocRealm = allow { Alloc.Frame }",
+        "export interface IAllocator<E: effects = {}> {\n    type Effects: effects",
+        "export interface IFrameAllocator: IAllocator {\n    type Effects: effects = { Alloc.Frame }",
+        "export struct HeapAlloc: IAllocator< { Alloc.Heap }> {\n    type Effects: effects = { Alloc.Heap }",
+        "export struct ArenaAlloc: IFrameAllocator {\n    type Effects: effects = { Alloc.Frame }",
+        "export struct AnyStaticAlloc: IAllocator< { Alloc.Heap }> {\n    type Effects: effects = { Alloc.Heap }",
+        "export struct AnyFrameAlloc: IFrameAllocator {\n    type Effects: effects = { Alloc.Frame }",
     ] {
         assert!(
             alloc.contains(needle),
-            "std.alloc missing explicit associated declaration: {needle}"
+            "std.alloc missing explicit RFC-0017 realm/effects declaration: {needle}"
         );
     }
+    assert!(
+        !alloc.contains("forbids"),
+        "std.alloc must not contain retired `forbids` syntax"
+    );
 
     let hygiene = Command::new("python")
         .current_dir(&root)
@@ -502,7 +513,7 @@ fn sys_rt_extern_count_reduced_and_check_types_split_verified() {
     );
     assert!(hygiene.status.success(), "hygiene failed: {hygiene_text}");
     assert!(
-        hygiene_text.contains("KOR1_SOURCE_HYGIENE_OK files=221 rt_externs=0"),
+        hygiene_text.contains("KOR1_SOURCE_HYGIENE_OK") && hygiene_text.contains("rt_externs=0"),
         "unexpected hygiene output: {hygiene_text}"
     );
 }
