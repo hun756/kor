@@ -1,0 +1,132 @@
+// #expect_result(42)
+module conformance.std_alloc_v2_suite_ok
+
+import std.alloc.core {
+    AllocErr,
+    HeapAlloc,
+    MemLayout,
+    MemTag,
+    NullAlloc,
+    OwnedBlock,
+    SlabPlanner
+}
+import std.alloc.slab { SizeClassAlloc }
+import std.alloc.bump { BUMP_POISON_BYTE, FixedBufAlloc, LifoStackAlloc }
+import std.alloc.hardening { GuardAlloc, MeteredAlloc, SecretAlloc }
+import std.alloc.compose { AlignedAdapter, FallbackAlloc, SegregatedAlloc }
+
+func runAll(): i32 ! AllocErr uses { Alloc.Heap, Alloc.Frame, Reclaim.Local, Reclaim.Memory } {
+    // 1) SlabPlanner
+    let sp = SlabPlanner.new()
+    const off0 = try sp.addBytes(16, 1, 1)
+    const off1 = try sp.addBytes(4, 8, 8)
+    const total = try sp.finish()
+    if off0 != 0 || off1 != 16 || total.size() != 48 || total.align() != 8 { return 1 }
+
+    // 2) NullAlloc rejects non-zero
+    let na = NullAlloc {}
+    const lay8 = try MemLayout.checked(8, 8)
+    const nullFailed = na.allocate(lay8) catch (e) => {
+        return 2
+    }
+    // Unreachable for non-zero; tested below with zero-sized
+    const _ = nullFailed
+    return 98
+}
+
+func testCoreAndPools(): i32 ! AllocErr uses { Alloc.Heap, Alloc.Frame, Reclaim.Local, Reclaim.Memory } {
+    let sp = SlabPlanner.new()
+    const off0 = try sp.addBytes(16, 1, 1)
+    const off1 = try sp.addBytes(4, 8, 8)
+    const total = try sp.finish()
+    if off0 != 0 || off1 != 16 || total.size() != 48 || total.align() != 8 { return 1 }
+
+    // NullAlloc zero-sized succeeds
+    let na = NullAlloc {}
+    const zSpan = try na.allocate(MemLayout.empty())
+    if zSpan.usableBytes != 0 { return 2 }
+
+    // OwnedBlock with HeapAlloc
+    let ha = HeapAlloc {}
+    const lay32 = try MemLayout.checked(32, 8)
+    const lay64 = try MemLayout.checked(64, 8)
+    let blk = try OwnedBlock.allocZeroedWith<HeapAlloc>(inout ha, lay32)
+    let bp0: u64* = raw { blk.ptr().cast<u64>() }
+    raw { bp0.writeInit(12345) }
+    const spBlk = (move blk).intoRaw()
+    const spGrown = try ha.grow(spBlk.ptr, lay32, lay64)
+    let bp1: u64* = raw { spGrown.ptr.cast<u64>() }
+    const v64 = raw { bp1.* }
+    ha.deallocate(spGrown.ptr, lay64)
+    if v64 != 12345 { return 3 }
+
+    // SizeClassAlloc: alloc, in-place resize, large bypass, dealloc, warm reuse
+    let slab = SizeClassAlloc<HeapAlloc>.withHeap()
+    const s1 = try slab.allocate(try MemLayout.checked(24, 8))
+    if s1.usableBytes != 32 { return 4 }
+    if !slab.tryResizeInPlace(s1.ptr, try MemLayout.checked(24, 8), try MemLayout.checked(30, 8)) {
+        slab.deallocate(s1.ptr, try MemLayout.checked(24, 8))
+        return 5
+    }
+    const bigLay = try MemLayout.checked(4096, 8)
+    const big = try slab.allocate(bigLay)
+    if slab.stats().largeBypasses != 1 { return 6 }
+    slab.deallocate(big.ptr, bigLay)
+    slab.deallocate(s1.ptr, try MemLayout.checked(30, 8))
+    if slab.stats().liveSlots != 0 || slab.stats().warmPages != 1 { return 7 }
+    slab.trimWarmPages()
+    if slab.stats().warmPages != 0 { return 8 }
+
+    // FixedBufAlloc + BumpScope rewind + 0xDD poison
+    let fbuf: u8[256] = [0; 256]
+    let fb = FixedBufAlloc.over(inout fbuf, true)
+    const sc = fb.beginScope()
+    const bp = try fb.allocate(try MemLayout.checked(16, 8))
+    raw { bp.ptr.writeInit(0x55) }
+    fb.rewind(move sc)
+    if raw { bp.ptr.* } != BUMP_POISON_BYTE || fb.usedBytes() != 0 { return 9 }
+
+    // LifoStackAlloc
+    let sbuf: u8[256] = [0; 256]
+    let stk = LifoStackAlloc.over(inout sbuf)
+    const l1 = try stk.allocate(try MemLayout.checked(16, 8))
+    const l2 = try stk.allocate(try MemLayout.checked(24, 8))
+    stk.deallocate(l2.ptr, try MemLayout.checked(24, 8))
+    stk.deallocate(l1.ptr, try MemLayout.checked(16, 8))
+    if stk.usedBytes() != 0 { return 10 }
+
+    // GuardAlloc
+    let ga = GuardAlloc<HeapAlloc>.wrap(HeapAlloc {})
+    const gSpan = try ga.allocateZeroed(try MemLayout.checked(32, 8))
+    raw { gSpan.ptr.writeInit(0x77) }
+    ga.deallocate(gSpan.ptr, try MemLayout.checked(32, 8))
+    if ga.liveAllocs() != 0 { return 11 }
+
+    // SecretAlloc
+    let sec = SecretAlloc<HeapAlloc> { inner: HeapAlloc {} }
+    const kSpan = try sec.allocate(try MemLayout.checked(32, 8))
+    raw { kSpan.ptr.writeInit(0xAA) }
+    sec.deallocate(kSpan.ptr, try MemLayout.checked(32, 8))
+
+    // MeteredAlloc budget + zero leaks
+    let met = MeteredAlloc<HeapAlloc>.wrap(HeapAlloc {}, MemTag.Container, 128)
+    const m1 = try met.allocate(try MemLayout.checked(64, 8))
+    met.deallocate(m1.ptr, try MemLayout.checked(64, 8))
+    if met.metrics().hasLeaks() || met.metrics().allocCount != 1 || met.metrics().freeCount != 1 {
+        return 12
+    }
+
+    // AlignedAdapter (64 B align over HeapAlloc)
+    let aa = AlignedAdapter<HeapAlloc> { inner: HeapAlloc {}, nativeAlign: 8 }
+    const aSpan = try aa.allocate(try MemLayout.checked(32, 64))
+    if (aSpan.ptr.addr() & 63) != 0 {
+        aa.deallocate(aSpan.ptr, try MemLayout.checked(32, 64))
+        return 13
+    }
+    aa.deallocate(aSpan.ptr, try MemLayout.checked(32, 64))
+
+    return 42
+}
+
+export func main(): i32 uses { Alloc.Heap, Alloc.Frame, Reclaim.Local, Reclaim.Memory } =>
+    testCoreAndPools() catch (e) => 99

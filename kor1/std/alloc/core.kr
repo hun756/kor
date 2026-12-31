@@ -1,0 +1,462 @@
+module std.alloc.core
+
+import sys.pal { alloc, realloc, dealloc }
+import rt.panic { trapAtR }
+import core.intrinsics { memMove, memSet }
+
+// =============================================================================
+// 1. Fail-Closed Memory Realms & Diagnostic Codes (RFC-0017)
+// =============================================================================
+
+export realm AllocPureRealm  = allow {}
+export realm FrameAllocRealm = allow { Alloc.Frame, Reclaim.Local }
+export realm HeapAllocRealm  = allow { Alloc.Heap, Alloc.Frame, Reclaim.Local, Reclaim.Memory }
+
+export meta const USIZE_MAX: usize        = 0xFFFFFFFFFFFFFFFF
+export meta const ISIZE_MAX: usize        = 0x7FFFFFFFFFFFFFFF
+export meta const CACHE_LINE_BYTES: usize = 64
+
+export enum AllocErr: u8 {
+    OutOfMemory      = 1,
+    CapacityOverflow = 2,
+    InvalidLayout    = 3,
+    BudgetExceeded   = 4,
+    FaultInjected    = 5,
+    PoolExhausted    = 6
+}
+
+export enum CapErr: u8 {
+    Full = 1
+}
+
+export enum MemTag: u8 {
+    General   = 0,
+    Compiler  = 1,
+    Container = 2,
+    String    = 3,
+    Network   = 4,
+    Audio     = 5,
+    Physics   = 6,
+    Render    = 7,
+    Sim       = 8,
+    Crypto    = 9,
+    Scratch   = 10
+}
+
+export enum MemViolation: u32 {
+    Bounds          = 3,
+    DoubleFree      = 10,
+    BufferUnderflow = 11,
+    BufferOverflow  = 12,
+    LayoutMismatch  = 13,
+    WildPointer     = 14,
+    OutOfOrderScope = 15
+}
+
+// =============================================================================
+// 2. Alignment Helpers & Cryptographic Scrubbing (`secureZero`)
+// =============================================================================
+
+@inline(.always)
+export pure func isPow2(x: usize): bool => x != 0 && (x & (x - 1)) == 0
+
+export pure func checkedAlignUp(value: usize, align: usize): usize? {
+    if !isPow2(align) { return null }
+    const mask = align - 1
+    if value > USIZE_MAX - mask { return null }
+    return (value + mask) & ~mask
+}
+
+// TODO(kor1-volatile): lower to volatileWrite<u8> once core.intrinsics exposes it.
+export func secureZero(ptr: u8*, len: usize) {
+    if len == 0 || ptr.addr() == 0 { return }
+    raw { memSet(ptr, 0, len) }
+}
+
+export struct Pow2Align {
+    private val: usize
+
+    export static pure func checked(align: usize): Pow2Align ! AllocErr {
+        if !isPow2(align) { throw AllocErr.InvalidLayout }
+        return Pow2Align { val: align }
+    }
+
+    export static pure func one(): Pow2Align => Pow2Align { val: 1 }
+    export static pure func cacheLine(): Pow2Align => Pow2Align { val: CACHE_LINE_BYTES }
+
+    @inline(.always) export pure in func bytes(): usize => this.val
+    @inline(.always) export pure in func mask(): usize => this.val - 1
+    @inline(.always) export pure in func isAligned(addr: usize): bool => (addr & (this.val - 1)) == 0
+
+    export pure in func alignUpChecked(x: usize): usize ! AllocErr {
+        const m = this.val - 1
+        if x > ISIZE_MAX - m { throw AllocErr.CapacityOverflow }
+        return (x + m) & ~m
+    }
+}
+
+// =============================================================================
+// 3. Invariant-Guaranteed Opaque `MemLayout` + Multi-Section `SlabPlanner`
+// =============================================================================
+
+export struct LayoutStep {
+    export layout: MemLayout
+    export offset: usize
+}
+
+export struct LayoutRepeat {
+    export layout: MemLayout
+    export stride: usize
+}
+
+export struct MemLayout {
+    private sizeVal: usize
+    private alignVal: usize
+
+    export static pure func empty(): MemLayout => MemLayout { sizeVal: 0, alignVal: 1 }
+
+    export static pure func checked(size: usize, align: usize): MemLayout ! AllocErr {
+        if !isPow2(align) { throw AllocErr.InvalidLayout }
+        if size > ISIZE_MAX - (align - 1) { throw AllocErr.CapacityOverflow }
+        return MemLayout { sizeVal: size, alignVal: align }
+    }
+
+    export static pure func checkedBytes(cap: usize, elemSize: usize, align: usize): MemLayout ! AllocErr {
+        if !isPow2(align) { throw AllocErr.InvalidLayout }
+        if elemSize == 0 { return MemLayout { sizeVal: 0, alignVal: align } }
+        if cap > ISIZE_MAX / elemSize { throw AllocErr.CapacityOverflow }
+        return try MemLayout.checked(cap * elemSize, align)
+    }
+
+    @inline(.always) export pure in func size(): usize => this.sizeVal
+    @inline(.always) export pure in func align(): usize => this.alignVal
+    @inline(.always) export pure in func isZeroSized(): bool => this.sizeVal == 0
+    @inline(.always) export pure in func danglingPtr(): u8* => raw { ptrFromAddr<u8>(this.alignVal) }
+
+    export pure in func padToAlign(): MemLayout ! AllocErr {
+        const mask = this.alignVal - 1
+        if this.sizeVal > ISIZE_MAX - mask { throw AllocErr.CapacityOverflow }
+        return try MemLayout.checked((this.sizeVal + mask) & ~mask, this.alignVal)
+    }
+
+    export pure in func repeat(n: usize): LayoutRepeat ! AllocErr {
+        const padded = try this.padToAlign()
+        const stride = padded.sizeVal
+        if stride == 0 {
+            return LayoutRepeat { layout: MemLayout { sizeVal: 0, alignVal: this.alignVal }, stride: 0 }
+        }
+        if n > ISIZE_MAX / stride { throw AllocErr.CapacityOverflow }
+        return LayoutRepeat { layout: try MemLayout.checked(n * stride, this.alignVal), stride: stride }
+    }
+
+    export pure in func extend(next: MemLayout): LayoutStep ! AllocErr {
+        const newAlign = if this.alignVal >= next.alignVal { this.alignVal } else { next.alignVal }
+        const mask = next.alignVal - 1
+        if this.sizeVal > ISIZE_MAX - mask { throw AllocErr.CapacityOverflow }
+        const offset = (this.sizeVal + mask) & ~mask
+        if next.sizeVal > ISIZE_MAX - offset { throw AllocErr.CapacityOverflow }
+        return LayoutStep { layout: try MemLayout.checked(offset + next.sizeVal, newAlign), offset: offset }
+    }
+}
+
+export pure func (in a: MemLayout) == (in b: MemLayout): bool =>
+    a.size() == b.size() && a.align() == b.align()
+
+@reject("MemLayout cannot be added; use layout.extend(next) or SlabPlanner")
+export pure func (MemLayout) + (MemLayout)
+
+export pure func emptyLayout(): MemLayout => MemLayout.empty()
+export pure func memLayoutOf<T>(): MemLayout => MemLayout.checked(sizeOf<T>(), alignOf<T>()) catch (e) => MemLayout.empty()
+export pure func checkedLayout(size: usize, align: usize): MemLayout ! AllocErr => try MemLayout.checked(size, align)
+export pure func checkedBytes(cap: usize, elemSize: usize, align: usize): MemLayout ! AllocErr => try MemLayout.checkedBytes(cap, elemSize, align)
+export pure func checkedArray<T>(cap: usize): MemLayout ! AllocErr => try MemLayout.checkedBytes(cap, sizeOf<T>(), alignOf<T>())
+
+export struct SlabPlanner {
+    private cur: MemLayout
+
+    export static pure func new(): SlabPlanner => SlabPlanner { cur: MemLayout.empty() }
+
+    export inout func add(section: MemLayout): usize ! AllocErr {
+        const step = try this.cur.extend(section)
+        this.cur = step.layout
+        return step.offset
+    }
+
+    export inout func addBytes(count: usize, elemSize: usize, align: usize): usize ! AllocErr {
+        const sec = try MemLayout.checkedBytes(count, elemSize, align)
+        return try this.add(sec)
+    }
+
+    export inout func alignTo(align: usize): usize ! AllocErr {
+        const pad = try MemLayout.checked(0, align)
+        return try this.add(pad)
+    }
+
+    export pure in func finish(): MemLayout ! AllocErr => try this.cur.padToAlign()
+}
+
+// =============================================================================
+// 4. Overflow-Proof Capacity Growth & Trap Exits
+// =============================================================================
+
+export pure func computeUsableCap(bytes: usize, elemSize: usize): usize =>
+    if elemSize == 0 { USIZE_MAX } else { bytes / elemSize }
+
+export pure func minNonZeroCap(elemSize: usize): usize {
+    if elemSize <= 1 { return 8 }
+    if elemSize <= 1024 { return 4 }
+    return 1
+}
+
+export pure func calcAmortizedCap(curCap: usize, need: usize, elemSize: usize): usize ! AllocErr {
+    const floor = minNonZeroCap(elemSize)
+    if elemSize == 0 { return if need > floor { need } else { floor } }
+    const maxElems = ISIZE_MAX / elemSize
+    if need > maxElems || floor > maxElems { throw AllocErr.CapacityOverflow }
+    const doubled = if curCap >= maxElems / 2 { maxElems } else { curCap * 2 }
+    const best = if doubled > need { doubled } else { need }
+    return if best < floor { floor } else { best }
+}
+
+export pure func calcGrowth15x(curCap: usize, need: usize, elemSize: usize): usize ! AllocErr {
+    const floor = minNonZeroCap(elemSize)
+    if elemSize == 0 { return if need > floor { need } else { floor } }
+    const maxElems = ISIZE_MAX / elemSize
+    if need > maxElems || floor > maxElems { throw AllocErr.CapacityOverflow }
+    const half = curCap >> 1
+    const grown = if curCap > maxElems - half { maxElems } else { curCap + half }
+    const best = if grown > need { grown } else { need }
+    return if best < floor { floor } else { best }
+}
+
+@cold @inline(.never)
+export func trapAllocErr(e: AllocErr): never {
+    const code: u32 = switch e {
+        .OutOfMemory      => 1
+        .CapacityOverflow => 4
+        .InvalidLayout    => 5
+        .BudgetExceeded   => 6
+        .FaultInjected    => 7
+        .PoolExhausted    => 8
+    }
+    raw { trapAtR(code, ptrNull<u8>(), 0, 0, 0, ptrNull<u8>(), 0, ptrNull<u8>(), 0) }
+}
+
+@cold @inline(.never)
+export func trapMemViolation(v: MemViolation): never {
+    const code: u32 = switch v {
+        .Bounds          => 3
+        .DoubleFree      => 10
+        .BufferUnderflow => 11
+        .BufferOverflow  => 12
+        .LayoutMismatch  => 13
+        .WildPointer     => 14
+        .OutOfOrderScope => 15
+    }
+    raw { trapAtR(code, ptrNull<u8>(), 0, 0, 0, ptrNull<u8>(), 0, ptrNull<u8>(), 0) }
+}
+
+@cold @inline(.never)
+export func trapBounds(): never { trapMemViolation(.Bounds) }
+
+// =============================================================================
+// 5. E0276 Effect-Projected `IAllocator` (zero `<E, R>` boilerplate, `inout deallocate`)
+// =============================================================================
+
+export struct RawSpan {
+    export ptr: u8*
+    export usableBytes: usize
+
+    export static pure func empty(layout: MemLayout): RawSpan =>
+        RawSpan { ptr: layout.danglingPtr(), usableBytes: 0 }
+}
+
+export interface IAllocator {
+    export inout func allocate(layout: MemLayout): RawSpan ! AllocErr
+    export inout func allocateZeroed(layout: MemLayout): RawSpan ! AllocErr
+    export inout func tryResizeInPlace(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): bool
+    export inout func grow(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): RawSpan ! AllocErr
+    export inout func growZeroed(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): RawSpan ! AllocErr
+    export inout func shrink(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): RawSpan ! AllocErr
+    export inout func deallocate(ptr: u8*, layout: MemLayout)
+    export pure in func owns(ptr: u8*): bool
+}
+
+// =============================================================================
+// 6. `linear class OwnedBlock`: Compile-Time Leak & Double-Free Shield (E0303)
+// =============================================================================
+
+export linear class OwnedBlock {
+    private ptrVal: u8*
+    private layVal: MemLayout
+    private usableVal: usize
+
+    export pure in func ptr(): u8* => this.ptrVal
+    export pure in func layout(): MemLayout => this.layVal
+    export pure in func usableBytes(): usize => this.usableVal
+
+    export static func allocWith<A: IAllocator>(
+        inout a: A,
+        layout: MemLayout
+    ): OwnedBlock ! AllocErr uses a.allocate {
+        const span = a.allocate(layout) catch (e) => throw e
+        return OwnedBlock { ptrVal: span.ptr, layVal: layout, usableVal: span.usableBytes }
+    }
+
+    export static func allocZeroedWith<A: IAllocator>(
+        inout a: A,
+        layout: MemLayout
+    ): OwnedBlock ! AllocErr uses a.allocateZeroed {
+        const span = a.allocateZeroed(layout) catch (e) => throw e
+        return OwnedBlock { ptrVal: span.ptr, layVal: layout, usableVal: span.usableBytes }
+    }
+
+    export inout func growWith<A: IAllocator>(
+        inout a: A,
+        newLayout: MemLayout
+    ): void ! AllocErr uses a.grow {
+        const span = a.grow(this.ptrVal, this.layVal, newLayout) catch (e) => throw e
+        this.ptrVal = span.ptr
+        this.layVal = newLayout
+        this.usableVal = span.usableBytes
+    }
+
+    export inout func shrinkWith<A: IAllocator>(
+        inout a: A,
+        newLayout: MemLayout
+    ): void ! AllocErr uses a.shrink {
+        const span = a.shrink(this.ptrVal, this.layVal, newLayout) catch (e) => throw e
+        this.ptrVal = span.ptr
+        this.layVal = newLayout
+        this.usableVal = span.usableBytes
+    }
+
+    export move func freeInto<A: IAllocator>(inout a: A) uses a.deallocate {
+        a.deallocate(this.ptrVal, this.layVal)
+        consume(move this)
+    }
+
+    export move func scrubAndFreeInto<A: IAllocator>(inout a: A) uses a.deallocate {
+        if !this.layVal.isZeroSized() {
+            secureZero(this.ptrVal, this.layVal.size())
+        }
+        a.deallocate(this.ptrVal, this.layVal)
+        consume(move this)
+    }
+
+    export move func intoRaw(): RawSpan {
+        const res = RawSpan { ptr: this.ptrVal, usableBytes: this.usableVal }
+        consume(move this)
+        return res
+    }
+}
+
+// =============================================================================
+// 7. `NullAlloc` (0 B, HardPure) & `HeapAlloc` (0 B, Align-Safe, `Reclaim.Memory`)
+// =============================================================================
+
+export struct NullAlloc : IAllocator {
+    realm AllocPureRealm
+    export inout func allocate(layout: MemLayout): RawSpan ! AllocErr {
+        if layout.isZeroSized() { return RawSpan.empty(layout) }
+        throw AllocErr.OutOfMemory
+    }
+    realm AllocPureRealm
+    export inout func allocateZeroed(layout: MemLayout): RawSpan ! AllocErr => try this.allocate(layout)
+    realm AllocPureRealm
+    export inout func tryResizeInPlace(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): bool =>
+        oldLayout.isZeroSized() && newLayout.isZeroSized()
+    realm AllocPureRealm
+    export inout func grow(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): RawSpan ! AllocErr =>
+        try this.allocate(newLayout)
+    realm AllocPureRealm
+    export inout func growZeroed(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): RawSpan ! AllocErr =>
+        try this.allocate(newLayout)
+    realm AllocPureRealm
+    export inout func shrink(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): RawSpan ! AllocErr =>
+        try this.allocate(newLayout)
+    realm AllocPureRealm
+    export inout func deallocate(ptr: u8*, layout: MemLayout) {}
+    realm AllocPureRealm
+    export pure in func owns(ptr: u8*): bool => false
+}
+
+export struct HeapAlloc : IAllocator {
+    export inout func allocate(layout: MemLayout): RawSpan ! AllocErr uses { Alloc.Heap } {
+        if layout.isZeroSized() { return RawSpan.empty(layout) }
+        if const p = alloc(layout.size(), layout.align()) {
+            return RawSpan { ptr: p, usableBytes: layout.size() }
+        }
+        throw AllocErr.OutOfMemory
+    }
+
+    export inout func allocateZeroed(layout: MemLayout): RawSpan ! AllocErr uses { Alloc.Heap } {
+        const span = try this.allocate(layout)
+        if !layout.isZeroSized() { raw { memSet(span.ptr, 0, layout.size()) } }
+        return span
+    }
+
+    export inout func tryResizeInPlace(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): bool =>
+        oldLayout.size() == newLayout.size() && newLayout.align() <= oldLayout.align()
+
+    export inout func grow(
+        ptr: u8*,
+        oldLayout: MemLayout,
+        newLayout: MemLayout
+    ): RawSpan ! AllocErr uses { Alloc.Heap, Reclaim.Memory } {
+        if newLayout.size() < oldLayout.size() { throw AllocErr.InvalidLayout }
+        if newLayout.isZeroSized() { return RawSpan.empty(newLayout) }
+        if oldLayout.isZeroSized() { return try this.allocate(newLayout) }
+
+        if oldLayout.align() != newLayout.align() {
+            const np = try this.allocate(newLayout)
+            raw { memMove(np.ptr, ptr, oldLayout.size()) }
+            dealloc(ptr, oldLayout.size(), oldLayout.align())
+            return np
+        }
+        if const np = realloc(ptr, oldLayout.size(), newLayout.size(), newLayout.align()) {
+            return RawSpan { ptr: np, usableBytes: newLayout.size() }
+        }
+        throw AllocErr.OutOfMemory
+    }
+
+    export inout func growZeroed(
+        ptr: u8*,
+        oldLayout: MemLayout,
+        newLayout: MemLayout
+    ): RawSpan ! AllocErr uses { Alloc.Heap, Reclaim.Memory } {
+        const span = try this.grow(ptr, oldLayout, newLayout)
+        if newLayout.size() > oldLayout.size() {
+            raw { memSet(span.ptr.wrappingAdd(oldLayout.size()), 0, newLayout.size() - oldLayout.size()) }
+        }
+        return span
+    }
+
+    export inout func shrink(
+        ptr: u8*,
+        oldLayout: MemLayout,
+        newLayout: MemLayout
+    ): RawSpan ! AllocErr uses { Alloc.Heap, Reclaim.Memory } {
+        if newLayout.size() > oldLayout.size() { throw AllocErr.InvalidLayout }
+        if newLayout.isZeroSized() {
+            if !oldLayout.isZeroSized() { dealloc(ptr, oldLayout.size(), oldLayout.align()) }
+            return RawSpan.empty(newLayout)
+        }
+        if oldLayout.align() != newLayout.align() {
+            const np = try this.allocate(newLayout)
+            raw { memMove(np.ptr, ptr, newLayout.size()) }
+            dealloc(ptr, oldLayout.size(), oldLayout.align())
+            return np
+        }
+        if const np = realloc(ptr, oldLayout.size(), newLayout.size(), newLayout.align()) {
+            return RawSpan { ptr: np, usableBytes: newLayout.size() }
+        }
+        return RawSpan { ptr: ptr, usableBytes: oldLayout.size() }
+    }
+
+    export inout func deallocate(ptr: u8*, layout: MemLayout) uses { Reclaim.Memory } {
+        if !layout.isZeroSized() { dealloc(ptr, layout.size(), layout.align()) }
+    }
+
+    export pure in func owns(ptr: u8*): bool => true
+}
