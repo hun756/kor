@@ -17,6 +17,7 @@ import sema.effects.mask {
 }
 import sema.model {
     GENK_EFFECTS,
+    NO_SPEC,
     NONE_ITEM,
     SemaProgram,
     boundIfaceOfItem,
@@ -121,6 +122,7 @@ func addConstraintAtom(
 export struct DottedName {
     export firstSym: u32
     export secondSym: u32
+    export thirdSym: u32
     export valid: bool
 }
 
@@ -153,10 +155,11 @@ export func aliasExists(prog: SemaProgram, nameSym: u32): bool {
 export func readDottedName(src: Str, toks: Token[], inout pos: usize, stop: usize): DottedName {
     const limit = if stop < toks.len { stop } else { toks.len }
     let p = triviaEndAt(toks, pos)
-    if p >= limit || !isNameTok(toks[p].kind) { return DottedName { firstSym: 0, secondSym: 0, valid: false } }
+    if p >= limit || !isNameTok(toks[p].kind) { return DottedName { firstSym: 0, secondSym: 0, thirdSym: 0, valid: false } }
     const first = toks[p].sym
     p += 1
     let second: u32 = 0
+    let third: u32 = 0
     let segs: usize = 1
     let valid = true
     loop {
@@ -169,11 +172,17 @@ export func readDottedName(src: Str, toks: Token[], inout pos: usize, stop: usiz
             break
         }
         segs += 1
-        if segs == 2 { second = toks[a].sym } else { valid = false }
+        if segs == 2 {
+            second = toks[a].sym
+        } else if segs == 3 {
+            third = toks[a].sym
+        } else {
+            valid = false
+        }
         p = a + 1
     }
     pos = p
-    return DottedName { firstSym: first, secondSym: second, valid: valid }
+    return DottedName { firstSym: first, secondSym: second, thirdSym: third, valid: valid }
 }
 
 export func parseDelimitedList(
@@ -210,7 +219,7 @@ export func parseDelimitedList(
                     return out
                 }
                 if projRole != 0 && itemIdx != NONE_ITEM {
-                    if dnU.secondSym != 0 && isGenericParamInScope(prog, itemIdx, dnU.firstSym) {
+                    if dnU.secondSym != 0 && dnU.thirdSym == 0 && isGenericParamInScope(prog, itemIdx, dnU.firstSym) {
                         const pr = resolveProjection(inout interner, prog, itemIdx, dnU.firstSym, dnU.secondSym)
                         if !pr.found {
                             out.bad = true
@@ -222,6 +231,17 @@ export func parseDelimitedList(
                             props: PropMask.of(pr.propBits),
                             empty: false,
                             bad: false
+                        }
+                    }
+                    if projRole == 1 && dnU.secondSym != 0 {
+                        const vrU = resolveValueEffectProjection(inout interner, prog, itemIdx, dnU)
+                        if vrU.found {
+                            return ParsedFxSet {
+                                eff: EffectMask.of(vrU.eff),
+                                props: PropMask.of(vrU.propBits),
+                                empty: false,
+                                bad: false
+                            }
                         }
                     }
                     if dnU.secondSym == 0 && looksLikeAssocEffectName(inout interner, dnU.firstSym) {
@@ -290,7 +310,7 @@ export func parseDelimitedList(
             continue
         }
         if projRole != 0 && itemIdx != NONE_ITEM && dn.valid {
-            if dn.secondSym != 0 && isGenericParamInScope(prog, itemIdx, dn.firstSym) {
+            if dn.secondSym != 0 && dn.thirdSym == 0 && isGenericParamInScope(prog, itemIdx, dn.firstSym) {
                 const pr = resolveProjection(inout interner, prog, itemIdx, dn.firstSym, dn.secondSym)
                 if !pr.found {
                     out.bad = true
@@ -302,6 +322,13 @@ export func parseDelimitedList(
                     out.props = out.props.union(PropMask.of(pr.propBits))
                 }
                 continue
+            }
+            if projRole == 1 && dn.secondSym != 0 {
+                const vr = resolveValueEffectProjection(inout interner, prog, itemIdx, dn)
+                if vr.found {
+                    out.eff = out.eff.union(EffectMask.of(vr.eff))
+                    continue
+                }
             }
             if dn.secondSym == 0 && looksLikeAssocEffectName(inout interner, dn.firstSym) {
                 const kindP = if projRole == 2 {
@@ -1032,4 +1059,131 @@ export func resolveOwnerAssoc(
         ASSOC_KIND_EFFECTS
     }
     return assocLookupDepth(prog, it.ownerItemIdx, assocSym, kind, 0)
+}
+
+func resolveReceiverMethodEff(
+    inout interner: Interner,
+    prog: SemaProgram,
+    itemIdx: u32,
+    specIdx: u32,
+    methodSym: u32
+): AssocMask uses { Alloc.Heap } {
+    if specIdx == NO_SPEC || specIdx.toUsize() >= prog.typeSpecs.len() || itemIdx.toUsize() >= prog.items.len() {
+        return AssocMask { eff: 0, propBits: 0, found: false }
+    }
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    const spec = prog.typeSpecs.asSlice()[specIdx.toUsize()]
+    const baseSym = spec.baseSym
+    if baseSym == 0 {
+        return AssocMask { eff: 0, propBits: 0, found: false }
+    }
+
+    // Case 1: Receiver type is a generic parameter in scope (`A` on `SlabArena<A>` or `<A: IAllocator>`).
+    if isGenericParamInScope(prog, itemIdx, baseSym) {
+        const gp = prog.genericParams.asSlice()
+        let boundOwner = NONE_ITEM
+        let boundIndex: u32 = 0
+        let modIdxForBound = it.modIdx
+        if it.ownerItemIdx != NONE_ITEM && it.ownerItemIdx.toUsize() < prog.items.len() {
+            const ow = prog.items.asSlice()[it.ownerItemIdx.toUsize()]
+            for k in 0..ow.genericCount {
+                const g = ow.genericStart + k
+                if g < gp.len && gp[g] == baseSym {
+                    boundOwner = it.ownerItemIdx
+                    boundIndex = k.toU32()
+                    modIdxForBound = ow.modIdx
+                }
+            }
+        }
+        if boundOwner == NONE_ITEM {
+            const ownerCount = if it.ownerItemIdx != NONE_ITEM && it.ownerItemIdx.toUsize() < prog.items.len() {
+                prog.items.asSlice()[it.ownerItemIdx.toUsize()].genericCount
+            } else {
+                0
+            }
+            for k in 0..it.genericCount {
+                const g = it.genericStart + k
+                if g < gp.len && gp[g] == baseSym {
+                    boundOwner = itemIdx
+                    boundIndex = ownerCount.toU32() + k.toU32()
+                    modIdxForBound = it.modIdx
+                }
+            }
+        }
+        if boundOwner != NONE_ITEM {
+            let bounds = List<u32>.new()
+            defer {
+                (move bounds).free()
+            }
+            boundSymsOfItem(prog, boundOwner, boundIndex, inout bounds)
+            let accEff: u64 = 0
+            let found = false
+            for bi in 0..bounds.len() {
+                const ifaceItem = findAssocTypeItem(prog, modIdxForBound, bounds.asSlice()[bi])
+                if ifaceItem == NONE_ITEM { continue }
+                const mIdx = findAssocMethod(prog, ifaceItem, methodSym)
+                if mIdx != NONE_ITEM && mIdx.toUsize() < prog.items.len() {
+                    const mItem = prog.items.asSlice()[mIdx.toUsize()]
+                    accEff = accEff | (mItem.declaredEff | mItem.transEff).toU64()
+                    found = true
+                }
+            }
+            if found {
+                return AssocMask { eff: accEff, propBits: 0, found: true }
+            }
+        }
+        return AssocMask { eff: 0, propBits: 0, found: false }
+    }
+
+    // Case 2: Receiver type is a concrete struct/class/interface item.
+    const tyItem = findAssocTypeItem(prog, it.modIdx, baseSym)
+    if tyItem == NONE_ITEM {
+        return AssocMask { eff: 0, propBits: 0, found: false }
+    }
+    const mIdx = findAssocMethod(prog, tyItem, methodSym)
+    if mIdx == NONE_ITEM || mIdx.toUsize() >= prog.items.len() {
+        return AssocMask { eff: 0, propBits: 0, found: false }
+    }
+    const mItem = prog.items.asSlice()[mIdx.toUsize()]
+    return AssocMask { eff: (mItem.declaredEff | mItem.transEff).toU64(), propBits: 0, found: true }
+}
+
+// Resolves RFC-0017 value-path effect projections in `uses`:
+//   - `uses param.method`
+//   - `uses this.field.method`
+export func resolveValueEffectProjection(
+    inout interner: Interner,
+    prog: SemaProgram,
+    itemIdx: u32,
+    dn: DottedName
+): AssocMask uses { Alloc.Heap } {
+    if !dn.valid || dn.firstSym == 0 || dn.secondSym == 0 || itemIdx.toUsize() >= prog.items.len() {
+        return AssocMask { eff: 0, propBits: 0, found: false }
+    }
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    if dn.thirdSym != 0 {
+        if !strEq(interner.resolve(dn.firstSym), "this") {
+            return AssocMask { eff: 0, propBits: 0, found: false }
+        }
+        if it.ownerItemIdx == NONE_ITEM || it.ownerItemIdx.toUsize() >= prog.items.len() {
+            return AssocMask { eff: 0, propBits: 0, found: false }
+        }
+        const ow = prog.items.asSlice()[it.ownerItemIdx.toUsize()]
+        const fields = prog.fields.asSlice()
+        for fi in 0..ow.fieldCount {
+            const idx = ow.fieldStart + fi
+            if idx < fields.len && fields[idx].nameSym == dn.secondSym {
+                return resolveReceiverMethodEff(inout interner, prog, itemIdx, fields[idx].specIdx, dn.thirdSym)
+            }
+        }
+        return AssocMask { eff: 0, propBits: 0, found: false }
+    }
+    const params = prog.params.asSlice()
+    for pi in 0..it.paramCount {
+        const idx = it.paramStart + pi
+        if idx < params.len && params[idx].nameSym == dn.firstSym {
+            return resolveReceiverMethodEff(inout interner, prog, itemIdx, params[idx].specIdx, dn.secondSym)
+        }
+    }
+    return AssocMask { eff: 0, propBits: 0, found: false }
 }
