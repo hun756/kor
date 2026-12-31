@@ -2,14 +2,19 @@ module std.alloc
 
 import sys.pal { alloc, realloc, dealloc }
 import rt.panic { trapAtR }
-import core.intrinsics { memMove }
-import std.arena { Arena, checkedAlignUp }
+import core.intrinsics { memMove, memSet }
+import std.arena { Arena, ArenaState, checkedAlignUp }
 
-// Sprint 58 (v0.1.3): shared zero-cost memory policy for the standard
-// library. Checked layout arithmetic (ISIZE_MAX byte ceiling), the
-// allocator interface every container grows through, and the two
-// production allocators: a zero-sized heap handle and an eight-byte
-// arena handle usable inside fail-closed RFC-0017 realms without `Alloc.Heap`.
+// =============================================================================
+// 1. Fail-Closed Bellek Alemleri (RFC-0017 — sıfır `forbids`)
+// =============================================================================
+
+export realm AllocPureRealm = allow {}
+export realm FrameAllocRealm = allow { Alloc.Frame, Reclaim.Local }
+export realm HeapAllocRealm = allow { Alloc.Heap, Alloc.Frame, Reclaim.Local, Reclaim.Memory }
+
+export meta const USIZE_MAX: usize = 0xFFFFFFFFFFFFFFFF
+export meta const ISIZE_MAX: usize = 0x7FFFFFFFFFFFFFFF
 
 export enum AllocErr: u8 {
     OutOfMemory = 1,
@@ -17,75 +22,131 @@ export enum AllocErr: u8 {
     InvalidLayout = 3
 }
 
-// Capacity failures for fixed/inline containers (FixedList,
-// SmallList): the store is full and no allocation was attempted.
+// Capacity failures for fixed/inline containers (FixedList, SmallList).
 export enum CapErr: u8 {
     Full = 1
 }
 
+// =============================================================================
+// 2. Değişmez-Garantili Opak `MemLayout`
+//    İnvariant:
+//      1) `alignVal != 0 && (alignVal & (alignVal - 1)) == 0`
+//      2) `sizeVal <= ISIZE_MAX - (alignVal - 1)`
+// =============================================================================
+
 export struct MemLayout {
-    export size: usize
-    export align: usize
+    private sizeVal: usize
+    private alignVal: usize
+
+    export static pure func empty(): MemLayout =>
+    MemLayout { sizeVal: 0, alignVal: 1 }
+
+    // NOTE: Use free function `memLayoutOf<T>()` for generic T; generic static
+    // methods on non-generic structs currently erase T in kor1.
+
+    export static pure func checked(size: usize, align: usize): MemLayout ! AllocErr {
+        if align == 0 || (align & (align - 1)) != 0 {
+            throw AllocErr.InvalidLayout
+        }
+        if size > ISIZE_MAX - (align - 1) {
+            throw AllocErr.CapacityOverflow
+        }
+        return MemLayout { sizeVal: size, alignVal: align }
+    }
+
+    export static pure func checkedBytes(cap: usize, elemSize: usize, align: usize): MemLayout ! AllocErr {
+        // Validate `align` BEFORE the `elemSize == 0` fast path so align == 0
+        // or non-power-of-two alignments never slip through unchecked.
+        if align == 0 || (align & (align - 1)) != 0 {
+            throw AllocErr.InvalidLayout
+        }
+        if elemSize == 0 {
+            return MemLayout { sizeVal: 0, alignVal: align }
+        }
+        if cap > ISIZE_MAX / elemSize {
+            throw AllocErr.CapacityOverflow
+        }
+        return try MemLayout.checked(cap * elemSize, align)
+    }
+
+    // NOTE: Use free function `checkedArray<T>(cap)` or
+    // `MemLayout.checkedBytes(cap, sizeOf<T>(), alignOf<T>())` for generic T;
+    // generic static methods on non-generic structs currently erase T in kor1.
+
+    @inline(.always)
+    export pure in func size(): usize => this.sizeVal
+
+    @inline(.always)
+    export pure in func align(): usize => this.alignVal
+
+    @inline(.always)
+    export pure in func isZeroSized(): bool => this.sizeVal == 0
+
+    // Aligned, non-null, ZST-safe dangling pointer.
+    @inline(.always)
+    export pure in func danglingPtr(): u8* => raw { ptrFromAddr<u8>(this.alignVal) }
+
+    // Overflow-safe aligned slab extension: returns `(combined, nextOffset)`.
+    export pure in func extend(next: MemLayout): (MemLayout, usize) ! AllocErr {
+        const newAlign = if this.alignVal >= next.alignVal {
+            this.alignVal
+        } else {
+            next.alignVal
+        }
+        const mask = next.alignVal - 1
+        if this.sizeVal > ISIZE_MAX - mask {
+            throw AllocErr.CapacityOverflow
+        }
+        const offset = (this.sizeVal + mask) & ~mask
+        if next.sizeVal > ISIZE_MAX - offset {
+            throw AllocErr.CapacityOverflow
+        }
+        const combined = try MemLayout.checked(offset + next.sizeVal, newAlign)
+        return (combined, offset)
+    }
+
+    export pure in func padToAlign(): MemLayout ! AllocErr {
+        const mask = this.alignVal - 1
+        if this.sizeVal > ISIZE_MAX - mask {
+            throw AllocErr.CapacityOverflow
+        }
+        const padded = (this.sizeVal + mask) & ~mask
+        return try MemLayout.checked(padded, this.alignVal)
+    }
 }
 
-export meta const USIZE_MAX: usize = 0xFFFFFFFFFFFFFFFF
+export pure func (in a: MemLayout) == (in b: MemLayout): bool =>
+a.size() == b.size() && a.align() == b.align()
 
-export meta const ISIZE_MAX: usize = 0x7FFFFFFFFFFFFFFF
+@reject("MemLayout doğrudan toplanamaz; hizalı birleştirme için layout.extend(next) kullanın")
+export pure func (MemLayout) + (MemLayout)
 
-export func emptyLayout(): MemLayout => MemLayout { size: 0, align: 1 }
+// Pure free-function helpers matching the existing stdlib surface.
+export pure func emptyLayout(): MemLayout => MemLayout.empty()
 
-// Checked byte layout: alignment must be a nonzero power of two and
-// `size <= ISIZE_MAX - (align - 1)` must hold, mirroring the Rust
-// `Layout` invariants so a wrapped byte count can never reach the
-// allocator.
-export func checkedLayout(size: usize, align: usize): MemLayout ! AllocErr {
-    if align == 0 || (align & (align - 1)) != 0 {
-        throw AllocErr.InvalidLayout
-    }
-    if size > ISIZE_MAX - (align - 1) {
-        throw AllocErr.CapacityOverflow
-    }
-    return MemLayout { size: size, align: align }
-}
+export pure func memLayoutOf<T>(): MemLayout => MemLayout { sizeVal: sizeOf<T>(), alignVal: alignOf<T>() }
 
-// Checked element-count -> byte-layout conversion. `cap * elemSize`
-// is proven against the ISIZE_MAX ceiling before any multiplication
-// result is trusted.
-export func checkedBytes(cap: usize, elemSize: usize, align: usize): MemLayout ! AllocErr {
-    if elemSize == 0 {
-        return MemLayout { size: 0, align: align }
-    }
-    if cap > ISIZE_MAX / elemSize {
-        throw AllocErr.CapacityOverflow
-    }
-    const bytes = cap * elemSize
-    if bytes > ISIZE_MAX - (align - 1) {
-        throw AllocErr.CapacityOverflow
-    }
-    return MemLayout { size: bytes, align: align }
-}
+export pure func checkedLayout(size: usize, align: usize): MemLayout ! AllocErr =>
+try MemLayout.checked(size, align)
 
-// `MemLayout.of<T>()` equivalent: the layout of a single `T`.
-export func memLayoutOf<T>(): MemLayout => MemLayout { size: sizeOf<T>(), align: alignOf<T>() }
+export pure func checkedBytes(cap: usize, elemSize: usize, align: usize): MemLayout ! AllocErr =>
+try MemLayout.checkedBytes(cap, elemSize, align)
 
-// Checked `T[cap]` layout: `cap * sizeOf<T>()` proven against the
-// ISIZE_MAX ceiling.
-export func checkedArray<T>(cap: usize): MemLayout ! AllocErr {
-    return try checkedBytes(cap, sizeOf<T>(), alignOf<T>())
-}
+export pure func checkedArray<T>(cap: usize): MemLayout ! AllocErr =>
+try MemLayout.checkedBytes(cap, sizeOf<T>(), alignOf<T>())
 
-// Elements that fit in `bytes` of storage: 0-byte elements are
-// unbounded (USIZE_MAX), everything else is a checked division.
-export func computeUsableCap(bytes: usize, elemSize: usize): usize {
+// =============================================================================
+// 3. Taşma-Kanıtlı Kapasite Büyütme Matematiği
+// =============================================================================
+
+export pure func computeUsableCap(bytes: usize, elemSize: usize): usize {
     if elemSize == 0 {
         return USIZE_MAX
     }
     return bytes / elemSize
 }
 
-// Size-tiered first capacity for a fresh allocation: tiny elements
-// over-allocate (amortized push), large elements start small.
-export func minNonZeroCap(elemSize: usize): usize {
+export pure func minNonZeroCap(elemSize: usize): usize {
     if elemSize <= 1 {
         return 8
     }
@@ -95,46 +156,36 @@ export func minNonZeroCap(elemSize: usize): usize {
     return 1
 }
 
-// Amortized growth target: at least `need`, at least double the
-// current capacity, at least the size-tiered minimum. Overflow of
-// the doubling itself is a CapacityOverflow, never a wrap.
-export func calcAmortizedCap(curCap: usize, need: usize, elemSize: usize): usize ! AllocErr {
-    let target0 = need
-    if curCap > ISIZE_MAX / 2 {
+// 2x amortized growth: rejects `need > maxElems` with CapacityOverflow and
+// saturates at `maxElems` near the ISIZE_MAX ceiling instead of wrapping.
+export pure func calcAmortizedCap(curCap: usize, need: usize, elemSize: usize): usize ! AllocErr {
+    const floor = minNonZeroCap(elemSize)
+    if elemSize == 0 {
+        return if need > floor { need } else { floor }
+    }
+    const maxElems = ISIZE_MAX / elemSize
+    if need > maxElems || floor > maxElems {
         throw AllocErr.CapacityOverflow
     }
-    let doubled: usize = curCap * 2
-    let target1: usize = if doubled > target0 {
-        doubled
-    } else {
-        target0
-    }
-    let floor = minNonZeroCap(elemSize)
-    if target1 < floor {
-        return floor
-    }
-    return target1
+    const doubled = if curCap >= maxElems / 2 { maxElems } else { curCap * 2 }
+    const best = if doubled > need { doubled } else { need }
+    return if best < floor { floor } else { best }
 }
 
-// 1.5x amortized growth target: `curCap + curCap / 2`, floored at
-// `need` and at the size-tiered minimum. The growth computation
-// itself is overflow-checked against the ISIZE_MAX ceiling.
-export func calcGrowth15x(curCap: usize, need: usize, elemSize: usize): usize ! AllocErr {
-    let half: usize = curCap >> 1
-    if curCap > ISIZE_MAX - half {
+// 1.5x amortized growth: overflow-checked and ceiling-safe.
+export pure func calcGrowth15x(curCap: usize, need: usize, elemSize: usize): usize ! AllocErr {
+    const floor = minNonZeroCap(elemSize)
+    if elemSize == 0 {
+        return if need > floor { need } else { floor }
+    }
+    const maxElems = ISIZE_MAX / elemSize
+    if need > maxElems || floor > maxElems {
         throw AllocErr.CapacityOverflow
     }
-    let grown: usize = curCap + half
-    let target: usize = if grown > need {
-        grown
-    } else {
-        need
-    }
-    let floor = minNonZeroCap(elemSize)
-    if target < floor {
-        return floor
-    }
-    return target
+    const half = curCap >> 1
+    const grown = if curCap > maxElems - half { maxElems } else { curCap + half }
+    const best = if grown > need { grown } else { need }
+    return if best < floor { floor } else { best }
 }
 
 func rawAlloc(bytes: usize, align: usize): u8* uses { Alloc.Heap } {
@@ -153,10 +204,10 @@ func rawRealloc(ptr: u8*, oldBytes: usize, newBytes: usize, align: usize): u8* u
 
 @cold @inline(.never)
 export func trapAllocErr(e: AllocErr): never {
-    const code: u32 = if e == AllocErr.CapacityOverflow {
-        4
-    } else {
-        1
+    const code: u32 = switch e {
+        .OutOfMemory => 1
+        .CapacityOverflow => 4
+        .InvalidLayout => 5
     }
     raw {
         trapAtR(code, ptrNull<u8>(), 0, 0, 0, ptrNull<u8>(), 0, ptrNull<u8>(), 0)
@@ -170,21 +221,17 @@ export func trapBounds(): never {
     }
 }
 
-// RFC-0017 fail-closed frame allocator ceiling: no Blocking, Unbounded, or Foreign.
-export realm FrameAllocRealm = allow { Alloc.Frame }
+// =============================================================================
+// 4. Tahsisçi Arayüzleri (RFC-0017 — sıfır `forbids`)
+// =============================================================================
 
 export interface IAllocator<E: effects = {}> {
     type Effects: effects
     export inout func allocate(layout: MemLayout): u8* ! AllocErr uses E
     export inout func reallocate(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): u8* ! AllocErr uses E
-    // Locked law (RFC-0002/0003): deallocation is `pure` in every
-    // allocator — it never fails, never traps, and needs no effects
-    // (`sys.pal.dealloc` is pure).
     export pure func deallocate(ptr: u8*, layout: MemLayout)
 }
 
-// Shallow interface refinement (RFC-0013/0017): narrows allocator effects
-// under the FrameAllocRealm fail-closed allow-list.
 export interface IFrameAllocator: IAllocator {
     type Effects: effects = { Alloc.Frame }
     realm FrameAllocRealm
@@ -193,12 +240,51 @@ export interface IFrameAllocator: IAllocator {
     export inout func reallocate(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): u8* ! AllocErr uses { Alloc.Frame }
 }
 
-// An owned allocation block: the pointer plus the exact layout it
-// was allocated with, so it can be handed back to any allocator
-// that knows how to release it.
+// Compatibility value struct for existing low-level callers (`std.list`).
 export struct AllocBlock {
     export ptr: u8*
     export layout: MemLayout
+}
+
+// `linear class`: compile-time leak-proof and double-free-proof allocation
+// handle. Must be consumed via `freeInto(...)` or `intoRaw()`.
+export linear class OwnedAllocBlock {
+    private ptrVal: u8*
+    private layVal: MemLayout
+
+    export pure in func ptr(): u8* => this.ptrVal
+    export pure in func layout(): MemLayout => this.layVal
+
+    export static func allocWith<A: IAllocator.{allocate}>(
+        inout a: A,
+        layout: MemLayout
+    ): OwnedAllocBlock ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
+        const p = a.allocate(layout)
+        return OwnedAllocBlock { ptrVal: p, layVal: layout }
+    }
+
+    export static func allocHeap(layout: MemLayout): OwnedAllocBlock ! AllocErr uses { Alloc.Heap } {
+        let ha = HeapAlloc {}
+        const p = try ha.allocate(layout)
+        return OwnedAllocBlock { ptrVal: p, layVal: layout }
+    }
+
+    export move func freeInto<A: IAllocator.{deallocate}>(in a: A) {
+        a.deallocate(this.ptrVal, this.layVal)
+        consume(move this)
+    }
+
+    export move func freeHeap() {
+        let ha = HeapAlloc {}
+        ha.deallocate(this.ptrVal, this.layVal)
+        consume(move this)
+    }
+
+    export move func intoRaw(): (u8*, MemLayout) {
+        const res = (this.ptrVal, this.layVal)
+        consume(move this)
+        return res
+    }
 }
 
 export func tryAllocateBlock<A: IAllocator>(alloc: A, layout: MemLayout): AllocBlock ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
@@ -210,29 +296,58 @@ export pure func freeBlock<A: IAllocator>(alloc: A, block: AllocBlock) {
     alloc.deallocate(block.ptr, block.layout)
 }
 
-// Zero-sized heap allocator handle: a List carrying it stays exactly
-// 24 bytes (ptr + count + cap).
+// =============================================================================
+// 5. `HeapAlloc` (0 B, sızıntısız ve hizalama-güvenli `reallocate`)
+// =============================================================================
+
 export struct HeapAlloc: IAllocator< { Alloc.Heap }> {
     type Effects: effects = { Alloc.Heap }
+
     export inout func allocate(layout: MemLayout): u8* ! AllocErr uses { Alloc.Heap } {
-        if layout.size == 0 {
-            return raw { ptrFromAddr<u8>(layout.align) }
+        if layout.isZeroSized() {
+            return layout.danglingPtr()
         }
-        const p = rawAlloc(layout.size, layout.align)
+        const p = rawAlloc(layout.size(), layout.align())
         if raw { ptrIsNull(p) } {
             throw AllocErr.OutOfMemory
         }
         return p
     }
 
-    export inout func reallocate(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): u8* ! AllocErr uses { Alloc.Heap } {
-        if newLayout.size == 0 {
-            return raw { ptrFromAddr<u8>(newLayout.align) }
+    export inout func allocateZeroed(layout: MemLayout): u8* ! AllocErr uses { Alloc.Heap } {
+        const p = try this.allocate(layout)
+        if !layout.isZeroSized() {
+            raw { memSet(p, 0, layout.size()) }
         }
-        if oldLayout.size == 0 {
+        return p
+    }
+
+    export inout func reallocate(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): u8* ! AllocErr uses { Alloc.Heap } {
+        // 1) Shrinking to zero size must release the previous allocation.
+        if newLayout.isZeroSized() {
+            if !oldLayout.isZeroSized() {
+                dealloc(ptr, oldLayout.size(), oldLayout.align())
+            }
+            return newLayout.danglingPtr()
+        }
+        // 2) Growing from zero size is a fresh allocation.
+        if oldLayout.isZeroSized() {
             return try this.allocate(newLayout)
         }
-        const np = rawRealloc(ptr, oldLayout.size, newLayout.size, newLayout.align)
+        // 3) Alignment change cannot safely call PAL realloc: allocate + move + dealloc.
+        if oldLayout.align() != newLayout.align() {
+            const np = try this.allocate(newLayout)
+            const copyBytes: usize = if oldLayout.size() < newLayout.size() {
+                oldLayout.size()
+            } else {
+                newLayout.size()
+            }
+            raw { memMove(np, ptr, copyBytes) }
+            dealloc(ptr, oldLayout.size(), oldLayout.align())
+            return np
+        }
+        // 4) Same alignment: direct PAL realloc.
+        const np = rawRealloc(ptr, oldLayout.size(), newLayout.size(), newLayout.align())
         if raw { ptrIsNull(np) } {
             throw AllocErr.OutOfMemory
         }
@@ -240,28 +355,25 @@ export struct HeapAlloc: IAllocator< { Alloc.Heap }> {
     }
 
     export pure func deallocate(ptr: u8*, layout: MemLayout) {
-        if layout.size > 0 {
-            dealloc(ptr, layout.size, layout.align)
+        if !layout.isZeroSized() {
+            dealloc(ptr, layout.size(), layout.align())
         }
     }
 }
 
-// Eight-byte arena handle: every allocation is a bump into the
-// arena backing block, zero heap traffic, and old blocks are simply
-// abandoned to the arena (reset reclaims them wholesale).
-// Bump allocation through a shared arena state block
-// [base, cap, used, peak]. Free-function form so callers holding
-// the block pointer never copy an allocator handle by value.
-export func arenaBump(state: u8*, layout: MemLayout): u8* ! AllocErr uses { Alloc.Frame } {
-    if layout.size == 0 {
-        return raw { ptrFromAddr<u8>(layout.align) }
+// =============================================================================
+// 6. Tipli `ArenaState` ve O(1) Tail-Realloc Destekli `ArenaAlloc`
+// =============================================================================
+
+export func arenaBumpTyped(state: ArenaState*, layout: MemLayout): u8* ! AllocErr uses { Alloc.Frame } {
+    if layout.isZeroSized() {
+        return layout.danglingPtr()
     }
     if raw { ptrIsNull(state) } {
         throw AllocErr.OutOfMemory
     }
-    const cap: usize = raw { ptrRead(ptrCast<usize>(ptrAdd(state, 8))) }
-    const used: usize = raw { ptrRead(ptrCast<usize>(ptrAdd(state, 16))) }
-    const alignedOpt = checkedAlignUp(used, layout.align)
+    let s = raw { ptrRead<ArenaState>(state) }
+    const alignedOpt = checkedAlignUp(s.used, layout.align())
     if alignedOpt == none {
         throw AllocErr.OutOfMemory
     }
@@ -269,24 +381,84 @@ export func arenaBump(state: u8*, layout: MemLayout): u8* ! AllocErr uses { Allo
     if const av = alignedOpt {
         aligned = av
     }
-    if aligned > cap || layout.size > cap - aligned {
+    if aligned > s.cap || layout.size() > s.cap - aligned {
         throw AllocErr.OutOfMemory
     }
-    const newUsed: usize = aligned + layout.size
-    raw { ptrWrite(ptrCast<usize>(ptrAdd(state, 16)), newUsed) }
-    const peak: usize = raw { ptrRead(ptrCast<usize>(ptrAdd(state, 24))) }
-    if newUsed > peak {
-        raw { ptrWrite(ptrCast<usize>(ptrAdd(state, 24)), newUsed) }
+    const newUsed: usize = aligned + layout.size()
+    const ptr = raw { ptrAdd(s.base, aligned) }
+    s.used = newUsed
+    if newUsed > s.peak {
+        s.peak = newUsed
     }
-    const base: u8* = raw { ptrRead(ptrCast<u8*>(state)) }
-    return raw { ptrAdd(base, aligned) }
+    s.lastPtr = ptr
+    s.lastSize = layout.size()
+    raw { ptrWrite<ArenaState>(state, s) }
+    return ptr
+}
+
+export func arenaBump(state: u8*, layout: MemLayout): u8* ! AllocErr uses { Alloc.Frame } =>
+try arenaBumpTyped(raw { ptrCast<ArenaState>(state) }, layout)
+
+export func arenaReallocTyped(
+    state: ArenaState*,
+    ptr: u8*,
+    oldLayout: MemLayout,
+    newLayout: MemLayout
+): u8* ! AllocErr uses { Alloc.Frame } {
+    if raw { ptrIsNull(state) } {
+        throw AllocErr.OutOfMemory
+    }
+    let s = raw { ptrRead<ArenaState>(state) }
+    const isTail = s.lastPtr == ptr && s.lastSize == oldLayout.size()
+
+    if newLayout.isZeroSized() {
+        if isTail && !oldLayout.isZeroSized() {
+            s.used -= oldLayout.size()
+            s.lastSize = 0
+            raw { ptrWrite<ArenaState>(state, s) }
+        }
+        return newLayout.danglingPtr()
+    }
+
+    // In-place shrink (zero copy; reclaims immediately when tail block).
+    if newLayout.size() <= oldLayout.size() && newLayout.align() <= oldLayout.align() {
+        if isTail {
+            const reclaimed = oldLayout.size() - newLayout.size()
+            s.used -= reclaimed
+            s.lastSize = newLayout.size()
+            raw { ptrWrite<ArenaState>(state, s) }
+        }
+        return ptr
+    }
+
+    // O(1) in-place tail growth (avoids O(N^2) arena churn on List.push).
+    if isTail && newLayout.align() <= oldLayout.align() {
+        const delta = newLayout.size() - oldLayout.size()
+        if delta <= s.cap - s.used {
+            s.used += delta
+            if s.used > s.peak {
+                s.peak = s.used
+            }
+            s.lastSize = newLayout.size()
+            raw { ptrWrite<ArenaState>(state, s) }
+            return ptr
+        }
+    }
+
+    const np = try arenaBumpTyped(state, newLayout)
+    if !oldLayout.isZeroSized() {
+        const n: usize = if oldLayout.size() < newLayout.size() {
+            oldLayout.size()
+        } else {
+            newLayout.size()
+        }
+        raw { memMove(np, ptr, n) }
+    }
+    return np
 }
 
 export struct ArenaAlloc: IFrameAllocator {
     type Effects: effects = { Alloc.Frame }
-    // Pointer to the arena's shared 32-byte state block
-    // [base, cap, used, peak], allocated by the arena itself at
-    // construction, so bridging from `inout Arena` never allocates.
     export state: u8*
 
     export static func from(inout arena: Arena): ArenaAlloc {
@@ -299,30 +471,71 @@ export struct ArenaAlloc: IFrameAllocator {
     }
 
     realm FrameAllocRealm
-    export inout func reallocate(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): u8* ! AllocErr uses { Alloc.Frame } {
-        if newLayout.size == 0 {
-            return raw { ptrFromAddr<u8>(newLayout.align) }
+    export inout func allocateZeroed(layout: MemLayout): u8* ! AllocErr uses { Alloc.Frame } {
+        const p = try arenaBump(this.state, layout)
+        if !layout.isZeroSized() {
+            raw { memSet(p, 0, layout.size()) }
         }
-        const np = try this.allocate(newLayout)
-        if oldLayout.size > 0 {
-            const n: usize = if oldLayout.size < newLayout.size {
-                oldLayout.size
-            } else {
-                newLayout.size
-            }
-            raw { memMove(np, ptr, n) }
-        }
-        return np
+        return p
     }
 
+    realm FrameAllocRealm
+    export inout func reallocate(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): u8* ! AllocErr uses { Alloc.Frame } {
+        return try arenaReallocTyped(raw { ptrCast<ArenaState>(this.state) }, ptr, oldLayout, newLayout)
+    }
+
+    realm AllocPureRealm
     export pure func deallocate(ptr: u8*, layout: MemLayout) {
     }
 }
 
-// Type-erased allocator handles (16 B: a kind tag plus a data
-// pointer): non-owning and Trivial -- copying the handle copies
-// the dispatch pair, never ownership. kind 0 routes to the
-// heap, kind 1 to a shared arena state block (see arenaBump).
+// =============================================================================
+// 7. Yığın / Sabit Tampon Tahsisçisi (`FixedBufAlloc`): sıfır heap
+// =============================================================================
+
+export class FixedBufAlloc: IFrameAllocator {
+    type Effects: effects = { Alloc.Frame }
+    private state: ArenaState
+
+    export static pure func over(inout buf: u8[]): FixedBufAlloc =>
+    FixedBufAlloc {
+        state: ArenaState {
+            base: raw { buf.ptr },
+            cap: buf.len,
+            used: 0,
+            peak: 0,
+            lastPtr: raw { ptrNull<u8>() },
+            lastSize: 0
+        }
+    }
+
+    export pure in func usedBytes(): usize => this.state.used
+    export pure in func peakBytes(): usize => this.state.peak
+    export pure in func remainingBytes(): usize => this.state.cap - this.state.used
+
+    export inout func reset() {
+        this.state.used = 0
+        this.state.lastPtr = raw { ptrNull<u8>() }
+        this.state.lastSize = 0
+    }
+
+    realm FrameAllocRealm
+    export inout func allocate(layout: MemLayout): u8* ! AllocErr uses { Alloc.Frame } =>
+    try arenaBumpTyped(raw { ptrAddrOf(inout this.state) }, layout)
+
+    realm FrameAllocRealm
+    export inout func reallocate(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): u8* ! AllocErr uses { Alloc.Frame } =>
+    try arenaReallocTyped(raw { ptrAddrOf(inout this.state) }, ptr, oldLayout, newLayout)
+
+    realm AllocPureRealm
+    export pure func deallocate(ptr: u8*, layout: MemLayout) {
+    }
+}
+
+// =============================================================================
+// 8. Tip-Silmeli Tahsisçiler (16 B, sızıntısız & hizalama-güvenli `reallocate`)
+// =============================================================================
+
 export struct AnyStaticAlloc: IAllocator< { Alloc.Heap }> {
     type Effects: effects = { Alloc.Heap }
     private kind: u8
@@ -334,13 +547,12 @@ export struct AnyStaticAlloc: IAllocator< { Alloc.Heap }> {
 
     export inout func allocate(layout: MemLayout): u8* ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
         if this.kind == 1 {
-            const np = try arenaBump(this.state, layout)
-            return np
+            return try arenaBump(this.state, layout)
         }
-        if layout.size == 0 {
-            return raw { ptrFromAddr<u8>(layout.align) }
+        if layout.isZeroSized() {
+            return layout.danglingPtr()
         }
-        const p = rawAlloc(layout.size, layout.align)
+        const p = rawAlloc(layout.size(), layout.align())
         if raw { ptrIsNull(p) } {
             throw AllocErr.OutOfMemory
         }
@@ -348,26 +560,30 @@ export struct AnyStaticAlloc: IAllocator< { Alloc.Heap }> {
     }
 
     export inout func reallocate(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): u8* ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
-        if newLayout.size == 0 {
-            return raw { ptrFromAddr<u8>(newLayout.align) }
-        }
         if this.kind == 1 {
-            const np = try arenaBump(this.state, newLayout)
-            if oldLayout.size > 0 {
-                const n: usize = if oldLayout.size < newLayout.size {
-                    oldLayout.size
-                } else {
-                    newLayout.size
-                }
-                raw { memMove(np, ptr, n) }
+            return try arenaReallocTyped(raw { ptrCast<ArenaState>(this.state) }, ptr, oldLayout, newLayout)
+        }
+        if newLayout.isZeroSized() {
+            if !oldLayout.isZeroSized() {
+                dealloc(ptr, oldLayout.size(), oldLayout.align())
             }
+            return newLayout.danglingPtr()
+        }
+        if oldLayout.isZeroSized() {
+            return try this.allocate(newLayout)
+        }
+        if oldLayout.align() != newLayout.align() {
+            const np = try this.allocate(newLayout)
+            const copyBytes: usize = if oldLayout.size() < newLayout.size() {
+                oldLayout.size()
+            } else {
+                newLayout.size()
+            }
+            raw { memMove(np, ptr, copyBytes) }
+            dealloc(ptr, oldLayout.size(), oldLayout.align())
             return np
         }
-        if oldLayout.size == 0 {
-            const np0 = try this.allocate(newLayout)
-            return np0
-        }
-        const np = rawRealloc(ptr, oldLayout.size, newLayout.size, newLayout.align)
+        const np = rawRealloc(ptr, oldLayout.size(), newLayout.size(), newLayout.align())
         if raw { ptrIsNull(np) } {
             throw AllocErr.OutOfMemory
         }
@@ -375,8 +591,8 @@ export struct AnyStaticAlloc: IAllocator< { Alloc.Heap }> {
     }
 
     export pure func deallocate(ptr: u8*, layout: MemLayout) {
-        if this.kind == 0 && layout.size > 0 {
-            dealloc(ptr, layout.size, layout.align)
+        if this.kind == 0 && !layout.isZeroSized() {
+            dealloc(ptr, layout.size(), layout.align())
         }
     }
 }
@@ -392,27 +608,15 @@ export struct AnyFrameAlloc: IFrameAllocator {
 
     realm FrameAllocRealm
     export inout func allocate(layout: MemLayout): u8* ! AllocErr uses { Alloc.Frame } {
-        const np = try arenaBump(this.state, layout)
-        return np
+        return try arenaBump(this.state, layout)
     }
 
     realm FrameAllocRealm
     export inout func reallocate(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): u8* ! AllocErr uses { Alloc.Frame } {
-        if newLayout.size == 0 {
-            return raw { ptrFromAddr<u8>(newLayout.align) }
-        }
-        const np = try arenaBump(this.state, newLayout)
-        if oldLayout.size > 0 {
-            const n: usize = if oldLayout.size < newLayout.size {
-                oldLayout.size
-            } else {
-                newLayout.size
-            }
-            raw { memMove(np, ptr, n) }
-        }
-        return np
+        return try arenaReallocTyped(raw { ptrCast<ArenaState>(this.state) }, ptr, oldLayout, newLayout)
     }
 
+    realm AllocPureRealm
     export pure func deallocate(ptr: u8*, layout: MemLayout) {
     }
 }

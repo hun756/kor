@@ -1,0 +1,192 @@
+// #expect_result(42)
+module conformance.std_arena_slab_and_scratch_ok
+
+import std.alloc { AllocErr, HeapAlloc, IAllocator, MemLayout }
+import std.arena.core { ArenaConfig, ArenaId, DEFAULT_POISON_BYTE }
+import std.arena.slab { SlabArena }
+import std.arena.scratch { ScratchPool }
+
+// Global log for LIFO DropNode verification (3 -> 2 -> 1).
+private static mut DROP_LOG: u64 = 0
+
+func dropTag1(p: u8*) {
+    DROP_LOG = DROP_LOG * 10 + 1
+}
+
+func dropTag2(p: u8*) {
+    DROP_LOG = DROP_LOG * 10 + 2
+}
+
+func dropTag3(p: u8*) {
+    DROP_LOG = DROP_LOG * 10 + 3
+}
+
+// 1) 2nd-frame 0-alloc warm reuse:
+//    After resetKeepCapacity(), allocating the same workload must reuse warm
+//    slabs with zero new slab allocations (committedBytes unchanged).
+func testWarmReuse(): i32 ! AllocErr uses { Atomic, Alloc.Heap, Alloc.Frame, Reclaim.Local, Reclaim.Memory } {
+    const cfg = ArenaConfig {
+        minChunkBytes: 16 * 1024,
+        maxChunkBytes: 64 * 1024,
+        largeThreshold: 8 * 1024,
+        maxTotalBytes: 0,
+        poisonOnRewind: false
+    }
+    let arena = SlabArena<HeapAlloc>.withHeap(cfg)
+    const lay4k = try MemLayout.checked(4096, 8)
+    // Frame 1: allocate 24 KiB across slabs.
+    for _ in 0..6 {
+        const _p = try arena.allocate(lay4k)
+    }
+    const committed1 = arena.stats().committedBytes
+    if committed1 == 0 || arena.stats().activeChunks == 0 { return 1 }
+
+    // Hot frame reset (Reclaim.Local, no OS free).
+    arena.resetKeepCapacity()
+    if arena.stats().liveBytes != 0 || arena.stats().activeChunks != 0 || arena.stats().warmChunks == 0 {
+        return 2
+    }
+
+    // Frame 2: same 24 KiB workload must reuse warm slabs with 0 new commits.
+    for _ in 0..6 {
+        const _p = try arena.allocate(lay4k)
+    }
+    if arena.stats().committedBytes != committed1 || arena.stats().resetCount != 1 {
+        return 3
+    }
+    arena.resetKeepCapacity()
+    arena.trim(0)
+    if arena.stats().committedBytes != 0 || arena.stats().warmChunks != 0 {
+        return 4
+    }
+    return 0
+}
+
+// 2) Multi-slab nested ArenaToken rewind + 0xDD poison + outer intact:
+func testNestedRewindAndPoison(): i32 ! AllocErr uses { Atomic, Alloc.Heap, Alloc.Frame, Reclaim.Local } {
+    let arena = SlabArena<HeapAlloc>.withHeap(ArenaConfig.strictDebug(0))
+    const lay64 = try MemLayout.checked(64, 8)
+    const lay1800 = try MemLayout.checked(1800, 8)
+
+    // Outer scope marker.
+    const outerPtr = try arena.allocate(lay64)
+    raw { ptrWrite<u8>(outerPtr, 0xA5) }
+
+    const tok1 = arena.beginScope()
+    const innerSmall = try arena.allocate(lay64)
+    raw { ptrWrite<u8>(innerSmall, 0x55) }
+
+    // Inner scope spills across multiple 4 KiB slabs.
+    const tok2 = arena.beginScope()
+    const _s1 = try arena.allocate(lay1800)
+    const _s2 = try arena.allocate(lay1800)
+    const _s3 = try arena.allocate(lay1800)
+    if arena.stats().activeChunks < 2 {
+        arena.rewind(move tok2)
+        arena.rewind(move tok1)
+        return 10
+    }
+    arena.rewind(move tok2)
+    // Spilled slabs moved to warmHead; outer + tok1 data untouched.
+    if arena.stats().warmChunks == 0 {
+        arena.rewind(move tok1)
+        return 11
+    }
+    if raw { ptrRead<u8>(innerSmall) } != 0x55 || raw { ptrRead<u8>(outerPtr) } != 0xA5 {
+        arena.rewind(move tok1)
+        return 12
+    }
+
+    arena.rewind(move tok1)
+    // innerSmall must now be poisoned with 0xDD; outerPtr stays 0xA5.
+    if raw { ptrRead<u8>(innerSmall) } != DEFAULT_POISON_BYTE || raw { ptrRead<u8>(outerPtr) } != 0xA5 {
+        return 13
+    }
+    return 0
+}
+
+// 3) Oversized bypass isolation:
+func testOversizedBypass(): i32 ! AllocErr uses { Atomic, Alloc.Heap, Alloc.Frame } {
+    let arena = SlabArena<HeapAlloc>.withHeap(ArenaConfig.frameDefault(0))
+    const lay1k = try MemLayout.checked(1024, 8)
+    const lay64k = try MemLayout.checked(64 * 1024, 8)
+
+    const p1 = try arena.allocate(lay1k)
+    raw { ptrWrite<u8>(p1, 0x11) }
+    const _big = try arena.allocate(lay64k)
+    const p3 = try arena.allocate(lay1k)
+    raw { ptrWrite<u8>(p3, 0x33) }
+
+    const st = arena.stats()
+    if st.activeChunks != 1 || st.oversizedCount != 1 {
+        return 20
+    }
+    if raw { ptrRead<u8>(p1) } != 0x11 || raw { ptrRead<u8>(p3) } != 0x33 {
+        return 21
+    }
+    return 0
+}
+
+// 4) LIFO DropNode order (3 -> 2 -> 1):
+func testLifoDrops(): i32 ! AllocErr uses { Atomic, Alloc.Heap, Alloc.Frame, Reclaim.Local } {
+    DROP_LOG = 0
+    let arena = SlabArena<HeapAlloc>.withHeap(ArenaConfig.frameDefault(0))
+    const tok = arena.beginScope()
+    const _a = try arena.allocWithDrop<u64>(1, dropTag1)
+    const _b = try arena.allocWithDrop<u64>(2, dropTag2)
+    const _c = try arena.allocWithDrop<u64>(3, dropTag3)
+    if arena.stats().dropCount != 3 {
+        arena.rewind(move tok)
+        return 30
+    }
+    arena.rewind(move tok)
+    if DROP_LOG != 321 || arena.stats().dropCount != 0 {
+        return 31
+    }
+    return 0
+}
+
+// 6) ScratchPool conflict avoidance:
+func testScratchPool(): i32 ! AllocErr uses { Atomic, Alloc.Heap, Alloc.Frame, Reclaim.Local, Reclaim.Memory } {
+    let pool = ScratchPool<HeapAlloc>.withHeap(ArenaConfig.frameDefault(0))
+    const lay64 = try MemLayout.checked(64, 8)
+    // Seed slot 0 with sentinel byte.
+    const p0 = try pool.allocIn(0, lay64)
+    raw { ptrWrite<u8>(p0, 0x7E) }
+
+    // Request scratch conflicting with slot 0 -> MUST choose slot 1.
+    const id0 = pool.slotId(0)
+    const slot = pool.pickSlot(id0)
+    const tok = pool.beginScratch(slot)
+    if slot != 1 {
+        pool.endScratch(slot, move tok)
+        return 40
+    }
+    const p1 = try pool.allocIn(slot, lay64)
+    raw { ptrWrite<u8>(p1, 0x22) }
+    pool.endScratch(slot, move tok)
+
+    // Slot 0 data must remain untouched.
+    if raw { ptrRead<u8>(p0) } != 0x7E {
+        return 41
+    }
+    pool.trimAll(0)
+    return 0
+}
+
+func runAll(): i32 ! AllocErr uses { Atomic, Alloc.Heap, Alloc.Frame, Reclaim.Local, Reclaim.Memory } {
+    const r1 = try testWarmReuse()
+    if r1 != 0 { return r1 }
+    const r2 = try testNestedRewindAndPoison()
+    if r2 != 0 { return r2 }
+    const r3 = try testOversizedBypass()
+    if r3 != 0 { return r3 }
+    const r4 = try testLifoDrops()
+    if r4 != 0 { return r4 }
+    const r6 = try testScratchPool()
+    if r6 != 0 { return r6 }
+    return 42
+}
+
+export func main(): i32 uses { Atomic, Alloc.Heap, Alloc.Frame, Reclaim.Local, Reclaim.Memory } =>
+runAll() catch (e) => 99

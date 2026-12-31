@@ -1,0 +1,629 @@
+module std.arena.slab
+
+import core.atomic { Atomic }
+import core.intrinsics { memMove, memSet, trap }
+import std.alloc {
+    AllocErr,
+    AllocPureRealm,
+    FrameAllocRealm,
+    HeapAlloc,
+    IAllocator,
+    MemLayout,
+    trapAllocErr
+}
+import std.arena.core {
+    ArenaConfig,
+    ArenaId,
+    ArenaStats,
+    ArenaToken,
+    CACHE_LINE_BYTES,
+    ChunkHeader,
+    DEFAULT_POISON_BYTE,
+    DropNode,
+    chunkDataOffset
+}
+import std.str { Str }
+
+// Production chained bump arena with:
+//   - Hot scalar cursor (`curChunkBase`, `curUsed`, `curEnd`, `curLastPtr`, `curLastSize`):
+//     zero `ptrRead<ChunkHeader>` / `ptrWrite<ChunkHeader>` on `allocate()` and `tryResizeInPlace()`.
+//   - Geometric slab growth (`minChunkBytes` -> `maxChunkBytes`) + `warmHead` reuse pool.
+//   - Oversized bypass chain (`layout.size() > cfg.largeThreshold`) so big allocations
+//     never fragment the active bump slab.
+//   - Intrusive LIFO `DropNode` chain (POD pays 0 bytes).
+//   - Split effect model:
+//       * `rewind` / `resetKeepCapacity` -> `realm FrameAllocRealm` + `uses { Reclaim.Local }` (0 OS free!)
+//       * `deallocate` -> `realm AllocPureRealm` (`pure`)
+//       * `trim` / `destroy` -> `uses { Reclaim.Memory }`
+
+func ptrAddrU8(p: u8*): usize {
+    let q = p
+    return raw { ptrRead<usize>(ptrCast<usize>(ptrAddrOf(inout q))) }
+}
+
+func ptrAddrChunk(p: ChunkHeader*): usize {
+    let q = raw { ptrCast<u8>(p) }
+    return raw { ptrRead<usize>(ptrCast<usize>(ptrAddrOf(inout q))) }
+}
+
+func ptrAddrDrop(p: DropNode*): usize {
+    let q = raw { ptrCast<u8>(p) }
+    return raw { ptrRead<usize>(ptrCast<usize>(ptrAddrOf(inout q))) }
+}
+
+export class SlabArena<A: IAllocator = HeapAlloc> {
+    private idVal: ArenaId
+    private upstream: A
+    private cfg: ArenaConfig
+    private activeHead: ChunkHeader*
+    private warmHead: ChunkHeader*
+    private oversizedHead: ChunkHeader*
+    private retiredOversized: ChunkHeader*
+    private dropHead: DropNode*
+    private nextChunkSize: usize
+    private scopeDepth: u32
+    private statsVal: ArenaStats
+    // Hot scalar cursor — avoids 64 B ChunkHeader copy on every bump allocation.
+    private curChunkBase: u8*
+    private curUsed: usize
+    private curEnd: usize
+    private curLastPtr: u8*
+    private curLastSize: usize
+
+    export static func create(
+        move upstream: A,
+        cfg: ArenaConfig
+    ): SlabArena<A> uses { Atomic } => SlabArena<A> {
+        idVal: ArenaId.fresh(),
+        upstream: move upstream,
+        cfg: cfg,
+        activeHead: raw { ptrNull<ChunkHeader>() },
+        warmHead: raw { ptrNull<ChunkHeader>() },
+        oversizedHead: raw { ptrNull<ChunkHeader>() },
+        retiredOversized: raw { ptrNull<ChunkHeader>() },
+        dropHead: raw { ptrNull<DropNode>() },
+        nextChunkSize: if cfg.minChunkBytes >= 1024 { cfg.minChunkBytes } else { 1024 },
+        scopeDepth: 0,
+        statsVal: ArenaStats {
+            liveBytes: 0,
+            peakLiveBytes: 0,
+            committedBytes: 0,
+            wastedPadBytes: 0,
+            activeChunks: 0,
+            warmChunks: 0,
+            oversizedCount: 0,
+            dropCount: 0,
+            allocCount: 0,
+            resetCount: 0
+        },
+        curChunkBase: raw { ptrNull<u8>() },
+        curUsed: 0,
+        curEnd: 0,
+        curLastPtr: raw { ptrNull<u8>() },
+        curLastSize: 0
+    }
+
+    export static func withHeap(cfg: ArenaConfig): SlabArena<HeapAlloc> uses { Atomic } =>
+    SlabArena<HeapAlloc>.create(HeapAlloc {}, cfg)
+
+    export pure in func id(): ArenaId => this.idVal
+    export pure in func stats(): ArenaStats => this.statsVal
+    export pure in func config(): ArenaConfig => this.cfg
+
+    // Cold-path helper: flushes the scalar hot cursor back into `activeHead`.
+    inout func flushCursorToHeader() {
+        if !raw { ptrIsNull(this.activeHead) } {
+            let h = raw { ptrRead<ChunkHeader>(this.activeHead) }
+            h.used = this.curUsed
+            h.lastPtr = this.curLastPtr
+            h.lastSize = this.curLastSize
+            raw { ptrWrite<ChunkHeader>(this.activeHead, h) }
+        }
+    }
+
+    // Cold-path helper: loads `activeHead` into the scalar hot cursor.
+    inout func loadCursorFromActive() {
+        if raw { ptrIsNull(this.activeHead) } {
+            this.curChunkBase = raw { ptrNull<u8>() }
+            this.curUsed = 0
+            this.curEnd = 0
+            this.curLastPtr = raw { ptrNull<u8>() }
+            this.curLastSize = 0
+            return
+        }
+        const h = raw { ptrRead<ChunkHeader>(this.activeHead) }
+        this.curChunkBase = raw { ptrCast<u8>(this.activeHead) }
+        this.curUsed = h.used
+        this.curEnd = h.totalBytes
+        this.curLastPtr = h.lastPtr
+        this.curLastSize = h.lastSize
+    }
+
+    // TODO(kor1-E0276): uses this.upstream.allocate
+    inout func acquireChunk(minUsableBytes: usize, reqAlign: usize, oversized: bool): ChunkHeader* ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
+        const hdrOffset = try chunkDataOffset(reqAlign)
+        if minUsableBytes > (0x7FFFFFFFFFFFFFFF - hdrOffset) {
+            throw AllocErr.CapacityOverflow
+        }
+        const minTotal = hdrOffset + minUsableBytes
+        const slabAlign: usize = if reqAlign > CACHE_LINE_BYTES {
+            reqAlign
+        } else {
+            CACHE_LINE_BYTES
+        }
+
+        // 1) Reuse a warm slab first -> 0 OS/upstream calls on frame 2+.
+        if !oversized {
+            let prev: ChunkHeader* = raw { ptrNull<ChunkHeader>() }
+            let cur = this.warmHead
+            while !raw { ptrIsNull(cur) } {
+                let ch = raw { ptrRead<ChunkHeader>(cur) }
+                if ch.totalBytes >= minTotal && ch.allocAlign >= slabAlign {
+                    if raw { ptrIsNull(prev) } {
+                        this.warmHead = ch.prev
+                    } else {
+                        let ph = raw { ptrRead<ChunkHeader>(prev) }
+                        ph.prev = ch.prev
+                        raw { ptrWrite<ChunkHeader>(prev, ph) }
+                    }
+                    this.statsVal.warmChunks -= 1
+                    this.flushCursorToHeader()
+                    ch.prev = this.activeHead
+                    ch.used = hdrOffset
+                    ch.lastPtr = raw { ptrNull<u8>() }
+                    ch.lastSize = 0
+                    ch.isOversized = false
+                    raw { ptrWrite<ChunkHeader>(cur, ch) }
+                    this.activeHead = cur
+                    this.statsVal.activeChunks += 1
+                    this.curChunkBase = raw { ptrCast<u8>(cur) }
+                    this.curUsed = hdrOffset
+                    this.curEnd = ch.totalBytes
+                    this.curLastPtr = raw { ptrNull<u8>() }
+                    this.curLastSize = 0
+                    return cur
+                }
+                prev = cur
+                cur = ch.prev
+            }
+        }
+
+        // 2) Allocate a new geometrically growing slab from upstream.
+        let targetTotal = minTotal
+        if !oversized && this.nextChunkSize > targetTotal {
+            targetTotal = this.nextChunkSize
+        }
+        if this.cfg.maxTotalBytes > 0 {
+            if this.statsVal.committedBytes >= this.cfg.maxTotalBytes || targetTotal > this.cfg.maxTotalBytes - this.statsVal.committedBytes {
+                throw AllocErr.OutOfMemory
+            }
+        }
+        const slabLayout = try MemLayout.checked(targetTotal, slabAlign)
+        const p: u8* = this.upstream.allocate(slabLayout) catch (e) => throw e
+        const hdr = raw { ptrCast<ChunkHeader>(p) }
+
+        if !oversized {
+            const doubled = if this.nextChunkSize >= this.cfg.maxChunkBytes / 2 {
+                this.cfg.maxChunkBytes
+            } else {
+                this.nextChunkSize * 2
+            }
+            this.nextChunkSize = doubled
+        }
+
+        if !oversized {
+            this.flushCursorToHeader()
+        }
+
+        const nextPrev = if oversized { this.oversizedHead } else { this.activeHead }
+        raw {
+            ptrWrite<ChunkHeader>(hdr, ChunkHeader {
+                prev: nextPrev,
+                totalBytes: targetTotal,
+                allocAlign: slabAlign,
+                used: hdrOffset,
+                lastPtr: ptrNull<u8>(),
+                lastSize: 0,
+                isOversized: oversized
+            })
+        }
+
+        this.statsVal.committedBytes += targetTotal
+        if oversized {
+            this.oversizedHead = hdr
+            this.statsVal.oversizedCount += 1
+        } else {
+            this.activeHead = hdr
+            this.statsVal.activeChunks += 1
+            this.curChunkBase = p
+            this.curUsed = hdrOffset
+            this.curEnd = targetTotal
+            this.curLastPtr = raw { ptrNull<u8>() }
+            this.curLastSize = 0
+        }
+        return hdr
+    }
+
+    inout func runDropsUntil(stopAt: DropNode*) {
+        while this.dropHead != stopAt {
+            const nodePtr = this.dropHead
+            const node = raw { ptrRead<DropNode>(nodePtr) }
+            this.dropHead = node.prev
+            this.statsVal.dropCount -= 1
+            const fnVal = node.dropFn
+            fnVal(node.target)
+        }
+    }
+
+    inout func releaseChain(head: ChunkHeader*) uses { Reclaim.Memory } {
+        let cur = head
+        while !raw { ptrIsNull(cur) } {
+            const h = raw { ptrRead<ChunkHeader>(cur) }
+            const next = h.prev
+            this.statsVal.committedBytes -= h.totalBytes
+            const lay = MemLayout.checked(h.totalBytes, h.allocAlign) catch (e) => MemLayout.empty()
+            this.upstream.deallocate(raw { ptrCast<u8>(cur) }, lay)
+            cur = next
+        }
+    }
+
+    // Hot path: ZERO `ptrRead<ChunkHeader>` / `ptrWrite<ChunkHeader>` for normal bumps.
+    // TODO(kor1-E0276): uses this.upstream.allocate
+    export inout func allocate(layout: MemLayout): u8* ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
+        if layout.isZeroSized() {
+            return layout.danglingPtr()
+        }
+
+        // A) Oversized bypass: never fragments the active bump slab.
+        if layout.size() > this.cfg.largeThreshold {
+            const chunk = try this.acquireChunk(layout.size(), layout.align(), true)
+            let h = raw { ptrRead<ChunkHeader>(chunk) }
+            const off = h.used
+            const p = raw { ptrAdd(ptrCast<u8>(chunk), off) }
+            h.used = off + layout.size()
+            h.lastPtr = p
+            h.lastSize = layout.size()
+            raw { ptrWrite<ChunkHeader>(chunk, h) }
+            this.statsVal.liveBytes += layout.size()
+            if this.statsVal.liveBytes > this.statsVal.peakLiveBytes {
+                this.statsVal.peakLiveBytes = this.statsVal.liveBytes
+            }
+            this.statsVal.allocCount += 1
+            return p
+        }
+
+        // B) Fast path: pure register arithmetic over cached scalar cursor.
+        if !raw { ptrIsNull(this.curChunkBase) } {
+            const mask = layout.align() - 1
+            const aligned = (this.curUsed + mask) & ~mask
+            if aligned >= this.curUsed && aligned <= this.curEnd && layout.size() <= this.curEnd - aligned {
+                const p = raw { ptrAdd(this.curChunkBase, aligned) }
+                this.statsVal.wastedPadBytes += (aligned - this.curUsed)
+                this.curUsed = aligned + layout.size()
+                this.curLastPtr = p
+                this.curLastSize = layout.size()
+                this.statsVal.liveBytes += layout.size()
+                if this.statsVal.liveBytes > this.statsVal.peakLiveBytes {
+                    this.statsVal.peakLiveBytes = this.statsVal.liveBytes
+                }
+                this.statsVal.allocCount += 1
+                return p
+            }
+            this.statsVal.wastedPadBytes += (this.curEnd - this.curUsed)
+        }
+
+        // C) Cold path: reuse a warm slab or grow geometrically.
+        const _chunk = try this.acquireChunk(layout.size(), layout.align(), false)
+        const mask = layout.align() - 1
+        const aligned = (this.curUsed + mask) & ~mask
+        const p = raw { ptrAdd(this.curChunkBase, aligned) }
+        this.curUsed = aligned + layout.size()
+        this.curLastPtr = p
+        this.curLastSize = layout.size()
+        this.statsVal.liveBytes += layout.size()
+        if this.statsVal.liveBytes > this.statsVal.peakLiveBytes {
+            this.statsVal.peakLiveBytes = this.statsVal.liveBytes
+        }
+        this.statsVal.allocCount += 1
+        return p
+    }
+
+    // TODO(kor1-E0276): uses this.upstream.allocate
+    export inout func allocateZeroed(layout: MemLayout): u8* ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
+        const p = try this.allocate(layout)
+        if !layout.isZeroSized() {
+            raw { memSet(p, 0, layout.size()) }
+        }
+        return p
+    }
+
+    // Hot path O(1) tail resize: pure scalar cursor arithmetic.
+    export inout func tryResizeInPlace(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): bool {
+        if raw { ptrIsNull(this.curChunkBase) } { return false }
+        if newLayout.align() > oldLayout.align() { return false }
+        const isTail = this.curLastPtr == ptr && this.curLastSize == oldLayout.size()
+        if newLayout.size() <= oldLayout.size() {
+            if isTail {
+                const reclaimed = oldLayout.size() - newLayout.size()
+                this.curUsed -= reclaimed
+                this.curLastSize = newLayout.size()
+                this.statsVal.liveBytes -= reclaimed
+            }
+            return true
+        }
+        if !isTail { return false }
+        const delta = newLayout.size() - oldLayout.size()
+        if delta > this.curEnd - this.curUsed { return false }
+        this.curUsed += delta
+        this.curLastSize = newLayout.size()
+        this.statsVal.liveBytes += delta
+        if this.statsVal.liveBytes > this.statsVal.peakLiveBytes {
+            this.statsVal.peakLiveBytes = this.statsVal.liveBytes
+        }
+        return true
+    }
+
+    // TODO(kor1-E0276): uses this.upstream.allocate
+    export inout func reallocate(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): u8* ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
+        if newLayout.isZeroSized() {
+            const _ = this.tryResizeInPlace(ptr, oldLayout, newLayout)
+            return newLayout.danglingPtr()
+        }
+        if this.tryResizeInPlace(ptr, oldLayout, newLayout) {
+            return ptr
+        }
+        const np = try this.allocate(newLayout)
+        if !oldLayout.isZeroSized() {
+            const n: usize = if oldLayout.size() < newLayout.size() {
+                oldLayout.size()
+            } else {
+                newLayout.size()
+            }
+            raw { memMove(np, ptr, n) }
+        }
+        return np
+    }
+
+    realm AllocPureRealm
+    export pure func deallocate(ptr: u8*, layout: MemLayout) {
+    }
+
+    // Typed constructors: POD pays 0 DropNode bytes; `allocWithDrop` registers LIFO teardown.
+    // TODO(kor1-E0276): uses this.upstream.allocate
+    // TODO(kor1-E0276): uses this.upstream.allocate
+    export inout func allocVal<T>(move val: T): T* ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
+        const l = try MemLayout.checkedBytes(1, sizeOf<T>(), alignOf<T>())
+        const p = try this.allocate(l)
+        const tp = raw { ptrCast<T>(p) }
+        raw { ptrWrite(tp, move val) }
+        return tp
+    }
+
+    // TODO(kor1-E0276): uses this.upstream.allocate
+    export inout func allocWithDrop<T>(
+        move val: T,
+        dropFn: fn(u8*): void
+    ): T* ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
+        const objLay = try MemLayout.checkedBytes(1, sizeOf<T>(), alignOf<T>())
+        const nodeLay = try MemLayout.checkedBytes(1, sizeOf<DropNode>(), alignOf<DropNode>())
+        const objRaw = try this.allocate(objLay)
+        const nodeRaw = try this.allocate(nodeLay)
+        const objPtr = raw { ptrCast<T>(objRaw) }
+        const nodePtr = raw { ptrCast<DropNode>(nodeRaw) }
+        raw {
+            ptrWrite(objPtr, move val)
+            ptrWrite<DropNode>(nodePtr, DropNode {
+                prev: this.dropHead,
+                target: objRaw,
+                dropFn: dropFn
+            })
+        }
+        this.dropHead = nodePtr
+        this.statsVal.dropCount += 1
+        return objPtr
+    }
+
+    // TODO(kor1-E0276): uses this.upstream.allocate
+    export inout func allocCopyBytes(src: u8[]): u8[] ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
+        const lay = try MemLayout.checkedBytes(src.len, 1, 1)
+        const p = try this.allocate(lay)
+        if src.len > 0 {
+            raw { memMove(p, src.ptr, src.len) }
+        }
+        return raw { ptrSlice<u8>(p, src.len) }
+    }
+
+    // Nested LIFO scope token (must be consumed via `rewind` or `commit`).
+    export inout func beginScope(): ArenaToken {
+        this.scopeDepth += 1
+        return ArenaToken.create(
+            this.idVal,
+            this.scopeDepth,
+            ptrAddrChunk(this.activeHead),
+            this.curUsed,
+            ptrAddrU8(this.curLastPtr),
+            this.curLastSize,
+            ptrAddrDrop(this.dropHead),
+            ptrAddrChunk(this.oversizedHead),
+            this.statsVal.liveBytes,
+            this.statsVal.dropCount
+        )
+    }
+
+    export inout func commit(move token: ArenaToken) {
+        if token.arenaId != this.idVal || token.depth != this.scopeDepth {
+            raw { trap() }
+        }
+        this.scopeDepth -= 1
+        consume(move token)
+    }
+
+    // Rewinds everything allocated since `beginScope()`:
+    //   - Runs LIFO DropNodes
+    //   - Moves oversized slabs to `retiredOversized` (no OS free)
+    //   - Returns spilled normal slabs to `warmHead` (hot reuse on next frame)
+    //   - Optionally poisons rewound bytes with 0xDD
+    realm FrameAllocRealm
+    export inout func rewind(move token: ArenaToken) uses { Reclaim.Local } {
+        const tid = token.arenaId
+        const depth = token.depth
+        const savedActiveAddr = token.savedActiveAddr
+        const savedUsed = token.savedUsed
+        const savedLastPtrAddr = token.savedLastPtrAddr
+        const savedLastS = token.savedLastSize
+        const savedDropAddr = token.savedDropHeadAddr
+        const savedOverAddr = token.savedOversizedAddr
+        const savedLive = token.savedLiveBytes
+        consume(move token)
+
+        const savedActive: ChunkHeader* = raw { ptrFromAddr<ChunkHeader>(savedActiveAddr) }
+        const savedLastP: u8* = raw { ptrFromAddr<u8>(savedLastPtrAddr) }
+        const savedDrop: DropNode* = raw { ptrFromAddr<DropNode>(savedDropAddr) }
+        const savedOver: ChunkHeader* = raw { ptrFromAddr<ChunkHeader>(savedOverAddr) }
+
+        if tid != this.idVal || depth != this.scopeDepth {
+            raw { trap() }
+        }
+        this.scopeDepth -= 1
+
+        this.flushCursorToHeader()
+        this.runDropsUntil(savedDrop)
+
+        while this.oversizedHead != savedOver {
+            const ov = this.oversizedHead
+            let oh = raw { ptrRead<ChunkHeader>(ov) }
+            this.oversizedHead = oh.prev
+            oh.prev = this.retiredOversized
+            raw { ptrWrite<ChunkHeader>(ov, oh) }
+            this.retiredOversized = ov
+            this.statsVal.oversizedCount -= 1
+        }
+
+        while this.activeHead != savedActive {
+            const ch = this.activeHead
+            let h = raw { ptrRead<ChunkHeader>(ch) }
+            this.activeHead = h.prev
+            if this.cfg.poisonOnRewind {
+                const start = chunkDataOffset(h.allocAlign) catch (e) => CACHE_LINE_BYTES
+                if h.used > start {
+                    raw { memSet(ptrAdd(ptrCast<u8>(ch), start), DEFAULT_POISON_BYTE, h.used - start) }
+                }
+            }
+            h.prev = this.warmHead
+            raw { ptrWrite<ChunkHeader>(ch, h) }
+            this.warmHead = ch
+            this.statsVal.activeChunks -= 1
+            this.statsVal.warmChunks += 1
+        }
+
+        if !raw { ptrIsNull(savedActive) } {
+            let sh = raw { ptrRead<ChunkHeader>(savedActive) }
+            if this.cfg.poisonOnRewind && sh.used > savedUsed {
+                raw { memSet(ptrAdd(ptrCast<u8>(savedActive), savedUsed), DEFAULT_POISON_BYTE, sh.used - savedUsed) }
+            }
+            sh.used = savedUsed
+            sh.lastPtr = savedLastP
+            sh.lastSize = savedLastS
+            raw { ptrWrite<ChunkHeader>(savedActive, sh) }
+        }
+
+        this.loadCursorFromActive()
+        this.statsVal.liveBytes = savedLive
+    }
+
+    // Hot frame reset: strictly `Reclaim.Local` (0 OS/heap free calls!).
+    realm FrameAllocRealm
+    export inout func resetKeepCapacity() uses { Reclaim.Local } {
+        if this.scopeDepth != 0 {
+            raw { trap() }
+        }
+        this.flushCursorToHeader()
+        this.runDropsUntil(raw { ptrNull<DropNode>() })
+
+        while !raw { ptrIsNull(this.oversizedHead) } {
+            const ov = this.oversizedHead
+            let oh = raw { ptrRead<ChunkHeader>(ov) }
+            this.oversizedHead = oh.prev
+            oh.prev = this.retiredOversized
+            raw { ptrWrite<ChunkHeader>(ov, oh) }
+            this.retiredOversized = ov
+            this.statsVal.oversizedCount -= 1
+        }
+
+        while !raw { ptrIsNull(this.activeHead) } {
+            const ch = this.activeHead
+            let h = raw { ptrRead<ChunkHeader>(ch) }
+            this.activeHead = h.prev
+            if this.cfg.poisonOnRewind {
+                const start = chunkDataOffset(h.allocAlign) catch (e) => CACHE_LINE_BYTES
+                if h.used > start {
+                    raw { memSet(ptrAdd(ptrCast<u8>(ch), start), DEFAULT_POISON_BYTE, h.used - start) }
+                }
+            }
+            h.prev = this.warmHead
+            raw { ptrWrite<ChunkHeader>(ch, h) }
+            this.warmHead = ch
+            this.statsVal.activeChunks -= 1
+            this.statsVal.warmChunks += 1
+        }
+
+        this.loadCursorFromActive()
+        this.statsVal.liveBytes = 0
+        this.statsVal.wastedPadBytes = 0
+        this.statsVal.resetCount += 1
+    }
+
+    // Releases retired oversized slabs and excess warm slabs back to upstream.
+    // Explicitly carries `Reclaim.Memory` so hot `FrameLoop` realms cannot call it.
+    export inout func trim(keepWarmBytes: usize) uses { Reclaim.Memory } {
+        const retHead = this.retiredOversized
+        this.retiredOversized = raw { ptrNull<ChunkHeader>() }
+        this.releaseChain(retHead)
+
+        let keptBytes: usize = 0
+        let keepHead: ChunkHeader* = raw { ptrNull<ChunkHeader>() }
+        let dropList: ChunkHeader* = raw { ptrNull<ChunkHeader>() }
+        let keptCount: u32 = 0
+
+        let cur = this.warmHead
+        while !raw { ptrIsNull(cur) } {
+            let h = raw { ptrRead<ChunkHeader>(cur) }
+            const next = h.prev
+            if keptBytes + h.totalBytes <= keepWarmBytes {
+                h.prev = keepHead
+                raw { ptrWrite<ChunkHeader>(cur, h) }
+                keepHead = cur
+                keptBytes += h.totalBytes
+                keptCount += 1
+            } else {
+                h.prev = dropList
+                raw { ptrWrite<ChunkHeader>(cur, h) }
+                dropList = cur
+            }
+            cur = next
+        }
+        this.warmHead = keepHead
+        this.statsVal.warmChunks = keptCount
+        this.releaseChain(dropList)
+    }
+
+    destroy uses { Reclaim.Memory } {
+        this.flushCursorToHeader()
+        this.runDropsUntil(raw { ptrNull<DropNode>() })
+        const ah = this.activeHead
+        const wh = this.warmHead
+        const oh = this.oversizedHead
+        const rh = this.retiredOversized
+        this.activeHead = raw { ptrNull<ChunkHeader>() }
+        this.warmHead = raw { ptrNull<ChunkHeader>() }
+        this.oversizedHead = raw { ptrNull<ChunkHeader>() }
+        this.retiredOversized = raw { ptrNull<ChunkHeader>() }
+        this.curChunkBase = raw { ptrNull<u8>() }
+        this.curUsed = 0
+        this.curEnd = 0
+        this.releaseChain(ah)
+        this.releaseChain(wh)
+        this.releaseChain(oh)
+        this.releaseChain(rh)
+    }
+}
