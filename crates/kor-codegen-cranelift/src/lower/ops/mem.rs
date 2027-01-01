@@ -711,7 +711,7 @@ impl FunctionLowerer<'_, '_, '_> {
 
     /// Copies `size` bytes with an 8-byte word loop plus a byte tail. Fully
     /// inline, so it needs no `memcpy` symbol in the JIT or the AOT link.
-    fn emit_copy_loop(&mut self, dst: Value, src: Value, size: u64) {
+    pub(super) fn emit_copy_loop(&mut self, dst: Value, src: Value, size: u64) {
         let ptr_ty = self.pointer_type;
         let header = self.builder.create_block();
         let word = self.builder.create_block();
