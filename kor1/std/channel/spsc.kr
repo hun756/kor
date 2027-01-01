@@ -1,0 +1,560 @@
+module std.channel.spsc
+
+import core.atomic { Atomic, Ordering }
+import std.alloc.core {
+    AllocErr,
+    HeapAlloc,
+    IAllocator,
+    MemLayout,
+    SlabPlanner,
+    memLayoutOf
+}
+import std.channel.core {
+    ChanErr,
+    ChannelHotRealm,
+    IReceiver,
+    ISender,
+    IWaitPolicy,
+    TrySendFail
+}
+
+// =============================================================================
+// 1. Cache-Line-Separated SPSC Core
+//    Producer and consumer counters live on separate 64 B lines (0 data race,
+//    0 false sharing). Single-slab allocation holds core + ring together.
+// =============================================================================
+
+class SpscCore<T, A: IAllocator> {
+    buf: T*
+    cap: usize
+    mask: usize
+    slabLayout: MemLayout
+    // Lifecycle & close flags (touched only on close / drop).
+    refCount: Atomic<usize>   // 2 -> 1 -> 0 (last endpoint frees slab)
+    txClosed: Atomic<usize>   // 1 = producer closed or dropped
+    rxClosed: Atomic<usize>   // 1 = consumer dropped (`Disconnected`)
+    // Producer hot state.
+    tail: Atomic<usize>
+    cachedHead: usize
+    prodInChunk: bool
+    sentCount: u64
+    rejectedFull: u64
+    batchesSent: u64
+    pad0: u64
+    pad1: u64
+    pad2: u64
+    pad3: u64
+    pad4: u64
+    pad5: u64
+    pad6: u64
+    pad7: u64
+    // Consumer hot state (isolated on separate cache line).
+    head: Atomic<usize>
+    cachedTail: usize
+    consInChunk: bool
+    recvCount: u64
+    batchesRecv: u64
+    alloc: A
+}
+
+func releaseSpscCore<T, A: IAllocator>(core: SpscCore<T, A>*) uses { Atomic, Alloc.Heap, Alloc.Frame, Reclaim.Memory } {
+    const prev = raw { core.*.refCount.fetchSub(1, Ordering.AcqRel) }
+    if prev != 1 { return }
+    let lay = MemLayout.empty()
+    raw {
+        if needsDrop<T>() && sizeOf<T>() > 0 {
+            let h = core.*.head.load(Ordering.Relaxed)
+            const t = core.*.tail.load(Ordering.Relaxed)
+            while h != t {
+                core.*.buf.wrappingAdd(h & core.*.mask).dropInPlace()
+                h = h +% 1
+            }
+        }
+        lay = core.*.slabLayout
+        let a = ptrAddrOf(inout core.*.alloc).readMove()
+        a.deallocate(core.cast<u8>(), lay)
+    }
+}
+
+// =============================================================================
+// 2. Zero-Copy 2-Slice Batch Tokens (`linear class`)
+//    Exposes ring wrap-around as two contiguous regions so callers write/read
+//    directly in place and publish/release with a single Release barrier.
+// =============================================================================
+
+struct SpscWriteUnpack {
+    startTail: usize
+    maxCap: usize
+    ownerToken: usize
+}
+
+export linear class SpscWriteChunk<T> {
+    export ptr0Val: T*
+    export len0Val: usize
+    export ptr1Val: T*
+    export len1Val: usize
+    export startTailVal: usize
+    export ownerToken: usize
+
+    static pure func open(
+        p0: T*, l0: usize, p1: T*, l1: usize, startTail: usize, ownerToken: usize
+    ): SpscWriteChunk<T> =>
+        SpscWriteChunk<T> {
+            ptr0Val: p0, len0Val: l0, ptr1Val: p1, len1Val: l1,
+            startTailVal: startTail, ownerToken: ownerToken
+        }
+
+    export pure in func totalSlots(): usize => this.len0Val + this.len1Val
+    export pure in func firstLen(): usize   => this.len0Val
+    export pure in func secondLen(): usize  => this.len1Val
+    export pure in func firstPtr(): T*      => this.ptr0Val
+    export pure in func secondPtr(): T*     => this.ptr1Val
+
+    export pure in func slotPtr(i: usize): T* {
+        if i < this.len0Val { return raw { this.ptr0Val.wrappingAdd(i) } }
+        return raw { this.ptr1Val.wrappingAdd(i - this.len0Val) }
+    }
+
+    move func unpack(): SpscWriteUnpack {
+        const res = SpscWriteUnpack {
+            startTail: this.startTailVal,
+            maxCap: this.len0Val + this.len1Val,
+            ownerToken: this.ownerToken
+        }
+        consume(move this)
+        return res
+    }
+}
+
+struct SpscReadUnpack<T> {
+    p0: T*
+    l0: usize
+    p1: T*
+    l1: usize
+    startHead: usize
+    ownerToken: usize
+}
+
+export linear class SpscReadChunk<T> {
+    export ptr0Val: T*
+    export len0Val: usize
+    export ptr1Val: T*
+    export len1Val: usize
+    export startHeadVal: usize
+    export ownerToken: usize
+
+    static pure func open(
+        p0: T*, l0: usize, p1: T*, l1: usize, startHead: usize, ownerToken: usize
+    ): SpscReadChunk<T> =>
+        SpscReadChunk<T> {
+            ptr0Val: p0, len0Val: l0, ptr1Val: p1, len1Val: l1,
+            startHeadVal: startHead, ownerToken: ownerToken
+        }
+
+    export pure in func totalItems(): usize => this.len0Val + this.len1Val
+    export pure in func firstLen(): usize   => this.len0Val
+    export pure in func secondLen(): usize  => this.len1Val
+    export pure in func firstSlice(): T[]   => raw { this.ptr0Val.asSlice(this.len0Val) }
+    export pure in func secondSlice(): T[]  => raw { this.ptr1Val.asSlice(this.len1Val) }
+
+    export pure in func itemPtr(i: usize): T ro* {
+        if i < this.len0Val { return raw { this.ptr0Val.wrappingAdd(i) } }
+        return raw { this.ptr1Val.wrappingAdd(i - this.len0Val) }
+    }
+
+    move func unpack(): SpscReadUnpack<T> {
+        const res = SpscReadUnpack<T> {
+            p0: this.ptr0Val, l0: this.len0Val,
+            p1: this.ptr1Val, l1: this.len1Val,
+            startHead: this.startHeadVal,
+            ownerToken: this.ownerToken
+        }
+        consume(move this)
+        return res
+    }
+}
+
+// =============================================================================
+// 3. Split Single-Producer (`SpscTx`) & Single-Consumer (`SpscRx`)
+// =============================================================================
+
+export class SpscTx<T, A: IAllocator = HeapAlloc> : ISender<T> {
+    private core: SpscCore<T, A>*
+
+    static pure func wrap(core: SpscCore<T, A>*): SpscTx<T, A> => SpscTx<T, A> { core: core }
+
+    @inline(.always) export pure in func capacity(): usize => raw { this.core.*.cap }
+    @inline(.always) export pure in func sentTotal(): u64 => raw { this.core.*.sentCount }
+    @inline(.always) export pure in func rejectedFull(): u64 => raw { this.core.*.rejectedFull }
+    @inline(.always) export pure in func batchesSent(): u64 => raw { this.core.*.batchesSent }
+    @inline(.always) export pure in func isClosed(): bool =>
+        raw { this.core.*.txClosed.load(Ordering.Acquire) != 0 }
+    @inline(.always) export pure in func isDisconnected(): bool =>
+        raw { this.core.*.rxClosed.load(Ordering.Acquire) != 0 }
+
+    realm ChannelHotRealm
+    export inout func close() uses { Atomic } {
+        raw { this.core.*.txClosed.store(1, Ordering.Release) }
+    }
+
+    realm ChannelHotRealm
+    export inout func trySend(move value: T): void ! ChanErr uses { Atomic } {
+        if this.isClosed() {
+            throw ChanErr.Closed
+        }
+        if this.isDisconnected() {
+            throw ChanErr.Disconnected
+        }
+        let ok = false
+        let busy = false
+        let slotIdx: usize = 0
+        let nextTail: usize = 0
+        raw {
+            const c = this.core
+            if c.*.prodInChunk {
+                busy = true
+            } else {
+                const tail = c.*.tail.load(Ordering.Relaxed)
+                if (tail -% c.*.cachedHead) >= c.*.cap {
+                    c.*.cachedHead = c.*.head.load(Ordering.Acquire)
+                }
+                if (tail -% c.*.cachedHead) < c.*.cap {
+                    slotIdx = tail & c.*.mask
+                    nextTail = tail +% 1
+                    ok = true
+                } else {
+                    c.*.rejectedFull += 1
+                }
+            }
+        }
+        if busy { throw ChanErr.Busy }
+        if !ok  { throw ChanErr.Full }
+        if sizeOf<T>() > 0 {
+            raw { this.core.*.buf.wrappingAdd(slotIdx).writeInit(move value) }
+        }
+        raw {
+            this.core.*.tail.store(nextTail, Ordering.Release)
+            this.core.*.sentCount += 1
+        }
+    }
+
+    export inout func sendWithWait<W: IWaitPolicy>(
+        move value: T,
+        inout wait: W
+    ): void ! ChanErr uses { Atomic, wait.onContention } {
+        let attempt: u32 = 0
+        while true {
+            if this.isClosed() {
+                throw ChanErr.Closed
+            }
+            if this.isDisconnected() {
+                throw ChanErr.Disconnected
+            }
+            let full = false
+            raw {
+                const c = this.core
+                const tail = c.*.tail.load(Ordering.Relaxed)
+                if (tail -% c.*.cachedHead) >= c.*.cap {
+                    c.*.cachedHead = c.*.head.load(Ordering.Acquire)
+                }
+                if (tail -% c.*.cachedHead) >= c.*.cap {
+                    full = true
+                }
+            }
+            if !full {
+                try this.trySend(move value)
+                return
+            }
+            if !wait.onContention(attempt) {
+                throw ChanErr.Full
+            }
+            attempt += 1
+        }
+        throw ChanErr.Full
+    }
+
+    realm ChannelHotRealm
+    export inout func tryReserveChunk(maxCount: usize): SpscWriteChunk<T> ! ChanErr uses { Atomic } {
+        if this.isClosed() { throw ChanErr.Closed }
+        if this.isDisconnected() { throw ChanErr.Disconnected }
+        if maxCount == 0 { throw ChanErr.Empty }
+
+        let n: usize = 0
+        let startTail: usize = 0
+        let p0: T* = raw { ptrNull<T>() }
+        let l0: usize = 0
+        let p1: T* = raw { ptrNull<T>() }
+        let l1: usize = 0
+        let busy = false
+
+        raw {
+            const c = this.core
+            if c.*.prodInChunk {
+                busy = true
+            } else {
+                const tail = c.*.tail.load(Ordering.Relaxed)
+                let avail = c.*.cap - (tail -% c.*.cachedHead)
+                if avail < maxCount {
+                    c.*.cachedHead = c.*.head.load(Ordering.Acquire)
+                    avail = c.*.cap - (tail -% c.*.cachedHead)
+                }
+                n = if maxCount < avail { maxCount } else { avail }
+                if n > 0 {
+                    c.*.prodInChunk = true
+                    startTail = tail
+                    const idx = tail & c.*.mask
+                    const toEnd = c.*.cap - idx
+                    l0 = if n <= toEnd { n } else { toEnd }
+                    l1 = n - l0
+                    p0 = c.*.buf.wrappingAdd(idx)
+                    p1 = c.*.buf
+                } else {
+                    c.*.rejectedFull += 1
+                }
+            }
+        }
+        if busy { throw ChanErr.Busy }
+        if n == 0 { throw ChanErr.Full }
+        return SpscWriteChunk<T>.open(p0, l0, p1, l1, startTail, this.core.addr())
+    }
+
+    realm ChannelHotRealm
+    export inout func commitChunk(move chunk: SpscWriteChunk<T>, writtenCount: usize) uses { Atomic } {
+        const startTail = chunk.startTailVal
+        const maxCap = chunk.len0Val + chunk.len1Val
+        const tok = chunk.ownerToken
+        consume(move chunk)
+        if tok != this.core.addr() || writtenCount > maxCap { raw { trap() } }
+        raw {
+            this.core.*.prodInChunk = false
+            if writtenCount > 0 {
+                this.core.*.tail.store(startTail +% writtenCount, Ordering.Release)
+                this.core.*.sentCount += writtenCount.toU64()
+                this.core.*.batchesSent += 1
+            }
+        }
+    }
+
+    destroy {
+        raw { this.core.*.txClosed.store(1, Ordering.Release) }
+        releaseSpscCore<T, A>(this.core)
+    }
+}
+
+export class SpscRx<T, A: IAllocator = HeapAlloc> : IReceiver<T> {
+    private core: SpscCore<T, A>*
+
+    static pure func wrap(core: SpscCore<T, A>*): SpscRx<T, A> => SpscRx<T, A> { core: core }
+
+    @inline(.always) export pure in func capacity(): usize => raw { this.core.*.cap }
+    @inline(.always) export pure in func receivedTotal(): u64 => raw { this.core.*.recvCount }
+    @inline(.always) export pure in func batchesRecv(): u64 => raw { this.core.*.batchesRecv }
+    @inline(.always) export pure in func isClosed(): bool =>
+        raw { this.core.*.txClosed.load(Ordering.Acquire) != 0 }
+
+    @inline(.always) export pure in func isEmpty(): bool {
+        const h = raw { this.core.*.head.load(Ordering.Relaxed) }
+        const t = raw { this.core.*.tail.load(Ordering.Acquire) }
+        return h == t
+    }
+
+    realm ChannelHotRealm
+    export inout func tryRecv(): T ! ChanErr uses { Atomic } {
+        let hasItem = false
+        let closed = false
+        let busy = false
+        let slotIdx: usize = 0
+        let nextHead: usize = 0
+
+        raw {
+            const c = this.core
+            if c.*.consInChunk {
+                busy = true
+            } else {
+                const head = c.*.head.load(Ordering.Relaxed)
+                if head == c.*.cachedTail {
+                    c.*.cachedTail = c.*.tail.load(Ordering.Acquire)
+                }
+                if head == c.*.cachedTail {
+                    if c.*.txClosed.load(Ordering.Acquire) != 0 {
+                        c.*.cachedTail = c.*.tail.load(Ordering.Acquire)
+                        if head == c.*.cachedTail { closed = true }
+                    }
+                }
+                if head != c.*.cachedTail {
+                    hasItem = true
+                    slotIdx = head & c.*.mask
+                    nextHead = head +% 1
+                }
+            }
+        }
+        if busy { throw ChanErr.Busy }
+        if !hasItem {
+            if closed { throw ChanErr.Closed }
+            throw ChanErr.Empty
+        }
+        const val = raw { this.core.*.buf.wrappingAdd(slotIdx).readMove() }
+        raw {
+            this.core.*.head.store(nextHead, Ordering.Release)
+            this.core.*.recvCount += 1
+        }
+        return move val
+    }
+
+    export inout func recvWithWait<W: IWaitPolicy>(
+        inout wait: W
+    ): T ! ChanErr uses { Atomic, wait.onContention } {
+        let attempt: u32 = 0
+        while true {
+            const val = this.tryRecv() catch (e) => {
+                if e != ChanErr.Empty || !wait.onContention(attempt) { throw e }
+                attempt += 1
+                continue
+            }
+            return move val
+        }
+        throw ChanErr.Empty
+    }
+
+    realm ChannelHotRealm
+    export inout func tryRecvChunk(maxCount: usize): SpscReadChunk<T> ! ChanErr uses { Atomic } {
+        if maxCount == 0 { throw ChanErr.Empty }
+        let n: usize = 0
+        let startHead: usize = 0
+        let p0: T* = raw { ptrNull<T>() }
+        let l0: usize = 0
+        let p1: T* = raw { ptrNull<T>() }
+        let l1: usize = 0
+        let busy = false
+        let closed = false
+
+        raw {
+            const c = this.core
+            if c.*.consInChunk {
+                busy = true
+            } else {
+                const head = c.*.head.load(Ordering.Relaxed)
+                let avail = c.*.cachedTail -% head
+                if avail < maxCount {
+                    c.*.cachedTail = c.*.tail.load(Ordering.Acquire)
+                    avail = c.*.cachedTail -% head
+                }
+                if avail == 0 && c.*.txClosed.load(Ordering.Acquire) != 0 {
+                    c.*.cachedTail = c.*.tail.load(Ordering.Acquire)
+                    avail = c.*.cachedTail -% head
+                    if avail == 0 { closed = true }
+                }
+                n = if maxCount < avail { maxCount } else { avail }
+                if n > 0 {
+                    c.*.consInChunk = true
+                    startHead = head
+                    const idx = head & c.*.mask
+                    const toEnd = c.*.cap - idx
+                    l0 = if n <= toEnd { n } else { toEnd }
+                    l1 = n - l0
+                    p0 = c.*.buf.wrappingAdd(idx)
+                    p1 = c.*.buf
+                }
+            }
+        }
+        if busy { throw ChanErr.Busy }
+        if n == 0 {
+            if closed { throw ChanErr.Closed }
+            throw ChanErr.Empty
+        }
+        return SpscReadChunk<T>.open(p0, l0, p1, l1, startHead, this.core.addr())
+    }
+
+    realm ChannelHotRealm
+    export inout func releaseChunk(move chunk: SpscReadChunk<T>, consumedCount: usize) uses { Atomic } {
+        const l0 = chunk.len0Val
+        const l1 = chunk.len1Val
+        const startHead = chunk.startHeadVal
+        const tok = chunk.ownerToken
+        consume(move chunk)
+        if tok != this.core.addr() || consumedCount > (l0 + l1) { raw { trap() } }
+        if needsDrop<T>() && sizeOf<T>() > 0 {
+            for i in 0..consumedCount {
+                raw {
+                    const idx = (startHead +% i) & this.core.*.mask
+                    this.core.*.buf.wrappingAdd(idx).dropInPlace()
+                }
+            }
+        }
+        raw {
+            this.core.*.consInChunk = false
+            if consumedCount > 0 {
+                this.core.*.head.store(startHead +% consumedCount, Ordering.Release)
+                this.core.*.recvCount += consumedCount.toU64()
+                this.core.*.batchesRecv += 1
+            }
+        }
+    }
+
+    realm ChannelHotRealm
+    export inout func close() uses { Atomic } {
+        raw { this.core.*.rxClosed.store(1, Ordering.Release) }
+    }
+
+    destroy {
+        raw { this.core.*.rxClosed.store(1, Ordering.Release) }
+        releaseSpscCore<T, A>(this.core)
+    }
+}
+
+export class SpscPair<T, A: IAllocator = HeapAlloc> {
+    export tx: SpscTx<T, A>
+    export rx: SpscRx<T, A>
+}
+
+export func spscPairWith<T, A: IAllocator>(
+    inout alloc: A,
+    power: u8 in 1..=20
+): SpscPair<T, A> ! AllocErr uses alloc.allocate {
+    const cap: usize = 1.toUsize() << power.toUsize()
+    let plan = SlabPlanner.new()
+    const _ = try plan.add(memLayoutOf<SpscCore<T, A>>())
+    const bufOff = try plan.addBytes(cap, sizeOf<T>(), alignOf<T>())
+    const totalLay = try plan.finish()
+    const span = alloc.allocate(totalLay) catch (e) => throw e
+
+    const bufPtr: T* = if sizeOf<T>() > 0 {
+        raw { span.ptr.wrappingAdd(bufOff).cast<T>() }
+    } else {
+        raw { ptrFromAddr<T>(alignOf<T>()) }
+    }
+    const corePtr: SpscCore<T, A>* = raw { span.ptr.cast<SpscCore<T, A>>() }
+    raw {
+        corePtr.writeInit(SpscCore<T, A> {
+            buf: bufPtr,
+            cap: cap,
+            mask: cap - 1,
+            slabLayout: totalLay,
+            refCount: Atomic<usize>.new(2),
+            txClosed: Atomic<usize>.new(0),
+            rxClosed: Atomic<usize>.new(0),
+            tail: Atomic<usize>.new(0),
+            cachedHead: 0,
+            prodInChunk: false,
+            sentCount: 0,
+            rejectedFull: 0,
+            batchesSent: 0,
+            pad0: 0, pad1: 0, pad2: 0, pad3: 0, pad4: 0, pad5: 0, pad6: 0, pad7: 0,
+            head: Atomic<usize>.new(0),
+            cachedTail: 0,
+            consInChunk: false,
+            recvCount: 0,
+            batchesRecv: 0,
+            alloc: move alloc
+        })
+    }
+    return SpscPair<T, A> {
+        tx: SpscTx<T, A>.wrap(corePtr),
+        rx: SpscRx<T, A>.wrap(corePtr)
+    }
+}
+
+export func spscPair<T>(power: u8 in 1..=20): SpscPair<T, HeapAlloc> ! AllocErr uses { Alloc.Heap } {
+    let ha = HeapAlloc {}
+    return try spscPairWith<T, HeapAlloc>(inout ha, power)
+}

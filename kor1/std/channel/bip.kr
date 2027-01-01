@@ -1,0 +1,353 @@
+module std.channel.bip
+
+import core.atomic { Atomic, Ordering }
+import std.alloc.core {
+    AllocErr,
+    HeapAlloc,
+    IAllocator,
+    MemLayout,
+    SlabPlanner,
+    memLayoutOf
+}
+import std.channel.core { ChanErr, ChannelHotRealm }
+
+// Wait-free zero-copy bipartite byte ring buffer (bbqueue / Aeron style).
+// Guarantees every granted write/read slice is 100% contiguous (never split
+// across the ring wrap boundary). `BipWriteGrant` and `BipReadGrant` are
+// `linear class` tokens; aborting with `commit(move g, 0)` leaves shared
+// state untouched.
+
+class BipCore<A: IAllocator> {
+    buf: u8*
+    cap: usize
+    slabLayout: MemLayout
+    refCount: Atomic<usize>
+    txClosed: Atomic<usize>
+    rxClosed: Atomic<usize>
+    // Producer line.
+    write: Atomic<usize>      // [0..=cap]
+    watermark: Atomic<usize>  // last valid byte boundary before wrap
+    cachedRead: usize
+    prodInGrant: bool
+    bytesCommitted: u64
+    pad0: u64
+    pad1: u64
+    pad2: u64
+    pad3: u64
+    pad4: u64
+    pad5: u64
+    // Consumer line.
+    read: Atomic<usize>       // [0..=cap]
+    cachedWrite: usize
+    consInGrant: bool
+    bytesConsumed: u64
+    alloc: A
+}
+
+func releaseBipCore<A: IAllocator>(core: BipCore<A>*) uses { Atomic, Alloc.Heap, Alloc.Frame, Reclaim.Memory } {
+    const prev = raw { core.*.refCount.fetchSub(1, Ordering.AcqRel) }
+    if prev != 1 { return }
+    raw {
+        const lay = core.*.slabLayout
+        let a = ptrAddrOf(inout core.*.alloc).readMove()
+        a.deallocate(core.cast<u8>(), lay)
+    }
+}
+
+struct BipWriteUnpack {
+    maxLen: usize
+    oldWrite: usize
+    wrapped: bool
+    ownerToken: usize
+}
+
+export linear class BipWriteGrant {
+    export ptrVal: u8*
+    export lenVal: usize
+    export oldWriteVal: usize
+    export wrappedVal: bool
+    export ownerToken: usize
+
+    static pure func open(
+        ptr: u8*, len: usize, oldWrite: usize, wrapped: bool, ownerToken: usize
+    ): BipWriteGrant =>
+        BipWriteGrant {
+            ptrVal: ptr, lenVal: len, oldWriteVal: oldWrite,
+            wrappedVal: wrapped, ownerToken: ownerToken
+        }
+
+    export pure in func bytes(): u8[] => raw { this.ptrVal.asMutSlice(this.lenVal) }
+    export pure in func len(): usize  => this.lenVal
+
+    move func unpack(): BipWriteUnpack {
+        const res = BipWriteUnpack {
+            maxLen: this.lenVal,
+            oldWrite: this.oldWriteVal,
+            wrapped: this.wrappedVal,
+            ownerToken: this.ownerToken
+        }
+        consume(move this)
+        return res
+    }
+}
+
+struct BipReadUnpack {
+    maxLen: usize
+    startRead: usize
+    ownerToken: usize
+}
+
+export linear class BipReadGrant {
+    export ptrVal: u8*
+    export lenVal: usize
+    export startReadVal: usize
+    export ownerToken: usize
+
+    static pure func open(
+        ptr: u8*, len: usize, startRead: usize, ownerToken: usize
+    ): BipReadGrant =>
+        BipReadGrant {
+            ptrVal: ptr, lenVal: len, startReadVal: startRead, ownerToken: ownerToken
+        }
+
+    export pure in func bytes(): u8[] => raw { this.ptrVal.asSlice(this.lenVal) }
+    export pure in func len(): usize  => this.lenVal
+
+    move func unpack(): BipReadUnpack {
+        const res = BipReadUnpack {
+            maxLen: this.lenVal,
+            startRead: this.startReadVal,
+            ownerToken: this.ownerToken
+        }
+        consume(move this)
+        return res
+    }
+}
+
+export class BipTx<A: IAllocator = HeapAlloc> {
+    private core: BipCore<A>*
+
+    static pure func wrap(core: BipCore<A>*): BipTx<A> => BipTx<A> { core: core }
+
+    export pure in func capacity(): usize => raw { this.core.*.cap }
+    export pure in func bytesCommitted(): u64 => raw { this.core.*.bytesCommitted }
+
+    realm ChannelHotRealm
+    export inout func close() uses { Atomic } {
+        raw { this.core.*.txClosed.store(1, Ordering.Release) }
+    }
+
+    realm ChannelHotRealm
+    export inout func tryReserve(n: usize): BipWriteGrant ! ChanErr uses { Atomic } {
+        if raw { this.core.*.txClosed.load(Ordering.Acquire) != 0 } { throw ChanErr.Closed }
+        if raw { this.core.*.rxClosed.load(Ordering.Acquire) != 0 } { throw ChanErr.Disconnected }
+        if n == 0 { throw ChanErr.Empty }
+        if n >= raw { this.core.*.cap } { throw ChanErr.TooLarge }
+
+        let busy = false
+        let ok = false
+        let wrapped = false
+        let grantPtr: u8* = raw { ptrNull<u8>() }
+        let oldWrite: usize = 0
+
+        raw {
+            const c = this.core
+            if c.*.prodInGrant {
+                busy = true
+            } else {
+                const w = c.*.write.load(Ordering.Relaxed)
+                oldWrite = w
+                for pass in 0..2 {
+                    const r = c.*.cachedRead
+                    if w >= r {
+                        if (c.*.cap - w) >= n {
+                            grantPtr = c.*.buf.wrappingAdd(w)
+                            wrapped = false
+                            ok = true
+                            break
+                        }
+                        if n < r {
+                            // Watermark is updated only on commit so abort is a no-op.
+                            grantPtr = c.*.buf
+                            wrapped = true
+                            ok = true
+                            break
+                        }
+                    } else if (r - w - 1) >= n {
+                        grantPtr = c.*.buf.wrappingAdd(w)
+                        wrapped = false
+                        ok = true
+                        break
+                    }
+                    if pass == 0 {
+                        c.*.cachedRead = c.*.read.load(Ordering.Acquire)
+                    }
+                }
+                if ok { c.*.prodInGrant = true }
+            }
+        }
+        if busy { throw ChanErr.Busy }
+        if !ok  { throw ChanErr.Full }
+        return BipWriteGrant.open(grantPtr, n, oldWrite, wrapped, this.core.addr())
+    }
+
+    realm ChannelHotRealm
+    export inout func commit(move grant: BipWriteGrant, used: usize) uses { Atomic } {
+        const maxLen = grant.lenVal
+        const oldW = grant.oldWriteVal
+        const wrapped = grant.wrappedVal
+        const tok = grant.ownerToken
+        consume(move grant)
+        if tok != this.core.addr() || used > maxLen { raw { trap() } }
+        raw {
+            this.core.*.prodInGrant = false
+            if used > 0 {
+                if wrapped {
+                    this.core.*.watermark.store(oldW, Ordering.Relaxed)
+                    this.core.*.write.store(used, Ordering.Release)
+                } else {
+                    this.core.*.write.store(oldW + used, Ordering.Release)
+                }
+                this.core.*.bytesCommitted += used.toU64()
+            }
+        }
+    }
+
+    destroy {
+        raw { this.core.*.txClosed.store(1, Ordering.Release) }
+        releaseBipCore<A>(this.core)
+    }
+}
+
+export class BipRx<A: IAllocator = HeapAlloc> {
+    private core: BipCore<A>*
+
+    static pure func wrap(core: BipCore<A>*): BipRx<A> => BipRx<A> { core: core }
+
+    export pure in func bytesConsumed(): u64 => raw { this.core.*.bytesConsumed }
+
+    realm ChannelHotRealm
+    export inout func tryRead(): BipReadGrant ! ChanErr uses { Atomic } {
+        let busy = false
+        let closed = false
+        let ptr: u8* = raw { ptrNull<u8>() }
+        let len: usize = 0
+        let startRead: usize = 0
+
+        raw {
+            const c = this.core
+            if c.*.consInGrant {
+                busy = true
+            } else {
+                let r = c.*.read.load(Ordering.Relaxed)
+                let w = c.*.cachedWrite
+                if r == w {
+                    w = c.*.write.load(Ordering.Acquire)
+                    c.*.cachedWrite = w
+                }
+                if r > w {
+                    const last = c.*.watermark.load(Ordering.Acquire)
+                    if r == last {
+                        r = 0
+                        c.*.read.store(0, Ordering.Release)
+                    } else {
+                        len = last - r
+                        ptr = c.*.buf.wrappingAdd(r)
+                        startRead = r
+                    }
+                }
+                if len == 0 && r < w {
+                    len = w - r
+                    ptr = c.*.buf.wrappingAdd(r)
+                    startRead = r
+                }
+                if len == 0 {
+                    if c.*.txClosed.load(Ordering.Acquire) != 0 {
+                        w = c.*.write.load(Ordering.Acquire)
+                        c.*.cachedWrite = w
+                        if r == w { closed = true }
+                    }
+                } else {
+                    c.*.consInGrant = true
+                }
+            }
+        }
+        if busy { throw ChanErr.Busy }
+        if len == 0 {
+            if closed { throw ChanErr.Closed }
+            throw ChanErr.Empty
+        }
+        return BipReadGrant.open(ptr, len, startRead, this.core.addr())
+    }
+
+    realm ChannelHotRealm
+    export inout func release(move grant: BipReadGrant, consumed: usize) uses { Atomic } {
+        const maxLen = grant.lenVal
+        const startR = grant.startReadVal
+        const tok = grant.ownerToken
+        consume(move grant)
+        if tok != this.core.addr() || consumed > maxLen { raw { trap() } }
+        raw {
+            this.core.*.consInGrant = false
+            if consumed > 0 {
+                this.core.*.read.store(startR + consumed, Ordering.Release)
+                this.core.*.bytesConsumed += consumed.toU64()
+            }
+        }
+    }
+
+    destroy {
+        raw { this.core.*.rxClosed.store(1, Ordering.Release) }
+        releaseBipCore<A>(this.core)
+    }
+}
+
+export class BipPair<A: IAllocator = HeapAlloc> {
+    export tx: BipTx<A>
+    export rx: BipRx<A>
+}
+
+export func bipPairWith<A: IAllocator>(
+    inout alloc: A,
+    capacityBytes: usize
+): BipPair<A> ! AllocErr uses alloc.allocate {
+    if capacityBytes < 64 { throw AllocErr.InvalidLayout }
+    let plan = SlabPlanner.new()
+    const _ = try plan.add(memLayoutOf<BipCore<A>>())
+    const bufOff = try plan.addBytes(capacityBytes, 1, 64)
+    const totalLay = try plan.finish()
+    const span = alloc.allocate(totalLay) catch (e) => throw e
+
+    const bufPtr: u8* = raw { span.ptr.wrappingAdd(bufOff) }
+    const corePtr: BipCore<A>* = raw { span.ptr.cast<BipCore<A>>() }
+    raw {
+        corePtr.writeInit(BipCore<A> {
+            buf: bufPtr,
+            cap: capacityBytes,
+            slabLayout: totalLay,
+            refCount: Atomic<usize>.new(2),
+            txClosed: Atomic<usize>.new(0),
+            rxClosed: Atomic<usize>.new(0),
+            write: Atomic<usize>.new(0),
+            watermark: Atomic<usize>.new(capacityBytes),
+            cachedRead: 0,
+            prodInGrant: false,
+            bytesCommitted: 0,
+            pad0: 0, pad1: 0, pad2: 0, pad3: 0, pad4: 0, pad5: 0,
+            read: Atomic<usize>.new(0),
+            cachedWrite: 0,
+            consInGrant: false,
+            bytesConsumed: 0,
+            alloc: move alloc
+        })
+    }
+    return BipPair<A> {
+        tx: BipTx<A>.wrap(corePtr),
+        rx: BipRx<A>.wrap(corePtr)
+    }
+}
+
+export func bipPair(capacityBytes: usize): BipPair<HeapAlloc> ! AllocErr uses { Alloc.Heap } {
+    let ha = HeapAlloc {}
+    return try bipPairWith<HeapAlloc>(inout ha, capacityBytes)
+}

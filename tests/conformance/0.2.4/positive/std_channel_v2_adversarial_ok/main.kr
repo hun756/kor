@@ -1,0 +1,298 @@
+// #expect_result(42)
+module conformance.std_channel_v2_adversarial_ok
+
+import std.alloc.bump { FixedBufAlloc }
+import std.alloc.core { AllocErr, HeapAlloc }
+import std.channel.bip { bipPair }
+import std.channel.core {
+    ChanErr,
+    FullPolicy,
+    SelectMap4096,
+    SpinBackoff
+}
+import std.channel.mpmc { mpmcPair, signExtend63 }
+import std.channel.spsc { spscPair, spscPairWith }
+import std.channel.sync {
+    BroadcastErrKind,
+    broadcastWith,
+    oneshotPair,
+    watchPair
+}
+
+export realm AudioDsp = allow { Alloc.Frame, Atomic, Reclaim.Local }
+
+private static mut DROPS: i32 = 0
+
+export class Tracked {
+    export id: i32
+
+    destroy {
+        DROPS = DROPS + 1
+    }
+}
+
+// 1. SPSC 2-slice wrap-around + partial commit/release + destructor count
+func testSpscWrapChunk(): i32 uses { Alloc.Heap, Atomic, Reclaim.Memory } {
+    DROPS = 0
+    {
+        let pair = spscPair<Tracked>(3) catch (e) => { return 1 } // cap 8
+        let tx = move pair.tx
+        let rx = move pair.rx
+        for i in 0..5 {
+            try tx.trySend(Tracked { id: i }) catch (e) => { return 2 }
+        }
+        for _ in 0..5 {
+            const v = rx.tryRecv() catch (e) => { return 3 }
+            const _id = v.id
+        }
+        // Now head=5, tail=5 -> reserve 6 wraps: firstLen=3, secondLen=3
+        let wc = tx.tryReserveChunk(6) catch (e) => { return 4 }
+        const wcBad = wc.firstLen() != 3 || wc.secondLen() != 3 || wc.totalSlots() != 6
+        if !wcBad {
+            for k in 0..4 {
+                let sp = wc.slotPtr(k)
+                raw { sp.writeInit(Tracked { id: 100 + k.toI32() }) }
+            }
+            tx.commitChunk(move wc, 4)
+        } else {
+            tx.commitChunk(move wc, 0)
+            return 5
+        }
+
+        let rc = rx.tryRecvChunk(6) catch (e) => { return 6 }
+        const rcBad = rc.totalItems() != 4 || rc.firstLen() != 3 || rc.secondLen() != 1
+            || raw { rc.itemPtr(0).*.id } != 100 || raw { rc.itemPtr(3).*.id } != 103
+        if !rcBad {
+            rx.releaseChunk(move rc, 4)
+        } else {
+            rx.releaseChunk(move rc, 0)
+            return 7
+        }
+    }
+    if DROPS != 9 { return 9 }
+    return 0
+}
+
+// 2. SPSC & MPMC last-endpoint auto-close and Disconnected peer detection
+func testAutoCloseAndDisconnect(): i32 uses { Alloc.Heap, Atomic, Reclaim.Memory } {
+    {
+        let p = spscPair<u64>(2) catch (e) => { return 10 }
+        let tx = move p.tx
+        let rx = move p.rx
+        rx.close()
+        let disc = false
+        tx.trySend(77) catch (e) => {
+            if e == ChanErr.Disconnected {
+                disc = true
+            }
+        }
+        if !disc { return 11 }
+    }
+    {
+        let mp = mpmcPair<u64>(2) catch (e) => { return 12 }
+        let rx = move mp.rx
+        let tx1 = move mp.tx
+        let tx2 = tx1.cloneTx()
+        try tx1.trySend(11) catch (e) => { return 13 }
+        {
+            let _drop1 = move tx1
+        }
+        // Still open while tx2 is alive
+        if rx.isClosed() { return 14 }
+        try tx2.trySend(22) catch (e) => { return 15 }
+        tx2.close()
+        const a = rx.tryRecv() catch (e) => { return 16 }
+        const b = rx.tryRecv() catch (e) => { return 17 }
+        if a != 11 || b != 22 { return 18 }
+        let gotClosed = false
+        const _c = rx.tryRecv() catch (e) => {
+            if e == ChanErr.Closed { gotClosed = true }
+            0
+        }
+        if !gotClosed { return 19 }
+    }
+    return 0
+}
+
+// 3. BipBuffer wrap-around, abort (commit 0), partial commit & release
+func testBipBuffer(): i32 uses { Alloc.Heap, Atomic, Reclaim.Memory } {
+    let bp = bipPair(64) catch (e) => { return 20 }
+    let tx = move bp.tx
+    let rx = move bp.rx
+
+    let g1 = tx.tryReserve(40) catch (e) => { return 21 }
+    let b1 = g1.bytes()
+    for i in 0..40 { b1[i] = (i + 1).toU8() }
+    tx.commit(move g1, 40)
+
+    let r1 = rx.tryRead() catch (e) => { return 22 }
+    if r1.len() != 40 { rx.release(move r1, 0); return 23 }
+    rx.release(move r1, 30) // 10 bytes left [30..40]
+
+    // Request 25 B triggers wrap; abort with commit(0) must not alter watermark
+    let gAbort = tx.tryReserve(25) catch (e) => { return 24 }
+    tx.commit(move gAbort, 0)
+
+    let g2 = tx.tryReserve(25) catch (e) => { return 25 }
+    let b2 = g2.bytes()
+    for i in 0..20 { b2[i] = (200 + i).toU8() }
+    tx.commit(move g2, 20)
+
+    // First read: remaining tail 10 B [31..40]
+    let r2 = rx.tryRead() catch (e) => { return 26 }
+    if r2.len() != 10 || r2.bytes()[0] != 31 || r2.bytes()[9] != 40 {
+        rx.release(move r2, 0)
+        return 27
+    }
+    rx.release(move r2, 10)
+
+    // Second read: wrapped 20 B [200..219]
+    let r3 = rx.tryRead() catch (e) => { return 28 }
+    if r3.len() != 20 || r3.bytes()[0] != 200 || r3.bytes()[19] != 219 {
+        rx.release(move r3, 0)
+        return 29
+    }
+    rx.release(move r3, 20)
+    return 0
+}
+
+// 4. MPMC signExtend63 & FullPolicy.DropOldest with move-only Tracked
+func testMpmcSignAndDropOldest(): i32 uses { Alloc.Heap, Atomic, Reclaim.Memory } {
+    const neg: usize = 0x7FFFFFFFFFFFFFFF
+    if signExtend63(neg) != -1 { return 30 }
+    if signExtend63(1) != 1 { return 31 }
+
+    DROPS = 0
+    {
+        let mp = mpmcPair<Tracked>(2) catch (e) => { return 32 } // cap 4
+        let tx = move mp.tx
+        let rx = move mp.rx
+        for i in 1..13 {
+            const ok = tx.trySendWithPolicy(Tracked { id: i.toI32() }, FullPolicy.DropOldest) catch (e) => { return 33 }
+            if !ok { return 34 }
+        }
+        if DROPS != 8 { return 35 }
+        for expected in 9..13 {
+            const item = rx.tryRecv() catch (e) => { return 36 }
+            if item.id != expected.toI32() { return 37 }
+        }
+    }
+    if DROPS != 12 { return 38 }
+    return 0
+}
+
+// 5. OneshotTx early-receiver-drop (0 leaks) & Watch triple-buffer move-only
+func testOneshotAndWatch(): i32 uses { Alloc.Heap, Alloc.Frame, Atomic, Reclaim.Memory } {
+    DROPS = 0
+    {
+        let op = oneshotPair<Tracked>() catch (e) => { return 40 }
+        let tx = move op.tx
+        let rx = move op.rx
+        consume(move op)
+        rx.close()
+        const dropped = tx.isRxDropped()
+        (move tx).reply(Tracked { id: 9 })
+        if !dropped { return 41 }
+    }
+    if DROPS != 1 { return 42 }
+
+    DROPS = 0
+    {
+        let wp = watchPair<Tracked>(Tracked { id: 0 }) catch (e) => { return 43 }
+        let tx = move wp.tx
+        let rx = move wp.rx
+        const _v1 = tx.publish(Tracked { id: 1 })
+        const _v2 = tx.publish(Tracked { id: 2 })
+        const _v3 = tx.publish(Tracked { id: 3 })
+        if !rx.acquireLatest() { return 44 }
+        if raw { rx.borrowLatest().*.id } != 3 { return 45 }
+    }
+    if DROPS != 4 { return 46 }
+    return 0
+}
+
+// 6. Broadcast seqlock multi-subscriber exact Lagged(3) report
+func testBroadcastLag(): i32 uses { Alloc.Heap, Atomic, Reclaim.Memory } {
+    let ha = HeapAlloc {}
+    let tx = broadcastWith<u64, HeapAlloc>(inout ha, 2) catch (e) => { return 50 } // cap 4
+    let rxFast = tx.subscribe()
+    let rxSlow = tx.subscribe()
+
+    for v in 1..8 {
+        const _g = tx.publish(v.toU64())
+        const got = rxFast.tryRecv() catch (e) => { return 51 }
+        if got != v.toU64() { return 52 }
+    }
+
+    let gotLag = false
+    const _x = rxSlow.tryRecv() catch (e) => {
+        if e == BroadcastErrKind.Lagged && rxSlow.lastLag() == 3 {
+            gotLag = true
+        }
+        0
+    }
+    if !gotLag { return 53 }
+
+    for expected in 4..8 {
+        const got = rxSlow.tryRecv() catch (e) => { return 54 }
+        if got != expected.toU64() { return 55 }
+    }
+    return 0
+}
+
+// 7. SelectMap4096 O(1) fair round-robin & clearReady
+func testSelectMap4096(): i32 {
+    let m = SelectMap4096.new()
+    m.setReady(0)
+    m.setReady(63)
+    m.setReady(64)
+    m.setReady(2047)
+    m.setReady(4095)
+    const exp: u16[10] = [0, 63, 64, 2047, 4095, 0, 63, 64, 2047, 4095]
+    for i in 0..10 {
+        const p = m.pickFair()
+        if p == null || p.unwrap() != exp[i] { return 60 }
+    }
+    m.clearReady(64)
+    for _ in 0..8 {
+        const p = m.pickFair()
+        if p == null || p.unwrap() == 64 { return 61 }
+    }
+    return 0
+}
+
+// 8. AudioDsp realm: FixedBufAlloc + SpinBackoff with zero Alloc.Heap
+realm AudioDsp
+func testAudioDspSpsc(inout fb: FixedBufAlloc): i32 ! AllocErr {
+    let pair = try spscPairWith<u64, FixedBufAlloc>(inout fb, 2)
+    let tx = move pair.tx
+    let rx = move pair.rx
+    let wait = SpinBackoff.bounded(4)
+    if !wait.onContention(0) { return 70 }
+    tx.trySend(42) catch (e) => { return 71 }
+    const got = rx.tryRecv() catch (e) => { return 72 }
+    if got != 42 { return 73 }
+    return 0
+}
+
+export func main(): i32 uses { Alloc.Heap, Alloc.Frame, Atomic, Reclaim.Local, Reclaim.Memory } {
+    let r = testSpscWrapChunk()
+    if r != 0 { return r }
+    r = testAutoCloseAndDisconnect()
+    if r != 0 { return r }
+    r = testBipBuffer()
+    if r != 0 { return r }
+    r = testMpmcSignAndDropOldest()
+    if r != 0 { return r }
+    r = testOneshotAndWatch()
+    if r != 0 { return r }
+    r = testBroadcastLag()
+    if r != 0 { return r }
+    r = testSelectMap4096()
+    if r != 0 { return r }
+    let storage: u8[512] = [0; 512]
+    let fb = FixedBufAlloc.over(inout storage[0..512], false)
+    r = testAudioDspSpsc(inout fb) catch (e) => 79
+    if r != 0 { return r }
+    return 42
+}

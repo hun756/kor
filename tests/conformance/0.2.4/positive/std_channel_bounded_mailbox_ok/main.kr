@@ -1,91 +1,84 @@
 // #expect_result(42)
 module conformance.std_channel_bounded_mailbox_ok
 
-import std.channel { BoundedChanU64, ChanErr }
+import std.alloc.core { HeapAlloc }
+import std.channel.core { ChanErr }
+import std.channel.spsc { SpscRx, SpscTx, spscPair }
 import std.executor { ITask, POLL_DONE, TaskExecutor }
-import std.list { List }
 
-// RFC-0007 bounded FIFO channel + cooperative TaskExecutor producer/consumer
-// integration: backpressure (Full), ring wrap-around, close semantics, and
-// deterministic drain with zero syscalls.
+// RFC-0007 split SPSC bounded FIFO channel + cooperative TaskExecutor
+// producer/consumer integration: backpressure (Full), ring wrap-around,
+// close semantics, and deterministic drain with zero syscalls.
 
 class ConsumerTask: ITask {
-    export chan: BoundedChanU64
+    export rx: SpscRx<u64, HeapAlloc>
     export sum: u64
 
     export inout func poll(tag: u64, nowNs: u64): i64 {
-        let batch = List<u64>.new()
-        defer {
-            (move batch).free()
-        }
-        const n = this.chan.drainInto(inout batch, tag.toUsize())
-        let i: usize = 0
-        while i < n {
-            if const v = batch.get(i) {
-                this.sum += v
+        let count: u64 = 0
+        while count < tag {
+            const v = this.rx.tryRecv() catch (e) => {
+                break
             }
-            i += 1
+            this.sum += v
+            count += 1
         }
         return POLL_DONE
     }
 }
 
-export func main(): i32 {
-    let ch = BoundedChanU64.withPower(2) // capacity 4
-    if ch.capacity() != 4 || !ch.isEmpty() {
+export func main(): i32 uses { Alloc.Heap, Atomic, Reclaim.Memory } {
+    let pair = spscPair<u64>(2) catch (e) => { return 90 }
+    let tx = move pair.tx
+    let rx = move pair.rx
+    if tx.capacity() != 4 || !rx.isEmpty() {
         return 1
     }
 
-    try ch.trySend(5) catch (e) => { return 2 }
-    try ch.trySend(7) catch (e) => { return 3 }
-    try ch.trySend(10) catch (e) => { return 4 }
-    try ch.trySend(20) catch (e) => { return 5 }
-    if !ch.isFull() {
-        return 6
-    }
+    try tx.trySend(5) catch (e) => { return 2 }
+    try tx.trySend(7) catch (e) => { return 3 }
+    try tx.trySend(10) catch (e) => { return 4 }
+    try tx.trySend(20) catch (e) => { return 5 }
 
-    let gotFull = false
-    ch.trySend(99) catch (e) => {
+    let fullErr: u8 = 0
+    tx.trySend(99) catch (e) => {
+        fullErr = 1
         if e == ChanErr.Full {
-            gotFull = true
+            fullErr = 2
         }
     }
-    if !gotFull {
-        return 7
+    if fullErr != 2 {
+        return 70 + fullErr.toI32()
     }
 
-    // Wrap-around check: pop 1 (5), push 5 back at wrapped slot.
-    let first: u64 = 0
-    if const v = ch.pop() {
-        first = v
-    } else {
-        return 8
-    }
+    // Wrap-around check: recv 1 (5), send 5 back at wrapped slot.
+    const first = rx.tryRecv() catch (e) => { return 8 }
     if first != 5 {
         return 9
     }
-    try ch.trySend(5) catch (e) => { return 10 }
-    ch.close()
+    try tx.trySend(5) catch (e) => { return 10 }
+    tx.close()
 
-    let gotClosed = false
-    ch.trySend(1) catch (e) => {
+    let closedErr: u8 = 0
+    tx.trySend(1) catch (e) => {
+        closedErr = 1
         if e == ChanErr.Closed {
-            gotClosed = true
+            closedErr = 2
         }
     }
-    if !gotClosed || !ch.isClosed() {
-        return 11
+    if closedErr != 2 || !tx.isClosed() {
+        return 80 + closedErr.toI32()
     }
 
     // Run cooperative executor consumer to drain buffered 7 + 10 + 20 + 5 = 42.
     let exec = TaskExecutor.new()
-    let consumer = ConsumerTask { chan: move ch, sum: 0 }
+    let consumer = ConsumerTask { rx: move rx, sum: 0 }
     const _ = exec.spawn(4)
     const _ = exec.runUntilIdle(inout consumer)
     if consumer.sum != 42 {
         return 12
     }
-    if consumer.chan.totalSent() != 5 || consumer.chan.totalReceived() != 5 {
+    if tx.sentTotal() != 5 || consumer.rx.receivedTotal() != 5 {
         return 13
     }
     return 42

@@ -1,33 +1,34 @@
 // #expect_result(42)
 module conformance.rfc0007_actor_sim_end_to_end_ok
 
-import std.channel { BoundedChanU64, SelectCursor }
+import std.alloc.core { HeapAlloc }
+import std.channel.core { SelectSet }
+import std.channel.spsc { SpscRx, SpscTx, spscPair }
 import std.executor { ITask, POLL_DONE, TaskExecutor }
 import std.supervisor { BackoffPolicy, TaskGroup }
 import std.time { CancelToken }
 
-// Full RFC-0007 deterministic actor/runtime showcase:
-// combines TaskExecutor, TaskGroup, BackoffPolicy, CancelToken,
-// BoundedChanU64 (backpressure + wrap-around), and SelectCursor
-// fair round-robin multiplexing with zero syscalls.
+// Full RFC-0007 deterministic actor/runtime showcase using split SpscTx/SpscRx
+// pairs and O(1) SelectSet fair round-robin multiplexing with zero syscalls.
 
 class RouterActor: ITask {
-    export chanA: BoundedChanU64
-    export chanB: BoundedChanU64
-    export cursor: SelectCursor
+    export txA: SpscTx<u64, HeapAlloc>
+    export rxA: SpscRx<u64, HeapAlloc>
+    export txB: SpscTx<u64, HeapAlloc>
+    export rxB: SpscRx<u64, HeapAlloc>
+    export sel: SelectSet
     export sum: u64
     export picked: u64
 
     export inout func poll(tag: u64, nowNs: u64): i64 {
-        // tag 1..=99: enqueue into chanA; tag 100..=199: enqueue into chanB; tag 900: drain fairly.
         if tag < 100 {
-            try this.chanA.trySend(tag) catch (e) => {
+            try this.txA.trySend(tag) catch (e) => {
                 return POLL_DONE
             }
             return POLL_DONE
         }
         if tag < 200 {
-            try this.chanB.trySend(tag - 100) catch (e) => {
+            try this.txB.trySend(tag - 100) catch (e) => {
                 return POLL_DONE
             }
             return POLL_DONE
@@ -35,18 +36,19 @@ class RouterActor: ITask {
         if tag == 900 {
             let drained: u64 = 0
             while drained < 4 {
-                const branch = this.cursor.pickReady2(!this.chanA.isEmpty(), !this.chanB.isEmpty())
-                if branch == -1 {
+                let mask: u64 = 0
+                if !this.rxA.isEmpty() { mask = mask | 1 }
+                if !this.rxB.isEmpty() { mask = mask | 2 }
+                const branchOpt = this.sel.pickFair(mask)
+                if branchOpt == null {
                     break
                 }
-                if branch == 0 {
-                    if const v = this.chanA.pop() {
-                        this.sum += v
-                    }
+                if branchOpt.unwrap() == 0 {
+                    const v = this.rxA.tryRecv() catch (e) => { break }
+                    this.sum += v
                 } else {
-                    if const v = this.chanB.pop() {
-                        this.sum += v
-                    }
+                    const v = this.rxB.tryRecv() catch (e) => { break }
+                    this.sum += v
                 }
                 this.picked += 1
                 drained += 1
@@ -56,7 +58,7 @@ class RouterActor: ITask {
     }
 }
 
-export func main(): i32 {
+export func main(): i32 uses { Alloc.Heap, Atomic, Reclaim.Memory } {
     const bp = BackoffPolicy.new(5, 20, 4)
     const retry0 = bp.delayForAttempt(0) ?? 0
     const retry1 = bp.delayForAttempt(1) ?? 0
@@ -67,23 +69,25 @@ export func main(): i32 {
 
     let exec = TaskExecutor.new()
     let group = TaskGroup.new()
+    let pA = spscPair<u64>(2) catch (e) => { return 90 }
+    let pB = spscPair<u64>(2) catch (e) => { return 91 }
     let actor = RouterActor {
-        chanA: BoundedChanU64.withPower(2),
-        chanB: BoundedChanU64.withPower(2),
-        cursor: SelectCursor.new(),
+        txA: move pA.tx,
+        rxA: move pA.rx,
+        txB: move pB.tx,
+        rxB: move pB.rx,
+        sel: SelectSet.new(4),
         sum: 0,
         picked: 0
     }
 
     // Two producers scheduled via TaskGroup at staggered virtual deadlines:
-    // chanA gets 6 + 14 = 20; chanB gets 10 + 12 = 22 -> total 42.
+    // A gets 6 + 14 = 20; B gets 10 + 12 = 22 -> total 42.
     const _ = group.spawn(inout exec, 6)
     const _ = group.spawnAfter(inout exec, retry0, 110)
     const _ = group.spawnAfter(inout exec, retry1, 14)
     const _ = group.spawnAfter(inout exec, retry2, 112)
-    // Consumer drain runs at t=25.
     const _ = group.spawnAfter(inout exec, 25, 900)
-    // Late rogue task at t=200 must be cancelled before firing.
     const rogue = group.spawnAfter(inout exec, 200, 99)
 
     let tok = CancelToken.new()

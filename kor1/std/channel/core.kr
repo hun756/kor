@@ -1,0 +1,203 @@
+module std.channel.core
+
+import core.atomic { spinLoopHint }
+
+// =============================================================================
+// 1. Fail-Closed Channel Realms (RFC-0017)
+//    Hot data path never touches Alloc.Heap, Blocking, Foreign, or
+//    Reclaim.Memory -> safe for AudioDsp, FrameLoop, and HardRealtime.
+// =============================================================================
+
+export realm ChannelHotRealm  = allow { Atomic, Reclaim.Local }
+export realm ChannelPureRealm = allow {}
+
+export meta const CHAN_MIN_POWER: u8 = 1
+export meta const CHAN_MAX_POWER: u8 = 20 // up to 1,048,576 slots
+
+export enum ChanErr: u8 {
+    Empty        = 1,
+    Full         = 2,
+    Closed       = 3, // all producers closed and buffer drained
+    Disconnected = 4, // peer endpoint dropped
+    Busy         = 5, // active linear chunk/grant token not yet released
+    TooLarge     = 6  // request exceeds ring capacity (BipBuffer)
+}
+
+export struct TrySendFail<T> {
+    export err: ChanErr
+    export value: T
+}
+
+export struct BroadcastLag {
+    export skipped: u64
+}
+
+export enum FullPolicy: u8 {
+    Reject     = 0,
+    DropNewest = 1,
+    DropOldest = 2
+}
+
+// =============================================================================
+// 2. RFC-0017 Capability Interfaces & E0276 Wait Strategy (`IWaitPolicy`)
+// =============================================================================
+
+export interface ISender<T> {
+    export inout func trySend(move value: T): void ! ChanErr
+    export pure in func isClosed(): bool
+}
+
+export interface IReceiver<T> {
+    export inout func tryRecv(): T ! ChanErr
+    export pure in func isClosed(): bool
+}
+
+export interface IWaitPolicy {
+    // Returning false exits the retry loop immediately (timeout / cancel).
+    export inout func onContention(attempt: u32): bool
+}
+
+// Real-time bounded exponential pause backoff (0 syscalls, 0 blocking).
+export struct SpinBackoff : IWaitPolicy {
+    private maxAttempts: u32
+
+    realm ChannelPureRealm
+    export static pure func bounded(maxAttempts: u32): SpinBackoff =>
+        SpinBackoff { maxAttempts: maxAttempts }
+
+    realm ChannelHotRealm
+    export inout func onContention(attempt: u32): bool {
+        if attempt >= this.maxAttempts { return false }
+        const spins: u32 = if attempt < 6 { 1.toU32() << attempt } else { 64 }
+        let i: u32 = 0
+        while i < spins {
+            spinLoopHint()
+            i += 1
+        }
+        return true
+    }
+}
+
+// =============================================================================
+// 3. O(1) 64-Way Fair & Priority Multiplexer (`SelectSet`)
+//    + 2-Level 4096-Way Hierarchical Multiplexer (`SelectMap4096`)
+// =============================================================================
+
+@inline(.always)
+pure func rotr64(x: u64, shift: u32): u64 {
+    const s = shift & 63
+    if s == 0 { return x }
+    return (x >> s.toU64()) | (x << (64 - s).toU64())
+}
+
+@inline(.always)
+export pure func ctz64(x: u64): u32 {
+    if x == 0 { return 64 }
+    let v = x
+    let n: u32 = 0
+    if (v & 0xFFFFFFFF) == 0 { n += 32; v = v >> 32 }
+    if (v & 0xFFFF) == 0     { n += 16; v = v >> 16 }
+    if (v & 0xFF) == 0       { n += 8;  v = v >> 8 }
+    if (v & 0xF) == 0        { n += 4;  v = v >> 4 }
+    if (v & 0x3) == 0        { n += 2;  v = v >> 2 }
+    if (v & 0x1) == 0        { n += 1 }
+    return n
+}
+
+export struct SelectSet {
+    private cursor: u8
+    private urgentStreak: u8
+    private maxUrgentStreakVal: u8
+
+    realm ChannelPureRealm
+    export static pure func new(maxUrgentStreak: u8): SelectSet =>
+        SelectSet { cursor: 0, urgentStreak: 0, maxUrgentStreakVal: maxUrgentStreak }
+
+    realm ChannelPureRealm
+    export pure in func nextCursor(): u8 => this.cursor
+
+    realm ChannelPureRealm
+    export pure inout func pickFair(readyMask: u64): u8? {
+        if readyMask == 0 { return null }
+        const rot = rotr64(readyMask, this.cursor.toU32())
+        const off = ctz64(rot)
+        const chosen = ((this.cursor.toU32() + off) & 63).toU8()
+        this.cursor = ((chosen.toU32() + 1) & 63).toU8()
+        return chosen
+    }
+
+    realm ChannelPureRealm
+    export pure inout func pickPriority(urgentMask: u64, normalMask: u64): u8? {
+        const capped = this.maxUrgentStreakVal > 0 && this.urgentStreak >= this.maxUrgentStreakVal
+        if urgentMask != 0 && (!capped || normalMask == 0) {
+            this.urgentStreak += 1
+            return this.pickFair(urgentMask)
+        }
+        if normalMask != 0 {
+            this.urgentStreak = 0
+            return this.pickFair(normalMask)
+        }
+        return null
+    }
+}
+
+// 520-byte stack-resident 4096-way O(1) fair round-robin multiplexer.
+export struct SelectMap4096 {
+    private topMask: u64
+    private leaves: u64[64]
+    private cursor: u16 // 0..=4095
+
+    realm ChannelPureRealm
+    export static pure func new(): SelectMap4096 =>
+        SelectMap4096 { topMask: 0, leaves: [0; 64], cursor: 0 }
+
+    realm ChannelPureRealm
+    export pure in func isEmpty(): bool => this.topMask == 0
+
+    realm ChannelPureRealm
+    export pure inout func setReady(id: u16 in 0..=4095) {
+        const grp = (id.toU32() >> 6).toUsize()
+        const bit = (id.toU32() & 63).toU64()
+        this.leaves[grp] = this.leaves[grp] | (1.toU64() << bit)
+        this.topMask = this.topMask | (1.toU64() << grp.toU64())
+    }
+
+    realm ChannelPureRealm
+    export pure inout func clearReady(id: u16 in 0..=4095) {
+        const grp = (id.toU32() >> 6).toUsize()
+        const bit = (id.toU32() & 63).toU64()
+        const nextLeaf = this.leaves[grp] & ~(1.toU64() << bit)
+        this.leaves[grp] = nextLeaf
+        if nextLeaf == 0 {
+            this.topMask = this.topMask & ~(1.toU64() << grp.toU64())
+        }
+    }
+
+    // O(1) fair round-robin pick across up to 4096 channels (0 loops, 0 heap).
+    realm ChannelPureRealm
+    export pure inout func pickFair(): u16? {
+        if this.topMask == 0 { return null }
+        const startGrp = this.cursor.toU32() >> 6
+        const startBit = this.cursor.toU32() & 63
+
+        // 1) Check remaining upper bits of current 64-channel group.
+        const curLeaf = this.leaves[startGrp.toUsize()]
+        const upperMask = curLeaf & (0xFFFFFFFFFFFFFFFF << startBit.toU64())
+        if upperMask != 0 {
+            const bit = ctz64(upperMask)
+            const chosen = ((startGrp << 6) | bit).toU16()
+            this.cursor = ((chosen.toU32() + 1) & 4095).toU16()
+            return chosen
+        }
+
+        // 2) Otherwise jump to next non-empty group with one ROTR + CTZ.
+        const nextStart = (startGrp + 1) & 63
+        const rotTop = rotr64(this.topMask, nextStart)
+        const grpOff = ctz64(rotTop)
+        const grp = (nextStart + grpOff) & 63
+        const bit = ctz64(this.leaves[grp.toUsize()])
+        const chosen = ((grp << 6) | bit).toU16()
+        this.cursor = ((chosen.toU32() + 1) & 4095).toU16()
+        return chosen
+    }
+}
