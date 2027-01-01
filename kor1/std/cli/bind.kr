@@ -1,0 +1,253 @@
+module std.cli.bind
+
+import std.cli.core {
+    CliDiag,
+    CliDiagKind,
+    CliPureRealm,
+    ExitCode,
+    ICliParseScalar,
+    ICliSink,
+    IEnvSource,
+    levenshteinDistance
+}
+import std.cli.lexer { CliToken, TokenKind }
+import std.cli.schema { AppSchema, OptionSpec }
+
+// --- Tip-güvenli sıfır-allocation temel çözücüler (`CliPureRealm`) ---
+
+export pure func parseU64Cli(s: str): u64? {
+    if s.len == 0 { return null }
+    let acc: u64 = 0
+    for i in 0..s.len {
+        const b = s.bytes[i]
+        if b < 48 || b > 57 { return null }
+        const d = (b - 48).toU64()
+        if acc > (0xFFFFFFFFFFFFFFFF - d) / 10 { return null }
+        acc = acc * 10 + d
+    }
+    return acc
+}
+
+export pure func parseBoolCli(s: str): bool? {
+    if s == "true" || s == "1" || s == "yes" { return true }
+    if s == "false" || s == "0" || s == "no" { return false }
+    return null
+}
+
+extend u64 implements ICliParseScalar {
+    export pure in func parseCli(rawText: str): u64?=> parseU64Cli(rawText)
+}
+
+extend bool implements ICliParseScalar {
+    export pure in func parseCli(rawText: str): bool?=> parseBoolCli(rawText)
+}
+
+extend str implements ICliParseScalar {
+    export pure in func parseCli(rawText: str): str?=> rawText
+}
+
+// =============================================================================
+// 1. SIFIR-BOILERPLATE STRUCT BAĞLAYICI (`bindLongOptions<T>`)
+// =============================================================================
+
+export func bindLongOptions<T>(
+    tokens: CliToken[],
+    inout out: T
+): void ! CliDiag uses { Alloc.Heap } {
+    let idx: usize = 0
+    while idx < tokens.len {
+        const tok = tokens[idx]
+        if tok.kind == .EndOfOptions { break }
+        if tok.kind != .LongOpt { idx += 1; continue }
+
+        let matched = false
+        let advance: usize = 1
+        meta for f in Type<T>.fields {
+            if f.isExport && tok.name == f.name {
+                matched = true
+                const valText = if tok.hasInlineVal {
+                    tok.value
+                } else if idx + 1 < tokens.len && tokens[idx + 1].kind == .Arg {
+                    advance = 2
+                    tokens[idx + 1].name
+                } else {
+                    "true"
+                }
+                const parsedOpt = out.(f.name).parseCli(valText)
+                if const parsed = parsedOpt {
+                    out.(f.name) = parsed
+                } else {
+                    throw CliDiag {
+                        kind: .InvalidValueFormat,
+                        exitCode: ExitCode.usageErr(),
+                        tokenIndex: tok.rawIndex,
+                        subject: f.name,
+                        detail: valText,
+                        suggestion: null
+                    }
+                }
+            }
+        }
+        if !matched {
+            let bestStr: str = ""
+            let bestDist: u32 = 4
+            meta for f in Type<T>.fields {
+                if f.isExport {
+                    const d = levenshteinDistance(tok.name, f.name)
+                    if d < bestDist { bestDist = d; bestStr = f.name }
+                }
+            }
+            if bestDist < 4 {
+                throw CliDiag {
+                    kind: .UnrecognizedOption, exitCode: ExitCode.usageErr(),
+                    tokenIndex: tok.rawIndex, subject: tok.name, detail: "", suggestion: bestStr
+                }
+            }
+            throw CliDiag {
+                kind: .UnrecognizedOption, exitCode: ExitCode.usageErr(),
+                tokenIndex: tok.rawIndex, subject: tok.name, detail: "", suggestion: null
+            }
+        }
+        idx += advance
+    }
+}
+
+// =============================================================================
+// 2. `NO_COLOR` / `TERM=dumb` Duyarlı Yardım & 4-Kabuk Tamamlama (`ICliSink`)
+// =============================================================================
+
+export enum CliShell: u8 { Bash, Zsh, PowerShell, Fish }
+
+func writeSgr<S: ICliSink.{writeStr, writeByte}>(
+    in ansi: bool,
+    inout sink: S,
+    code: str
+) uses { sink.writeStr, sink.writeByte } {
+    if ansi {
+        sink.writeByte(27)
+        sink.writeByte(91)
+        sink.writeStr(code)
+    }
+}
+
+export func renderHelp<E: IEnvSource.{getVar, isTty}, S: ICliSink.{writeStr, writeByte}>(
+    in schema: AppSchema,
+    subId: u16?,
+    in env: E,
+    inout sink: S
+) uses { env.getVar, env.isTty, sink.writeStr, sink.writeByte } {
+    const noColor = env.getVar("NO_COLOR") != null
+    const term = env.getVar("TERM") ?? ""
+    const ansi = !noColor && !(term == "dumb") && env.isTty()
+
+    writeSgr<S>(ansi, inout sink, "1m")
+    sink.writeStr("Usage: ")
+    writeSgr<S>(ansi, inout sink, "0m")
+    writeSgr<S>(ansi, inout sink, "33m")
+    sink.writeStr(schema.name)
+    writeSgr<S>(ansi, inout sink, "0m")
+    if schema.subcommands.len > 0 && subId == null {
+        sink.writeStr(" ")
+        writeSgr<S>(ansi, inout sink, "36m")
+        sink.writeStr("[command]")
+        writeSgr<S>(ansi, inout sink, "0m")
+    }
+    sink.writeStr(" [options]\n")
+    if schema.description.len > 0 {
+        sink.writeByte(10); sink.writeStr(schema.description); sink.writeByte(10)
+    }
+
+    if schema.subcommands.len > 0 && subId == null {
+        sink.writeByte(10); writeSgr<S>(ansi, inout sink, "1m"); sink.writeStr("Commands:\n"); writeSgr<S>(ansi, inout sink, "0m")
+        for i in 0..schema.subcommands.len {
+            const sc = schema.subcommands[i]
+            sink.writeStr("  "); writeSgr<S>(ansi, inout sink, "36m"); sink.writeStr(sc.name); writeSgr<S>(ansi, inout sink, "0m")
+            if sc.alias.len > 0 {
+                sink.writeStr(" ("); sink.writeStr(sc.alias); sink.writeStr(")")
+            }
+            sink.writeStr("  "); sink.writeStr(sc.description); sink.writeByte(10)
+        }
+    }
+
+    sink.writeByte(10); writeSgr<S>(ansi, inout sink, "1m"); sink.writeStr("Options:\n"); writeSgr<S>(ansi, inout sink, "0m")
+    for pass in 0..2 {
+        const opts = if pass == 0 { schema.rootOptions } else { schema.globalOptions }
+        for i in 0..opts.len {
+            const o = opts[i]
+            if o.isHidden() { continue }
+            sink.writeStr("  ")
+            if o.shortChar != 0 {
+                writeSgr<S>(ansi, inout sink, "2m"); sink.writeByte(45); sink.writeByte(o.shortChar); sink.writeStr(", "); writeSgr<S>(ansi, inout sink, "0m")
+            } else {
+                sink.writeStr("    ")
+            }
+            writeSgr<S>(ansi, inout sink, "33m"); sink.writeStr("--"); sink.writeStr(o.longName); writeSgr<S>(ansi, inout sink, "0m")
+            sink.writeStr("  "); sink.writeStr(o.description)
+            if const dv = o.defaultVal {
+                sink.writeStr(" "); writeSgr<S>(ansi, inout sink, "2m"); sink.writeStr("[default: "); sink.writeStr(dv); sink.writeStr("]"); writeSgr<S>(ansi, inout sink, "0m")
+            }
+            if const ev = o.envVar {
+                sink.writeStr(" "); writeSgr<S>(ansi, inout sink, "36m"); sink.writeStr("[env: "); sink.writeStr(ev); sink.writeStr("]"); writeSgr<S>(ansi, inout sink, "0m")
+            }
+            sink.writeByte(10)
+        }
+    }
+}
+
+export func renderCompletions<S: ICliSink.{writeStr, writeByte}>(
+    in schema: AppSchema,
+    shell: CliShell,
+    inout sink: S
+) uses { sink.writeStr, sink.writeByte } {
+    switch shell {
+        .Bash => {
+            sink.writeStr("_"); sink.writeStr(schema.name); sink.writeStr("_completions() {\n")
+            sink.writeStr("  local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n  local opts=\"")
+            for i in 0..schema.subcommands.len { sink.writeStr(schema.subcommands[i].name); sink.writeByte(32) }
+            for i in 0..schema.rootOptions.len {
+                if !schema.rootOptions[i].isHidden() {
+                    sink.writeStr("--"); sink.writeStr(schema.rootOptions[i].longName); sink.writeByte(32)
+                }
+            }
+            sink.writeStr("\"\n  COMPREPLY=( $(compgen -W \"${opts}\" -- \"${cur}\") )\n}\ncomplete -F _")
+            sink.writeStr(schema.name); sink.writeStr("_completions "); sink.writeStr(schema.name); sink.writeByte(10)
+        }
+        .Fish => {
+            for i in 0..schema.subcommands.len {
+                const sc = schema.subcommands[i]
+                sink.writeStr("complete -c "); sink.writeStr(schema.name)
+                sink.writeStr(" -n '__fish_use_subcommand' -a "); sink.writeStr(sc.name)
+                sink.writeStr(" -d '"); sink.writeStr(sc.description); sink.writeStr("'\n")
+            }
+            for i in 0..schema.rootOptions.len {
+                const o = schema.rootOptions[i]
+                if o.isHidden() { continue }
+                sink.writeStr("complete -c "); sink.writeStr(schema.name)
+                sink.writeStr(" -l "); sink.writeStr(o.longName)
+                if o.shortChar != 0 { sink.writeStr(" -s "); sink.writeByte(o.shortChar) }
+                sink.writeStr(" -d '"); sink.writeStr(o.description); sink.writeStr("'\n")
+            }
+        }
+        .Zsh => {
+            sink.writeStr("#compdef "); sink.writeStr(schema.name); sink.writeStr("\n_")
+            sink.writeStr(schema.name); sink.writeStr("() {\n  local -a opts=(\n")
+            for i in 0..schema.rootOptions.len {
+                const o = schema.rootOptions[i]
+                if o.isHidden() { continue }
+                sink.writeStr("    '--"); sink.writeStr(o.longName); sink.writeStr("["); sink.writeStr(o.description); sink.writeStr("]'\n")
+            }
+            sink.writeStr("  )\n  _describe 'options' opts\n}\n")
+        }
+        .PowerShell => {
+            sink.writeStr("Register-ArgumentCompleter -Native -CommandName '"); sink.writeStr(schema.name)
+            sink.writeStr("' -ScriptBlock {\n  param($w,$a,$p)\n  @(")
+            for i in 0..schema.rootOptions.len {
+                const o = schema.rootOptions[i]
+                if o.isHidden() { continue }
+                if i > 0 { sink.writeStr(", ") }
+                sink.writeStr("'--"); sink.writeStr(o.longName); sink.writeStr("'")
+            }
+            sink.writeStr(") | Where-Object { $_ -like \"$w*\" }\n}\n")
+        }
+    }
+}

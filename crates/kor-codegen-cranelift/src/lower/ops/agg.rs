@@ -187,7 +187,7 @@ impl FunctionLowerer<'_, '_, '_> {
         results: &[KirValId],
     ) -> Result<NodeOutcome, CodegenError> {
         let _ = self.single_result(results)?;
-        let Some(KirType::Result { ok, .. }) = self.omega.types.get(result_ty).cloned() else {
+        let Some(KirType::Result { ok, err }) = self.omega.types.get(result_ty).cloned() else {
             return Err(CodegenError::UnsupportedOp(
                 "ResultErr result type is not a result".into(),
             ));
@@ -195,11 +195,48 @@ impl FunctionLowerer<'_, '_, '_> {
         let is_ok = self.builder.ins().iconst(types::I8, 0);
         let ok_value = self.zero_ok_val(ok)?;
         let err_runtime = self.eval_operand(err_val)?;
+        let err_runtime = match super::super::aggregate_pointee(self.omega, err) {
+            Some(pointee) => self.stabilize_aggregate_error(err_runtime, pointee)?,
+            None => err_runtime,
+        };
         Ok(single_lowered(LoweredVal::Result {
             is_ok,
             ok_val: ok_value,
             err_val: err_runtime,
         }))
+    }
+
+    /// Struct/tagged-union error values point at a stack slot in the throwing
+    /// frame and would dangle after return. Copy the aggregate into stable
+    /// runtime memory and return that pointer instead.
+    fn stabilize_aggregate_error(
+        &mut self,
+        src: cranelift_codegen::ir::Value,
+        pointee: KirTypeId,
+    ) -> Result<cranelift_codegen::ir::Value, CodegenError> {
+        let layout = kor_kir::layout_of(self.omega, pointee);
+        let Some(func_ref) = self.err_alloc_func_ref() else {
+            return Err(CodegenError::UnsupportedOp(
+                "aggregate error payload requires the runtime allocator".into(),
+            ));
+        };
+        let pt = self.pointer_type;
+        let size_val = self.builder.ins().iconst(pt, i64::from(layout.size.max(1)));
+        let align_val = self
+            .builder
+            .ins()
+            .iconst(pt, i64::from(layout.align.max(1)));
+        let call = self.builder.ins().call(func_ref, &[size_val, align_val]);
+        let dst = self
+            .builder
+            .inst_results(call)
+            .first()
+            .copied()
+            .ok_or_else(|| {
+                CodegenError::UnsupportedOp("runtime allocator returned no pointer".into())
+            })?;
+        self.emit_copy_loop(dst, src, u64::from(layout.size.max(1)));
+        Ok(dst)
     }
 
     /// Zeroed success payload for the error branch of a `Result`.

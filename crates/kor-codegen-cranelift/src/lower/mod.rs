@@ -332,6 +332,36 @@ pub(crate) struct LowerCatalog {
     trap_names: Vec<Option<(cranelift_module::DataId, u32)>>,
     extern_lambda: Vec<Option<KirLambdaId>>,
     trap_lambda: Option<KirLambdaId>,
+    err_alloc_extern: Option<FuncId>,
+    err_alloc_sig: cranelift_codegen::ir::Signature,
+}
+
+/// Returns the aggregate pointee when `ty` is a pointer to a struct or
+/// tagged union, which is how aggregate values (including struct error
+/// payloads) travel through KIR.
+pub(crate) fn aggregate_pointee(omega: &Omega, ty: KirTypeId) -> Option<KirTypeId> {
+    let Some(KirType::Ptr { pointee, .. }) = omega.types.get(ty) else {
+        return None;
+    };
+    match omega.types.get(*pointee) {
+        Some(KirType::Struct { .. } | KirType::TaggedUnion { .. }) => Some(*pointee),
+        _ => None,
+    }
+}
+
+/// True when any `ResultErr` carries an aggregate error payload. Those
+/// payloads are built in a stack slot in the throwing frame, so the backend
+/// must copy them to stable storage before returning the Result pointer.
+pub(crate) fn result_err_needs_heap(omega: &Omega) -> bool {
+    for (_, node) in omega.nodes.iter() {
+        if let KirOp::ResultErr { result_ty, .. } = node.op
+            && let Some(KirType::Result { err, .. }) = omega.types.get(result_ty)
+            && aggregate_pointee(omega, *err).is_some()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn lower_one(
@@ -368,6 +398,7 @@ fn lower_one(
             trap_ref: None,
             pause_ref: None,
             yield_ref: None,
+            err_alloc_ref: None,
             sret_ptr: None,
         };
         lowerer.lower_lambda(lambda)?;
@@ -682,6 +713,26 @@ pub(crate) fn lower_module<M: Module>(
     } else {
         None
     };
+    let mut err_alloc_sig = cranelift_codegen::ir::Signature::new(call_conv);
+    err_alloc_sig
+        .params
+        .push(cranelift_codegen::ir::AbiParam::new(pointer_type));
+    err_alloc_sig
+        .params
+        .push(cranelift_codegen::ir::AbiParam::new(pointer_type));
+    err_alloc_sig
+        .returns
+        .push(cranelift_codegen::ir::AbiParam::new(pointer_type));
+    let err_alloc_extern = if result_err_needs_heap(omega) {
+        Some(runtime_helper_import(
+            module,
+            "kor_rt_alloc",
+            &err_alloc_sig,
+            &extern_decls,
+        )?)
+    } else {
+        None
+    };
     let mut trap_names: Vec<Option<(cranelift_module::DataId, u32)>> =
         vec![None; omega.lambdas.len()];
     {
@@ -725,6 +776,8 @@ pub(crate) fn lower_module<M: Module>(
         trap_names,
         extern_lambda,
         trap_lambda,
+        err_alloc_extern,
+        err_alloc_sig,
     };
 
     let mut indices: Vec<usize> = match only {
@@ -1042,6 +1095,7 @@ struct FunctionLowerer<'omega, 'func, 'builder> {
     trap_ref: Option<FuncRef>,
     pause_ref: Option<FuncRef>,
     yield_ref: Option<FuncRef>,
+    err_alloc_ref: Option<FuncRef>,
     sret_ptr: Option<Value>,
 }
 
@@ -1280,6 +1334,20 @@ impl FunctionLowerer<'_, '_, '_> {
             self.catalog.runtime_void_sig.clone(),
         );
         self.yield_ref = Some(imported);
+        Some(imported)
+    }
+
+    fn err_alloc_func_ref(&mut self) -> Option<FuncRef> {
+        if let Some(existing) = self.err_alloc_ref {
+            return Some(existing);
+        }
+        let func_id = self.catalog.err_alloc_extern?;
+        let imported = import_func_ref(
+            self.builder.func,
+            func_id,
+            self.catalog.err_alloc_sig.clone(),
+        );
+        self.err_alloc_ref = Some(imported);
         Some(imported)
     }
 

@@ -1,0 +1,164 @@
+module std.cli.core
+
+// Çekirdek sözcükleyici, ayrıştırıcı, Levenshtein ve yardım/tamamlama motoru
+// %100 saftır: 0 Heap, 0 Env, 0 Fs, 0 Blocking!
+export realm CliPureRealm = allow {}
+
+export meta const CLI_MAX_OPTIONS: usize = 64
+export meta const CLI_MAX_LEV_LEN: usize = 128
+export meta const CLI_MAX_RSP_DEPTH: u8 = 8
+
+// =============================================================================
+// 1. POSIX sysexits(3) Çıkış Kodu (`ExitCode` — 4 bayt, `@reject` korumalı)
+// =============================================================================
+
+export struct ExitCode {
+    export code: i32
+
+    @inline(.always) export static pure func of(code: i32): ExitCode => ExitCode { code: code }
+    @inline(.always) export static pure func ok(): ExitCode => ExitCode { code: 0 }
+    @inline(.always) export static pure func generalErr(): ExitCode => ExitCode { code: 1 }
+    @inline(.always) export static pure func usageErr(): ExitCode => ExitCode { code: 64 }
+    @inline(.always) export static pure func dataErr(): ExitCode => ExitCode { code: 65 }
+    @inline(.always) export static pure func noInput(): ExitCode => ExitCode { code: 66 }
+    @inline(.always) export static pure func softwareErr(): ExitCode => ExitCode { code: 70 }
+    @inline(.always) export static pure func osErr(): ExitCode => ExitCode { code: 71 }
+    @inline(.always) export static pure func cantCreate(): ExitCode => ExitCode { code: 73 }
+    @inline(.always) export static pure func ioErr(): ExitCode => ExitCode { code: 74 }
+    @inline(.always) export static pure func configErr(): ExitCode => ExitCode { code: 78 }
+
+    @inline(.always) export pure in func isOk(): bool => this.code == 0
+}
+
+export pure func (in a: ExitCode) == (in b: ExitCode): bool => a.code == b.code
+
+@reject("ExitCode sayısal olarak toplanamaz")
+export pure func (in a: ExitCode) + (in b: ExitCode): ExitCode
+
+// =============================================================================
+// 2. 64-Bit FNV-1a Hızlı Kimlik Özeti (`OptionHash`) & 0-Heap Levenshtein
+// =============================================================================
+
+export struct OptionHash {
+    export value: u64
+
+    realm CliPureRealm
+    @inline(.always)
+    export static pure func empty(): OptionHash => OptionHash { value: 0 }
+
+    realm CliPureRealm
+    @inline(.always)
+    export static pure func of(text: str): OptionHash {
+        let h: u64 = 14695981039346656037
+        for i in 0..text.len {
+            h = (h ^ text.bytes[i].toU64()) *% 1099511628211
+        }
+        return OptionHash { value: h }
+    }
+}
+
+export pure func (in a: OptionHash) == (in b: OptionHash): bool => a.value == b.value
+
+// Yalnızca yığında (516 B) çalışan 0-heap Levenshtein ("Did you mean?")!
+realm CliPureRealm
+export pure func levenshteinDistance(a: str, b: str): u32 {
+    if a.len == 0 { return b.len.toU32() }
+    if b.len == 0 { return a.len.toU32() }
+    if b.len > CLI_MAX_LEV_LEN { return 0xFFFFFFFF }
+
+    let prev: u16[129] = [0; 129]
+    let curr: u16[129] = [0; 129]
+    for j in 0..(b.len + 1) { prev[j] = j.toU16() }
+
+    for i in 1..(a.len + 1) {
+        curr[0] = i.toU16()
+        const ca = a.bytes[i - 1]
+        for j in 1..(b.len + 1) {
+            const cost: u16 = if ca == b.bytes[j - 1] { 0 } else { 1 }
+            const del = prev[j] + 1
+            const ins = curr[j - 1] + 1
+            const sub = prev[j - 1] + cost
+            let best = if del < ins { del } else { ins }
+            if sub < best { best = sub }
+            curr[j] = best
+        }
+        for j in 0..(b.len + 1) { prev[j] = curr[j] }
+    }
+    return prev[b.len].toU32()
+}
+
+// =============================================================================
+// 3. Sıfır-Kutulama Yapısal Tanılama (`CliDiag`)
+// =============================================================================
+
+export enum CliDiagKind: u8 {
+    UnrecognizedOption = 1,
+    UnrecognizedShort = 2,
+    UnrecognizedSubcommand = 3,
+    MissingOptionValue = 4,
+    DuplicateOption = 5,
+    RequiredOptionMissing = 6,
+    RequiredArgMissing = 7,
+    OptionConflict = 8,
+    OptionRequirementMissing = 9,
+    InvalidValueFormat = 10,
+    ValidationFailed = 11,
+    ResponseFileNotFound = 12,
+    ResponseFileDepthLimit = 13,
+    TooManyOptions = 14,
+    UnexpectedExtraArg = 15
+}
+
+export struct CliDiag {
+    export kind: CliDiagKind
+    export exitCode: ExitCode
+    export tokenIndex: u32
+    export subject: str
+    export detail: str
+    export suggestion: str?
+}
+
+// =============================================================================
+// 4. `E0276` Efekt-Projeksiyonlu Dış Dünya Kapıları
+//    `std.cli` asla doğrudan OS Env, dosya sistemi veya stdout'a dokunmaz!
+// =============================================================================
+
+export interface IEnvSource {
+    export in func getVar(name: str): str?
+    export in func isTty(): bool
+}
+
+export interface IConfigSource {
+    export in func getOption(longName: str): str?
+}
+
+export interface IResponseLoader {
+    export inout func loadResponseFile(path: str): str?
+}
+
+export interface ICliSink {
+    export inout func writeStr(text: str)
+    export inout func writeByte(b: u8)
+}
+
+export interface ICliParseScalar {
+    export pure in func parseCli(rawText: str): Self?
+}
+
+// 0-Bayt Saf Varsayılanlar (Testler ve `CliPureRealm` için):
+export struct NoEnv: IEnvSource {
+    realm CliPureRealm
+    export pure in func getVar(name: str): str?=> null
+    realm CliPureRealm
+    export pure in func isTty(): bool => false
+}
+
+export struct NoConfig: IConfigSource {
+    realm CliPureRealm
+    export pure in func getOption(longName: str): str?=> null
+}
+
+export struct NoResponseFiles: IResponseLoader {
+    realm CliPureRealm
+    export inout func loadResponseFile(path: str): str?=> null
+}
