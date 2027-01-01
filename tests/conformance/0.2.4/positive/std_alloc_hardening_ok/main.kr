@@ -1,23 +1,16 @@
 // #expect_result(42)
 module conformance.std_alloc_hardening_ok
 
-import std.alloc {
+import std.alloc.core {
     AllocErr,
-    ArenaAlloc,
-    FixedBufAlloc,
     HeapAlloc,
     MemLayout,
-    OwnedAllocBlock,
+    OwnedBlock,
     USIZE_MAX,
     calcAmortizedCap,
     calcGrowth15x
 }
-import std.arena { Arena }
-
-func addrOf(p: u8*): usize {
-    let q = p
-    return raw { ptrRead<usize>(ptrCast<usize>(ptrAddrOf(inout q))) }
-}
+import std.alloc.bump { FixedBufAlloc }
 
 func checkLayoutErrors(): i32 ! AllocErr {
     let ok1 = false
@@ -57,90 +50,96 @@ func checkLayoutErrors(): i32 ! AllocErr {
     const l0 = try MemLayout.checked(3, 1)
     const l1 = try MemLayout.checked(8, 8)
     const ext = try l0.extend(l1)
-    if ext.1 != 8 || ext.0.size() != 16 || ext.0.align() != 8 { return 9 }
+    if ext.offset != 8 || ext.layout.size() != 16 || ext.layout.align() != 8 { return 9 }
     if !(l0 == l0) || (l0 == l1) { return 10 }
     return 0
 }
 
-func checkHeapRealloc(): i32 ! AllocErr uses { Alloc.Heap } {
+func checkHeapRealloc(): i32 ! AllocErr uses { Alloc.Heap, Reclaim.Memory } {
     let ha = HeapAlloc {}
     const lay64 = try MemLayout.checked(64, 8)
     const lay128 = try MemLayout.checked(128, 64)
     const lay0 = try MemLayout.checked(0, 8)
-    const p = try ha.allocate(lay64)
+    const sp = try ha.allocate(lay64)
     for i in 0..64 {
-        raw { ptrWrite(ptrAdd(p, i), (i + 7).toU8()) }
+        raw { sp.ptr.wrappingAdd(i).writeInit((i + 7).toU8()) }
     }
-    const q = try ha.reallocate(p, lay64, lay128)
-    const qAddr = addrOf(q)
-    if (qAddr & 63) != 0 {
-        ha.deallocate(q, lay128)
+    const q = try ha.grow(sp.ptr, lay64, lay128)
+    if (q.ptr.addr() & 63) != 0 {
+        ha.deallocate(q.ptr, lay128)
         return 15
     }
     for i in 0..64 {
-        const b = raw { ptrRead(ptrAdd(q, i)) }
+        const b = raw { q.ptr.wrappingAdd(i).* }
         if b != (i + 7).toU8() {
-            ha.deallocate(q, lay128)
+            ha.deallocate(q.ptr, lay128)
             return 16
         }
     }
     // Shrink to zero must free `q` and return non-null dangling pointer.
-    const z = try ha.reallocate(q, lay128, lay0)
-    if raw { ptrIsNull(z) } { return 18 }
+    const z = try ha.shrink(q.ptr, lay128, lay0)
+    if z.ptr.addr() == 0 { return 18 }
     return 0
 }
 
-func checkArenaTailRealloc(): i32 ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
-    // 1024-byte arena: old allocator burned 8+16+32+64+128+256+512+800 = 1816B -> OOM!
-    // O(1) tail-realloc grows in place with peakBytes == 800 <= 1024!
-    let arena = Arena.withCapacity(1024)
-    let aa = ArenaAlloc.from(inout arena)
+func checkArenaTailRealloc(): i32 ! AllocErr uses { Alloc.Frame, Reclaim.Local } {
+    // 1024-byte buffer: old allocator burned 8+16+32+64+128+256+512+800 = 1816B -> OOM!
+    // O(1) tail-grow grows in place with peakBytes == 800 <= 1024!
+    let storage: u8[1024] = [0; 1024]
+    let fb = FixedBufAlloc.over(inout storage[0..1024], false)
     let curLay = try MemLayout.checked(8, 8)
-    let p = try aa.allocate(curLay)
-    raw { ptrWrite(p, b'K') }
+    let sp = try fb.allocate(curLay)
+    let p = sp.ptr
+    raw { p.writeInit(b'K') }
     const sizes: usize[7] = [16, 32, 64, 128, 256, 512, 800]
     for si in 0..7 {
         const nextLay = try MemLayout.checked(sizes[si], 8)
-        const nextP = try aa.reallocate(p, curLay, nextLay)
-        if nextP != p { return 24 }
-        p = nextP
+        const nextSp = try fb.grow(p, curLay, nextLay)
+        if nextSp.ptr != p { return 24 }
+        p = nextSp.ptr
         curLay = nextLay
     }
-    if raw { ptrRead(p) } != b'K' { return 25 }
-    if arena.peakBytes() > 1024 || arena.usedBytes() != 800 { return 26 }
+    if raw { p.* } != b'K' { return 25 }
+    if fb.peakBytes() > 1024 || fb.usedBytes() != 800 { return 26 }
     // Shrink tail block in place and verify reclaimed bytes.
     const smallLay = try MemLayout.checked(64, 8)
-    const sp = try aa.reallocate(p, curLay, smallLay)
-    if sp != p || arena.usedBytes() != 64 { return 29 }
+    const shrunk = try fb.shrink(p, curLay, smallLay)
+    if shrunk.ptr != p || fb.usedBytes() != 64 { return 29 }
     return 0
 }
 
-func checkFixedBufAlloc(): i32 ! AllocErr uses { Alloc.Frame } {
+func checkFixedBufAlloc(): i32 ! AllocErr uses { Alloc.Frame, Reclaim.Local } {
     let storage: u8[256] = [0; 256]
-    let fb = FixedBufAlloc.over(inout storage[0..256])
+    let fb = FixedBufAlloc.over(inout storage[0..256], false)
     const l1 = try MemLayout.checked(32, 8)
     const l2 = try MemLayout.checked(96, 8)
     const p = try fb.allocate(l1)
-    raw { ptrWrite(p, 0x5A) }
-    const q = try fb.reallocate(p, l1, l2)
-    if q != p || raw { ptrRead(q) } != 0x5A || fb.usedBytes() != 96 { return 34 }
+    const mark: u8 = 0x5A
+    raw { p.ptr.writeInit(mark) }
+    const q = try fb.grow(p.ptr, l1, l2)
+    const qp = q.ptr
+    const bVal: u8 = raw { qp.* }
+    if qp != p.ptr || bVal != mark || fb.usedBytes() != 96 { return 34 }
     fb.reset()
     if fb.usedBytes() != 0 { return 35 }
     return 0
 }
 
-func checkOwnedAllocBlock(): i32 ! AllocErr uses { Alloc.Heap } {
+func checkOwnedBlock(): i32 ! AllocErr uses { Alloc.Heap, Reclaim.Memory } {
+    let ha = HeapAlloc {}
     const lay = try MemLayout.checked(32, 8)
-    const blk = try OwnedAllocBlock.allocHeap(lay)
-    if raw { ptrIsNull(blk.ptr()) } || blk.layout().size() != 32 {
-        (move blk).freeHeap()
+    const blk = try OwnedBlock.allocWith(inout ha, lay)
+    if blk.ptr().addr() == 0 || blk.layout().size() != 32 {
+        const sp = (move blk).intoRaw()
+        ha.deallocate(sp.ptr, lay)
         return 40
     }
-    (move blk).freeHeap()
+    const sp = (move blk).intoRaw()
+    ha.deallocate(sp.ptr, lay)
     return 0
 }
 
-func runAll(): i32 ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
+func runAll(): i32 ! AllocErr uses { Alloc.Heap, Alloc.Frame, Reclaim.Local, Reclaim.Memory } {
     const r0 = try checkLayoutErrors()
     if r0 != 0 { return r0 }
     const r1 = try checkHeapRealloc()
@@ -149,9 +148,9 @@ func runAll(): i32 ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
     if r2 != 0 { return r2 }
     const r3 = try checkFixedBufAlloc()
     if r3 != 0 { return r3 }
-    const r4 = try checkOwnedAllocBlock()
+    const r4 = try checkOwnedBlock()
     if r4 != 0 { return r4 }
     return 42
 }
 
-export func main(): i32 uses { Alloc.Heap, Alloc.Frame } => runAll() catch (e) => 99
+export func main(): i32 uses { Alloc.Heap, Alloc.Frame, Reclaim.Local, Reclaim.Memory } => runAll() catch (e) => 99
