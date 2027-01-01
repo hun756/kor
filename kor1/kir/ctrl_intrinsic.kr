@@ -45,6 +45,8 @@ import kir.ctx_types {
     typeTagOf
 }
 import kir.ctx_lookup {
+    metaFind,
+    metaLoAt,
     semaFieldTypeAt,
     optInnerOf,
     paramCountOf,
@@ -68,6 +70,8 @@ import kir.capability {
     capTrivialTyId,
     capZeroableTyId
 }
+import syntax.parser_core { skipTrivia, tokIs }
+import syntax.kind { TokKind }
 import kir.drop {
     emitDropValue,
     emitOwnedDropsFrom,
@@ -210,6 +214,144 @@ export func holdNodeDiverges(mv: ModView, nodeId: u32): bool {
     return false
 }
 
+func parseKirMetaInt(s: Str): i64 {
+    if s.len == 0 {
+        return 0
+    }
+    if s.len > 2 && s[0] == b'0' && (s[1] == b'x' || s[1] == b'X') {
+        let acc: i64 = 0
+        for i in 2..s.len {
+            const c = s[i]
+            if c == b'_' { continue }
+            if c >= b'0' && c <= b'9' {
+                acc = acc * 16 + (c - b'0').toI64()
+            } else if c >= b'a' && c <= b'f' {
+                acc = acc * 16 + (c - b'a').toI64() + 10
+            } else if c >= b'A' && c <= b'F' {
+                acc = acc * 16 + (c - b'A').toI64() + 10
+            }
+        }
+        return acc
+    }
+    let acc: i64 = 0
+    for i in 0..s.len {
+        const c = s[i]
+        if c == b'_' { continue }
+        if c >= b'0' && c <= b'9' {
+            acc = acc * 10 + (c - b'0').toI64()
+        }
+    }
+    return acc
+}
+
+func evalIfMetaAtom(c: LCtx, mv: ModView, inout pos: usize, stop: usize, inout ok: bool): i64 {
+    skipTrivia(mv.toks, inout pos)
+    if pos >= stop {
+        ok = false
+        return 0
+    }
+    if tokIs(mv.src, mv.toks, pos, "(") {
+        pos += 1
+        const v = evalIfMetaOr(c, mv, inout pos, stop, inout ok)
+        skipTrivia(mv.toks, inout pos)
+        if pos < stop && tokIs(mv.src, mv.toks, pos, ")") {
+            pos += 1
+        } else {
+            ok = false
+        }
+        return v
+    }
+    if tokIs(mv.src, mv.toks, pos, "!") {
+        pos += 1
+        const v = evalIfMetaAtom(c, mv, inout pos, stop, inout ok)
+        return if v == 0 { 1 } else { 0 }
+    }
+    if tokIs(mv.src, mv.toks, pos, "-") {
+        pos += 1
+        return 0 - evalIfMetaAtom(c, mv, inout pos, stop, inout ok)
+    }
+    if tokIs(mv.src, mv.toks, pos, "true") {
+        pos += 1
+        return 1
+    }
+    if tokIs(mv.src, mv.toks, pos, "false") {
+        pos += 1
+        return 0
+    }
+    const tk = mv.toks[pos]
+    if tk.kind == TokKind.IntLit {
+        pos += 1
+        return parseKirMetaInt(mv.src[tk.start..(tk.start + tk.len.toUsize())])
+    }
+    if tk.kind == TokKind.Ident {
+        pos += 1
+        const mi = metaFind(c, tk.sym)
+        if mi != NO_SLOT {
+            return metaLoAt(c, mi).toI64()
+        }
+        ok = false
+        return 0
+    }
+    ok = false
+    return 0
+}
+
+func evalIfMetaCmp(c: LCtx, mv: ModView, inout pos: usize, stop: usize, inout ok: bool): i64 {
+    let lhs = evalIfMetaAtom(c, mv, inout pos, stop, inout ok)
+    skipTrivia(mv.toks, inout pos)
+    if pos < stop {
+        if tokIs(mv.src, mv.toks, pos, "==") {
+            pos += 1
+            return if lhs == evalIfMetaAtom(c, mv, inout pos, stop, inout ok) { 1 } else { 0 }
+        }
+        if tokIs(mv.src, mv.toks, pos, "!=") {
+            pos += 1
+            return if lhs != evalIfMetaAtom(c, mv, inout pos, stop, inout ok) { 1 } else { 0 }
+        }
+        if tokIs(mv.src, mv.toks, pos, "<") {
+            pos += 1
+            return if lhs < evalIfMetaAtom(c, mv, inout pos, stop, inout ok) { 1 } else { 0 }
+        }
+        if tokIs(mv.src, mv.toks, pos, "<=") {
+            pos += 1
+            return if lhs <= evalIfMetaAtom(c, mv, inout pos, stop, inout ok) { 1 } else { 0 }
+        }
+        if tokIs(mv.src, mv.toks, pos, ">") {
+            pos += 1
+            return if lhs > evalIfMetaAtom(c, mv, inout pos, stop, inout ok) { 1 } else { 0 }
+        }
+        if tokIs(mv.src, mv.toks, pos, ">=") {
+            pos += 1
+            return if lhs >= evalIfMetaAtom(c, mv, inout pos, stop, inout ok) { 1 } else { 0 }
+        }
+    }
+    return lhs
+}
+
+func evalIfMetaAnd(c: LCtx, mv: ModView, inout pos: usize, stop: usize, inout ok: bool): i64 {
+    let v = evalIfMetaCmp(c, mv, inout pos, stop, inout ok)
+    skipTrivia(mv.toks, inout pos)
+    while pos < stop && tokIs(mv.src, mv.toks, pos, "&&") {
+        pos += 1
+        const r = evalIfMetaCmp(c, mv, inout pos, stop, inout ok)
+        v = if v != 0 && r != 0 { 1 } else { 0 }
+        skipTrivia(mv.toks, inout pos)
+    }
+    return v
+}
+
+func evalIfMetaOr(c: LCtx, mv: ModView, inout pos: usize, stop: usize, inout ok: bool): i64 {
+    let v = evalIfMetaAnd(c, mv, inout pos, stop, inout ok)
+    skipTrivia(mv.toks, inout pos)
+    while pos < stop && tokIs(mv.src, mv.toks, pos, "||") {
+        pos += 1
+        const r = evalIfMetaAnd(c, mv, inout pos, stop, inout ok)
+        v = if v != 0 || r != 0 { 1 } else { 0 }
+        skipTrivia(mv.toks, inout pos)
+    }
+    return v
+}
+
 export func lowerIfNode(
     inout m: KirModule,
     inout c: LCtx,
@@ -226,6 +368,35 @@ export func lowerIfNode(
         nextSiblingOf(mv.nodes, thenId)
     } else {
         NO_NODE
+    }
+    // Compile-time dead-branch pruning for `if meta <cond> { ... } else { ... }`:
+    // lower only the selected branch with zero runtime branch emitted.
+    const ifKw = mv.nodes[nodeId.toUsize()].firstTok
+    let metaTok = ifKw + 1
+    skipTrivia(mv.toks, inout metaTok)
+    if metaTok < mv.toks.len && tokIs(mv.src, mv.toks, metaTok, "meta") {
+        let mPos = metaTok + 1
+        const mStop = mv.nodes[c1.toUsize()].firstTok + mv.nodes[c1.toUsize()].tokCount
+        let mOk = true
+        const mVal = evalIfMetaOr(c, mv, inout mPos, mStop, inout mOk)
+        if mOk {
+            if mVal != 0 {
+                if thenId != NO_NODE {
+                    return hook.block(inout m, inout c, inout interner, thenId, want, exprPos, mv, inout hook)
+                }
+                return valE(NO_VAL, voidOf(c))
+            }
+            if elseId != NO_NODE {
+                const altId = firstChildOf(mv.nodes, elseId)
+                if altId != NO_NODE && mv.nodes[altId.toUsize()].kind == NodeKind.IfExpr {
+                    return lowerIfNode(inout m, inout c, inout interner, altId, want, exprPos, mv, inout hook)
+                }
+                if altId != NO_NODE {
+                    return hook.block(inout m, inout c, inout interner, altId, want, exprPos, mv, inout hook)
+                }
+            }
+            return valE(NO_VAL, voidOf(c))
+        }
     }
     let cond: u32 = NO_VAL
     let opt = badE()
