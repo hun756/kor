@@ -2,7 +2,16 @@ module std.sim
 
 import std.list { List }
 import std.sim.disk { CrashDiskStats, DiskFaultProfile, SECTOR_BYTES, SimDisk }
-import std.sim.net { DEFAULT_INBOX_POWER, NetFaultProfile, NetStats, SimNetwork, SimPacket, SwarmProfile }
+import std.sim.net {
+    DEFAULT_INBOX_POWER,
+    DeliverResult,
+    NetFaultProfile,
+    NetStats,
+    PacketHandle,
+    SimNetwork,
+    SimPacket,
+    SwarmProfile
+}
 import std.sim.types {
     ACTOR_NONE_RAW,
     AssertId,
@@ -444,8 +453,27 @@ export class SimWorld<B: SimBackend = PalSimBackend> {
 
     export inout func sendPacket(pkt: SimPacket): bool uses { Alloc.Heap } {
         const nowNs = this.backend.nowNs()
-        const slotOpt = this.net.stagePacket(pkt, nowNs, inout this.rng)
-        if slotOpt == null {
+        const outcome = this.net.send(pkt, nowNs, inout this.rng)
+        let sentAny = false
+        if !outcome.primary.isNone() {
+            const at = this.net.deliverAtOf(outcome.primary) ?? nowNs
+            const _ = this.events.push(
+                at,
+                EventKind.PacketDeliver,
+                pkt.toNode.index.toU64(),
+                outcome.primary.slot.toUsize(),
+                outcome.primary.gen.toU64()
+            )
+            this.recorder.push(TraceEntry {
+                    step: this.stepCountVal,
+                    timeNs: nowNs,
+                    kind: TraceKind.Send,
+                    a: pkt.fromNode.index.toU64(),
+                    b: pkt.toNode.index.toU64()
+                })
+            const _r = this.backend.recordEvent(pkt.fromNode.index.toU64(), pkt.toNode.index.toU64())
+            sentAny = true
+        } else {
             this.recorder.push(TraceEntry {
                     step: this.stepCountVal,
                     timeNs: nowNs,
@@ -453,41 +481,39 @@ export class SimWorld<B: SimBackend = PalSimBackend> {
                     a: pkt.fromNode.index.toU64(),
                     b: pkt.toNode.index.toU64()
                 })
-            return false
         }
-        const slot = slotOpt ?? 0
-        const _ = this.events.push(pkt.deliverAtNs, EventKind.PacketDeliver, pkt.toNode.index.toU64(), slot, 0)
-        this.recorder.push(TraceEntry {
-                step: this.stepCountVal,
-                timeNs: nowNs,
-                kind: TraceKind.Send,
-                a: pkt.fromNode.index.toU64(),
-                b: pkt.toNode.index.toU64()
-            })
-        const _r = this.backend.recordEvent(pkt.fromNode.index.toU64(), pkt.toNode.index.toU64())
-        if this.net.shouldDuplicate(inout this.rng) {
-            let dup = pkt
-            dup.duplicated = true
-            const dupSlot = this.net.stagePacket(dup, nowNs, inout this.rng)
-            if dupSlot != null {
-                this.net.markDuplicated()
-                const s = dupSlot ?? 0
-                const _d = this.events.push(nowNs + 1, EventKind.PacketDeliver, dup.toNode.index.toU64(), s, 0)
-                this.recorder.push(TraceEntry {
-                        step: this.stepCountVal,
-                        timeNs: nowNs,
-                        kind: TraceKind.Duplicate,
-                        a: dup.fromNode.index.toU64(),
-                        b: dup.toNode.index.toU64()
-                    })
-            }
+        if !outcome.duplicate.isNone() {
+            const atDup = this.net.deliverAtOf(outcome.duplicate) ?? nowNs
+            const _d = this.events.push(
+                atDup,
+                EventKind.PacketDeliver,
+                pkt.toNode.index.toU64(),
+                outcome.duplicate.slot.toUsize(),
+                outcome.duplicate.gen.toU64()
+            )
+            this.recorder.push(TraceEntry {
+                    step: this.stepCountVal,
+                    timeNs: nowNs,
+                    kind: TraceKind.Duplicate,
+                    a: pkt.fromNode.index.toU64(),
+                    b: pkt.toNode.index.toU64()
+                })
+            sentAny = true
         }
-        return true
+        return sentAny
     }
 
     export inout func crashNode(node: NodeId): CrashDiskStats {
         const idx = node.asUsize()
-        let stats = CrashDiskStats { droppedDirty: 0, tornWrites: 0, persistedDirty: 0, bitrotReads: 0 }
+        let stats = CrashDiskStats {
+            reorderedEntries: 0,
+            droppedDirty: 0,
+            tornWrites: 0,
+            misdirectedWrites: 0,
+            persistedDirty: 0,
+            bitrotReads: 0,
+            ioErrors: 0
+        }
         if idx < this.disks.len() {
             stats = this.disks.atMut(idx).simulatePowerLoss(inout this.rng)
         }
@@ -728,8 +754,10 @@ export class SimRuntime<B: SimBackend = PalSimBackend> {
             this.world.backend.advanceToNs(ev.wakeAtNs)
             switch ev.kind {
                 case.PacketDeliver => {
-                    const delivered = this.world.net.deliverSlot(ev.slot)
-                    if delivered {
+                    const result = this.world.net.deliverHandle(
+                        PacketHandle { slot: ev.slot.toU32(), gen: ev.expectedGen.toU32() }
+                    )
+                    if result == DeliverResult.Delivered {
                         this.world.recordTrace(TraceKind.Recv, ev.target, ev.slot.toU64())
                     }
                     const _ = this.world.backend.recordEvent(ev.target, ev.wakeAtNs)

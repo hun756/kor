@@ -1,15 +1,23 @@
 module std.sim.disk
 
+import core.intrinsics { memMove, memSet }
+import std.alloc.core { ISIZE_MAX }
 import std.list { List }
 import std.sim.types {
     ProbabilityBps,
     SimErr,
+    SimFingerprint,
     SimRng
 }
 
 // =============================================================================
-// Crash-consistent simulated block device with 4 KiB sectors, 512 B atomic
-// subsector torn writes, silent bitrot on read, and power-loss simulation.
+// Crash-consistent simulated block device (VOPR / dm-flakey class):
+// - Real volatile Write-Back Journal supporting true out-of-order persistence
+//   (`reorderBps`) and multi-write sector history across power loss
+// - Contiguous AND non-contiguous 512 B atomic subsector torn writes
+// - Persistent silent bitrot, Latent Sector Errors (LSE / EIO), misdirected
+//   writes, TRIM/UNMAP, fsync / fsyncRange / async backgroundFlushStep
+// - Bulk `memMove` sector copies (0 per-byte Option unwrap loops)
 // =============================================================================
 
 export meta const SECTOR_BYTES: usize = 4096
@@ -17,193 +25,463 @@ export meta const ATOMIC_SUBSECTOR: usize = 512
 export meta const SUBSECTORS_PER_SECTOR: usize = 8
 
 export struct DiskFaultProfile {
-    export reorderBps: ProbabilityBps
-    export dropDirtyBps: ProbabilityBps
-    export tornWriteBps: ProbabilityBps
-    export bitrotBps: ProbabilityBps
+    export reorderBps: ProbabilityBps           // Write-back journal out-of-order probability
+    export dropDirtyBps: ProbabilityBps         // Dirty write lost on power cut
+    export tornWriteBps: ProbabilityBps         // 512 B subsector tear on power cut
+    export nonContiguousTearBps: ProbabilityBps // Bitmask subset tear vs prefix tear
+    export bitrotBps: ProbabilityBps            // Persistent silent bit flip on read
+    export readIoErrBps: ProbabilityBps         // Transient EIO read failure
+    export misdirectedWriteBps: ProbabilityBps  // Write lands on wrong sector on flush/crash
 
-    export static func reliable(): DiskFaultProfile {
-        return DiskFaultProfile {
-            reorderBps: 0,
-            dropDirtyBps: 0,
-            tornWriteBps: 0,
-            bitrotBps: 0
+    export static pure func reliable(): DiskFaultProfile =>
+        DiskFaultProfile {
+            reorderBps: 0, dropDirtyBps: 0, tornWriteBps: 0,
+            nonContiguousTearBps: 0, bitrotBps: 0, readIoErrBps: 0,
+            misdirectedWriteBps: 0
         }
-    }
 
-    export static func hostileNvme(): DiskFaultProfile {
-        return DiskFaultProfile {
-            reorderBps: 3500,
-            dropDirtyBps: 2500,
-            tornWriteBps: 2000,
-            bitrotBps: 250
+    export static pure func consumerSsd(): DiskFaultProfile =>
+        DiskFaultProfile {
+            reorderBps: 2000, dropDirtyBps: 1500, tornWriteBps: 1200,
+            nonContiguousTearBps: 3000, bitrotBps: 25, readIoErrBps: 50,
+            misdirectedWriteBps: 10
         }
-    }
+
+    export static pure func hostileNvme(): DiskFaultProfile =>
+        DiskFaultProfile {
+            reorderBps: 4500, dropDirtyBps: 2500, tornWriteBps: 2200,
+            nonContiguousTearBps: 5000, bitrotBps: 250, readIoErrBps: 150,
+            misdirectedWriteBps: 75
+        }
+
+    export static pure func dyingHdd(): DiskFaultProfile =>
+        DiskFaultProfile {
+            reorderBps: 3000, dropDirtyBps: 3500, tornWriteBps: 3000,
+            nonContiguousTearBps: 2000, bitrotBps: 600, readIoErrBps: 500,
+            misdirectedWriteBps: 150
+        }
 }
 
 export struct CrashDiskStats {
+    export reorderedEntries: u64
     export droppedDirty: u64
     export tornWrites: u64
+    export misdirectedWrites: u64
     export persistedDirty: u64
     export bitrotReads: u64
+    export ioErrors: u64
+}
+
+export struct DiskMetrics {
+    export reads: u64
+    export writes: u64
+    export trims: u64
+    export fsyncs: u64
+    export backgroundFlushes: u64
+    export powerLosses: u64
+    export tornWrites: u64
+    export bitrotEvents: u64
+    export ioErrors: u64
+    export misdirectedWrites: u64
+    export pendingJournalLen: usize
+}
+
+struct JournalEntry {
+    sector: usize
+    epoch: u64
+    payloadOffset: usize   // Byte offset into `journalData` (unused when `isTrim`)
+    isTrim: bool
+    flushed: bool
+}
+
+// Fast RFC-0003 bulk copy helpers (0 per-byte Option unwrap overhead!)
+func copyListToSlice(in src: List<u8>, srcOff: usize, inout dst: u8[], len: usize) {
+    if len == 0 { return }
+    const s = src.asSlice()
+    raw { memMove(ptrAddrOf(inout dst[0]), s.ptr.wrappingAdd(srcOff), len) }
+}
+
+func copySliceToList(src: u8[], inout dst: List<u8>, dstOff: usize, len: usize) {
+    if len == 0 { return }
+    raw {
+        const dstPtr = ptrAddrOf(inout dst.atMut(dstOff))
+        memMove(dstPtr, src.ptr, len)
+    }
+}
+
+func copyListToList(in src: List<u8>, srcOff: usize, inout dst: List<u8>, dstOff: usize, len: usize) {
+    if len == 0 { return }
+    const s = src.asSlice()
+    raw {
+        const dstPtr = ptrAddrOf(inout dst.atMut(dstOff))
+        memMove(dstPtr, s.ptr.wrappingAdd(srcOff), len)
+    }
+}
+
+func zeroListRange(inout dst: List<u8>, dstOff: usize, len: usize) {
+    if len == 0 { return }
+    raw {
+        const dstPtr = ptrAddrOf(inout dst.atMut(dstOff))
+        memSet(dstPtr, 0, len)
+    }
 }
 
 export class SimDisk {
     private sectorCount: usize
-    private durable: List<u8>
-    private pending: List<u8>
-    private dirty: List<bool>
+    private durable: List<u8>          // Non-volatile media (survives power loss)
+    private volatileBuf: List<u8>      // Volatile cache view (what normal reads observe)
+    private badSector: List<bool>      // Latent Sector Error (LSE) flags
+    private journal: List<JournalEntry>
+    private journalData: List<u8>      // Flat payload slab for uncommitted writes
+    private nextEpoch: u64
     private profile: DiskFaultProfile
-    private writesVal: u64
-    private fsyncsVal: u64
-    private tornWritesVal: u64
-    private bitrotReadsVal: u64
+    private metricsVal: DiskMetrics
 
-    export static func create(sectorCount: usize, profile: DiskFaultProfile): SimDisk uses { Alloc.Heap } {
+    export static func tryCreate(sectorCount: usize, profile: DiskFaultProfile): SimDisk ! SimErr uses { Alloc.Heap } {
+        if sectorCount == 0 || sectorCount > ISIZE_MAX / SECTOR_BYTES {
+            throw SimErr.Overflow
+        }
         const totalBytes = sectorCount * SECTOR_BYTES
         let durable = List<u8>.withCapacity(totalBytes)
-        let pending = List<u8>.withCapacity(totalBytes)
+        let volatileBuf = List<u8>.withCapacity(totalBytes)
         for _i in 0..totalBytes {
             durable.push(0)
-            pending.push(0)
+            volatileBuf.push(0)
         }
-        let dirty = List<bool>.withCapacity(sectorCount)
-        for _s in 0..sectorCount {
-            dirty.push(false)
-        }
+        let badSector = List<bool>.withCapacity(sectorCount)
+        for _s in 0..sectorCount { badSector.push(false) }
+
         return SimDisk {
             sectorCount,
             durable,
-            pending,
-            dirty,
+            volatileBuf,
+            badSector,
+            journal: List<JournalEntry>.new(),
+            journalData: List<u8>.new(),
+            nextEpoch: 1,
             profile,
-            writesVal: 0,
-            fsyncsVal: 0,
-            tornWritesVal: 0,
-            bitrotReadsVal: 0
+            metricsVal: DiskMetrics {
+                reads: 0, writes: 0, trims: 0, fsyncs: 0, backgroundFlushes: 0,
+                powerLosses: 0, tornWrites: 0, bitrotEvents: 0, ioErrors: 0,
+                misdirectedWrites: 0, pendingJournalLen: 0
+            }
         }
     }
 
-    @inline(.always)
-    export func sectors(): usize => this.sectorCount
+    export static func create(sectorCount: usize, profile: DiskFaultProfile): SimDisk uses { Alloc.Heap } =>
+        SimDisk.tryCreate(sectorCount, profile) catch (_) =>
+            SimDisk.tryCreate(1, profile) catch (_) => raw { trap() }
 
-    @inline(.always)
-    export func writes(): u64 => this.writesVal
-
-    @inline(.always)
-    export func fsyncs(): u64 => this.fsyncsVal
-
-    @inline(.always)
-    export func tornWrites(): u64 => this.tornWritesVal
+    @inline(.always) export pure in func sectors(): usize => this.sectorCount
+    @inline(.always) export pure in func writes(): u64 => this.metricsVal.writes
+    @inline(.always) export pure in func fsyncs(): u64 => this.metricsVal.fsyncs
+    @inline(.always) export pure in func tornWrites(): u64 => this.metricsVal.tornWrites
+    @inline(.always) export pure in func pendingWrites(): usize => this.metricsVal.pendingJournalLen
+    @inline(.always) export pure in func metrics(): DiskMetrics => this.metricsVal
 
     export inout func setProfile(profile: DiskFaultProfile) {
         this.profile = profile
     }
 
+    // Explicit deterministic fault injection hooks for targeted unit tests:
+    export inout func markBadSector(sector: usize): SimErr {
+        if sector >= this.sectorCount { return SimErr.BadSector }
+        const _ = this.badSector.set(sector, true)
+        return SimErr.None
+    }
+
+    export inout func injectPersistentBitrot(sector: usize, byteOff: usize, bitMask: u8): SimErr {
+        if sector >= this.sectorCount { return SimErr.BadSector }
+        if byteOff >= SECTOR_BYTES { return SimErr.OutOfBounds }
+        const pos = sector * SECTOR_BYTES + byteOff
+        const d = (this.durable.get(pos) ?? 0) ^ bitMask
+        const v = (this.volatileBuf.get(pos) ?? 0) ^ bitMask
+        const _ = this.durable.set(pos, d)
+        const _ = this.volatileBuf.set(pos, v)
+        this.metricsVal.bitrotEvents += 1
+        return SimErr.None
+    }
+
     export inout func readSector(sector: usize, inout out: u8[], inout rng: SimRng): SimErr {
-        if sector >= this.sectorCount {
-            return SimErr.BadSector
+        if sector >= this.sectorCount { return SimErr.BadSector }
+        if out.len < SECTOR_BYTES { return SimErr.OutOfBounds }
+        this.metricsVal.reads += 1
+
+        if this.badSector.get(sector) ?? false {
+            this.metricsVal.ioErrors += 1
+            return SimErr.IoError
         }
-        if out.len < SECTOR_BYTES {
-            return SimErr.OutOfBounds
+        if this.profile.readIoErrBps > 0 && rng.chance(this.profile.readIoErrBps) {
+            this.metricsVal.ioErrors += 1
+            return SimErr.IoError
         }
+
         const base = sector * SECTOR_BYTES
-        for i in 0..SECTOR_BYTES {
-            const b = this.pending.get(base + i) ?? 0
-            out[i] = b
-        }
+        // Persistent silent bitrot: flips the actual stored media bit so
+        // subsequent reads observe consistent corruption until overwritten!
         if this.profile.bitrotBps > 0 && rng.chance(this.profile.bitrotBps) {
             const off = rng.range(SECTOR_BYTES.toU64()).toUsize()
-            const bit = (1 as u8) << (rng.range(8).toU8())
-            out[off] = out[off] ^ bit
-            this.bitrotReadsVal += 1
+            const bit = (1 as u8) << rng.range(8).toU8()
+            const pos = base + off
+            const _ = this.volatileBuf.set(pos, (this.volatileBuf.get(pos) ?? 0) ^ bit)
+            const _ = this.durable.set(pos, (this.durable.get(pos) ?? 0) ^ bit)
+            this.metricsVal.bitrotEvents += 1
         }
+
+        copyListToSlice(this.volatileBuf, base, inout out, SECTOR_BYTES)
         return SimErr.None
     }
 
-    export inout func writeSector(sector: usize, data: u8[]): SimErr {
-        if sector >= this.sectorCount {
-            return SimErr.BadSector
+    export inout func writeSector(sector: usize, data: u8[]): SimErr uses { Alloc.Heap } {
+        if sector >= this.sectorCount { return SimErr.BadSector }
+        if data.len < SECTOR_BYTES { return SimErr.OutOfBounds }
+
+        const base = sector * SECTOR_BYTES
+        copySliceToList(data, inout this.volatileBuf, base, SECTOR_BYTES)
+        // Overwriting a sector remaps/heals a latent bad sector on modern drives.
+        const _ = this.badSector.set(sector, false)
+
+        const payloadOff = this.journalData.len()
+        for i in 0..SECTOR_BYTES { this.journalData.push(data[i]) }
+        this.journal.push(JournalEntry {
+            sector,
+            epoch: this.nextEpoch,
+            payloadOffset: payloadOff,
+            isTrim: false,
+            flushed: false
+        })
+        this.nextEpoch += 1
+        this.metricsVal.writes += 1
+        this.metricsVal.pendingJournalLen += 1
+        return SimErr.None
+    }
+
+    // NVMe TRIM / UNMAP: discards sector asynchronously (visible immediately,
+    // durable only after fsync or background flush!).
+    export inout func trimSector(sector: usize): SimErr uses { Alloc.Heap } {
+        if sector >= this.sectorCount { return SimErr.BadSector }
+        zeroListRange(inout this.volatileBuf, sector * SECTOR_BYTES, SECTOR_BYTES)
+        const _ = this.badSector.set(sector, false)
+        this.journal.push(JournalEntry {
+            sector,
+            epoch: this.nextEpoch,
+            payloadOffset: 0,
+            isTrim: true,
+            flushed: false
+        })
+        this.nextEpoch += 1
+        this.metricsVal.trims += 1
+        this.metricsVal.pendingJournalLen += 1
+        return SimErr.None
+    }
+
+    private inout func applyEntryDurable(in entry: JournalEntry, targetSector: usize) {
+        const dstOff = targetSector * SECTOR_BYTES
+        if entry.isTrim {
+            zeroListRange(inout this.durable, dstOff, SECTOR_BYTES)
+        } else {
+            copyListToList(this.journalData, entry.payloadOffset, inout this.durable, dstOff, SECTOR_BYTES)
         }
-        if data.len < SECTOR_BYTES {
+    }
+
+    private inout func applyTornDurable(in entry: JournalEntry, targetSector: usize, inout rng: SimRng) {
+        const dstOff = targetSector * SECTOR_BYTES
+        if entry.isTrim {
+            // Partial TRIM: random subset of 512 B subsectors zeroed.
+            const mask: u8 = (1 + rng.range(254)).toU8()
+            for sub in 0..SUBSECTORS_PER_SECTOR {
+                if ((mask >> sub.toU8()) & (1 as u8)) != 0 {
+                    zeroListRange(inout this.durable, dstOff + sub * ATOMIC_SUBSECTOR, ATOMIC_SUBSECTOR)
+                }
+            }
+            return
+        }
+        if this.profile.nonContiguousTearBps > 0 && rng.chance(this.profile.nonContiguousTearBps) {
+            // Non-contiguous NVMe multi-queue tear: any proper non-empty subset of 8 subsectors!
+            const mask: u8 = (1 + rng.range(254)).toU8()
+            for sub in 0..SUBSECTORS_PER_SECTOR {
+                if ((mask >> sub.toU8()) & (1 as u8)) != 0 {
+                    const subOff = sub * ATOMIC_SUBSECTOR
+                    copyListToList(
+                        this.journalData, entry.payloadOffset + subOff,
+                        inout this.durable, dstOff + subOff,
+                        ATOMIC_SUBSECTOR
+                    )
+                }
+            }
+        } else {
+            // Classic prefix tear: 1..=7 atomic 512 B subsectors persisted.
+            const keepSub = (1 + rng.range((SUBSECTORS_PER_SECTOR - 1).toU64())).toUsize()
+            copyListToList(
+                this.journalData, entry.payloadOffset,
+                inout this.durable, dstOff,
+                keepSub * ATOMIC_SUBSECTOR
+            )
+        }
+    }
+
+    // Simulates asynchronous background OS/drive writeback of 1 pending write
+    // (can flush out of order when `reorderBps > 0`!).
+    export inout func backgroundFlushStep(inout rng: SimRng): bool {
+        if this.metricsVal.pendingJournalLen == 0 { return false }
+        let chosen: usize = this.journal.len()
+        let seenPending: u64 = 0
+        const allowReorder = this.profile.reorderBps > 0 && rng.chance(this.profile.reorderBps)
+        for i in 0..this.journal.len() {
+            const e = this.journal.asSlice()[i]
+            if e.flushed { continue }
+            if !allowReorder {
+                chosen = i
+                break
+            }
+            // Reservoir sample uniformly across all pending journal entries:
+            seenPending += 1
+            if rng.range(seenPending) == 0 { chosen = i }
+        }
+        if chosen >= this.journal.len() { return false }
+
+        const entry = this.journal.asSlice()[chosen]
+        this.journal.atMut(chosen).flushed = true
+        this.metricsVal.pendingJournalLen -= 1
+        this.metricsVal.backgroundFlushes += 1
+
+        let dstSector = entry.sector
+        if this.sectorCount > 1 && this.profile.misdirectedWriteBps > 0 && rng.chance(this.profile.misdirectedWriteBps) {
+            const shift = (1 + rng.range((this.sectorCount - 1).toU64())).toUsize()
+            dstSector = (entry.sector + shift) % this.sectorCount
+            this.metricsVal.misdirectedWrites += 1
+        }
+        this.applyEntryDurable(entry, dstSector)
+
+        if this.metricsVal.pendingJournalLen == 0 {
+            this.journal.clear()
+            this.journalData.clear()
+        }
+        return true
+    }
+
+    // Full fsync barrier: flushes all uncommitted journal entries in exact
+    // submission order so durable == volatileBuf.
+    export inout func fsync() {
+        const jSlice = this.journal.asSlice()
+        for i in 0..jSlice.len {
+            const entry = jSlice[i]
+            if entry.flushed { continue }
+            this.applyEntryDurable(entry, entry.sector)
+        }
+        this.journal.clear()
+        this.journalData.clear()
+        this.metricsVal.pendingJournalLen = 0
+        this.metricsVal.fsyncs += 1
+    }
+
+    // Range-scoped fdatasync barrier (commits only entries targeting `[start, start+count)`):
+    // leaves other dirty sectors uncommitted to catch missing-fsync bugs!
+    export inout func fsyncRange(startSector: usize, count: usize): SimErr {
+        if startSector > this.sectorCount || count > this.sectorCount - startSector {
             return SimErr.OutOfBounds
         }
-        const base = sector * SECTOR_BYTES
-        for i in 0..SECTOR_BYTES {
-            const _ = this.pending.set(base + i, data[i])
+        const endSector = startSector + count
+        for i in 0..this.journal.len() {
+            const entry = this.journal.asSlice()[i]
+            if entry.flushed { continue }
+            if entry.sector >= startSector && entry.sector < endSector {
+                this.journal.atMut(i).flushed = true
+                this.metricsVal.pendingJournalLen -= 1
+                this.applyEntryDurable(entry, entry.sector)
+            }
         }
-        const _ = this.dirty.set(sector, true)
-        this.writesVal += 1
+        if this.metricsVal.pendingJournalLen == 0 {
+            this.journal.clear()
+            this.journalData.clear()
+        }
+        this.metricsVal.fsyncs += 1
         return SimErr.None
     }
 
-    export inout func fsync() {
-        for s in 0..this.sectorCount {
-            const isDirty = this.dirty.get(s) ?? false
-            if !isDirty {
-                continue
-            }
-            const base = s * SECTOR_BYTES
-            for i in 0..SECTOR_BYTES {
-                const b = this.pending.get(base + i) ?? 0
-                const _ = this.durable.set(base + i, b)
-            }
-            const _ = this.dirty.set(s, false)
-        }
-        this.fsyncsVal += 1
-    }
-
-    // Simulates sudden power loss: dirty sectors may be dropped (reverting to
-    // durable), torn at a 512-byte atomic subsector boundary (prefix from
-    // pending, suffix from durable), or flushed to durable.
-    export inout func simulatePowerLoss(inout rng: SimRng): CrashDiskStats {
+    // Sudden power loss simulation with REAL journal reordering, drop,
+    // contiguous/non-contiguous subsector tearing, and misdirected writes!
+    export inout func simulatePowerLoss(inout rng: SimRng): CrashDiskStats uses { Alloc.Heap } {
+        let reorderedEntries: u64 = 0
         let droppedDirty: u64 = 0
         let tornNow: u64 = 0
+        let misdirectedNow: u64 = 0
         let persistedDirty: u64 = 0
 
-        for s in 0..this.sectorCount {
-            const isDirty = this.dirty.get(s) ?? false
-            if !isDirty {
-                continue
+        // 1) Collect pending journal indices and apply probabilistic reordering:
+        let order = List<usize>.withCapacity(this.metricsVal.pendingJournalLen)
+        for i in 0..this.journal.len() {
+            if !(this.journal.asSlice()[i].flushed) {
+                order.push(i)
             }
-            const base = s * SECTOR_BYTES
-            if rng.chance(this.profile.dropDirtyBps) {
-                // Revert pending to durable.
-                for i in 0..SECTOR_BYTES {
-                    const b = this.durable.get(base + i) ?? 0
-                    const _ = this.pending.set(base + i, b)
+        }
+        const n = order.len()
+        if n > 1 && this.profile.reorderBps > 0 {
+            for i in 0..(n - 1) {
+                if rng.chance(this.profile.reorderBps) {
+                    const j = i + 1 + rng.range((n - 1 - i).toU64()).toUsize()
+                    const a = order.get(i) ?? 0
+                    const b = order.get(j) ?? 0
+                    const _ = order.set(i, b)
+                    const _ = order.set(j, a)
+                    reorderedEntries += 1
                 }
-                droppedDirty += 1
-            } else if rng.chance(this.profile.tornWriteBps) {
-                // Commit 1..7 atomic 512 B subsectors, leave the rest durable.
-                const keepSub = (1 + rng.range((SUBSECTORS_PER_SECTOR - 1).toU64())).toUsize()
-                const split = keepSub * ATOMIC_SUBSECTOR
-                for i in 0..split {
-                    const b = this.pending.get(base + i) ?? 0
-                    const _ = this.durable.set(base + i, b)
-                }
-                for i in split..SECTOR_BYTES {
-                    const b = this.durable.get(base + i) ?? 0
-                    const _ = this.pending.set(base + i, b)
-                }
-                tornNow += 1
-                this.tornWritesVal += 1
-            } else {
-                // Dirty sector happened to reach non-volatile media before loss.
-                for i in 0..SECTOR_BYTES {
-                    const b = this.pending.get(base + i) ?? 0
-                    const _ = this.durable.set(base + i, b)
-                }
-                persistedDirty += 1
             }
-            const _ = this.dirty.set(s, false)
         }
 
+        // 2) Replay each uncommitted write against `durable` under crash hazards:
+        for k in 0..n {
+            const idx = order.get(k) ?? 0
+            const entry = this.journal.asSlice()[idx]
+
+            if this.profile.dropDirtyBps > 0 && rng.chance(this.profile.dropDirtyBps) {
+                droppedDirty += 1
+                continue
+            }
+
+            let dstSector = entry.sector
+            if this.sectorCount > 1 && this.profile.misdirectedWriteBps > 0 && rng.chance(this.profile.misdirectedWriteBps) {
+                const shift = (1 + rng.range((this.sectorCount - 1).toU64())).toUsize()
+                dstSector = (entry.sector + shift) % this.sectorCount
+                misdirectedNow += 1
+                this.metricsVal.misdirectedWrites += 1
+            }
+
+            if this.profile.tornWriteBps > 0 && rng.chance(this.profile.tornWriteBps) {
+                this.applyTornDurable(entry, dstSector, inout rng)
+                tornNow += 1
+                this.metricsVal.tornWrites += 1
+            } else {
+                this.applyEntryDurable(entry, dstSector)
+                persistedDirty += 1
+            }
+        }
+
+        // 3) Power restored: volatile cache is discarded and reloaded from durable media!
+        copyListToList(this.durable, 0, inout this.volatileBuf, 0, this.sectorCount * SECTOR_BYTES)
+        this.journal.clear()
+        this.journalData.clear()
+        this.metricsVal.pendingJournalLen = 0
+        this.metricsVal.powerLosses += 1
+
         return CrashDiskStats {
+            reorderedEntries,
             droppedDirty,
             tornWrites: tornNow,
+            misdirectedWrites: misdirectedNow,
             persistedDirty,
-            bitrotReads: this.bitrotReadsVal
+            bitrotReads: this.metricsVal.bitrotEvents,
+            ioErrors: this.metricsVal.ioErrors
         }
+    }
+
+    // Deterministic fingerprint of full disk state (for replay & shrinking proofs).
+    export in func stateFingerprint(): u64 {
+        let fp = SimFingerprint.new(0x4449534B5F535441)
+        fp.mixU64(this.sectorCount.toU64())
+        fp.mixU64(this.metricsVal.pendingJournalLen.toU64())
+        fp.mixBytes(this.durable.asSlice())
+        fp.mixBytes(this.volatileBuf.asSlice())
+        return fp.digest()
     }
 }
