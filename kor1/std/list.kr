@@ -1,18 +1,14 @@
 module std.list
 
 import core.intrinsics { memMove, memSet }
-import std.arena { Arena, checkedAlignUp }
-import std.alloc {
-    AllocBlock,
+import sys.pal { dealloc }
+import std.alloc.core {
     AllocErr,
     CapErr,
     MemLayout,
     IAllocator,
     HeapAlloc,
-    ArenaAlloc,
-    AnyStaticAlloc,
-    AnyFrameAlloc,
-    arenaBump,
+    RawSpan,
     checkedBytes,
     ISIZE_MAX,
     calcAmortizedCap,
@@ -20,6 +16,8 @@ import std.alloc {
     trapAllocErr,
     trapBounds
 }
+import std.alloc.bump { FixedBufAlloc }
+import std.alloc.compose { AnyAlloc, AnyFrameAlloc }
 import std.list_sort { sortList, sortListPoly, ICmp }
 import std.slice { UninitArray }
 
@@ -84,7 +82,7 @@ export struct ForeignParts<T, A: IAllocator + Trivial = HeapAlloc> {
 
 // Ownership bundle returned by `List.intoRawParts`. A value struct must be
 // Trivial (E0305), so the allocator handle is bounded to Trivial; every
-// bundled allocator (HeapAlloc, ArenaAlloc, AnyStaticAlloc, AnyFrameAlloc) is
+// bundled allocator (HeapAlloc, FixedBufAlloc, AnyAlloc, AnyFrameAlloc) is
 // a Trivial value handle.
 //
 // `RawParts` is a linear class: it owns the buffer triple exactly once, so
@@ -196,8 +194,8 @@ export class List<T, A: IAllocator = HeapAlloc> {
             return List<T, A>.newWithAlloc(alloc)
         }
         const layout = try checkedBytes(cap, sizeOf<T>(), alignOf<T>())
-        const rawPtr = alloc.allocate(layout) catch (e) => throw e
-        const p = raw { ptrCast<T>(rawPtr) }
+        const sp = alloc.allocate(layout) catch (e) => throw e
+        const p = raw { ptrCast<T>(sp.ptr) }
         return List<T, A> { ptr: p, count: 0, cap: cap, alloc: alloc }
     }
 
@@ -220,11 +218,9 @@ export class List<T, A: IAllocator = HeapAlloc> {
         return xs
     }
 
-    // Fallible allocation through the stored allocator, returning
-    // the owned block (call sites use a typed block fallback).
-    export inout func tryAllocBlock(layout: MemLayout): AllocBlock ! AllocErr uses { Alloc.Heap } {
-        const p = this.alloc.allocate(layout) catch (e) => throw e
-        return AllocBlock { ptr: p, layout: layout }
+    // Fallible allocation through the stored allocator.
+    export inout func tryAllocSpan(layout: MemLayout): RawSpan ! AllocErr uses { Alloc.Heap } {
+        return this.alloc.allocate(layout) catch (e) => throw e
     }
 
     // Fallible capacity initialization on a fresh list (statement
@@ -235,8 +231,8 @@ export class List<T, A: IAllocator = HeapAlloc> {
             return
         }
         const layout = try checkedBytes(cap, sizeOf<T>(), alignOf<T>())
-        const rawPtr = this.alloc.allocate(layout) catch (e) => throw e
-        this.ptr = raw { ptrCast<T>(rawPtr) }
+        const sp = this.alloc.allocate(layout) catch (e) => throw e
+        this.ptr = raw { ptrCast<T>(sp.ptr) }
         this.cap = cap
         this.count = 0
     }
@@ -325,8 +321,8 @@ export class List<T, A: IAllocator = HeapAlloc> {
             return
         }
         const newLayout = try checkedBytes(newCap, sizeOf<T>(), alignOf<T>())
-        const np = this.alloc.reallocate(raw { ptrCast<u8>(this.ptr) }, this.layoutOf(this.cap), newLayout) catch (e) => throw e
-        this.ptr = raw { ptrCast<T>(np) }
+        const sp = this.alloc.grow(raw { ptrCast<u8>(this.ptr) }, this.layoutOf(this.cap), newLayout) catch (e) => throw e
+        this.ptr = raw { ptrCast<T>(sp.ptr) }
         this.cap = newCap
     }
 
@@ -437,8 +433,8 @@ export class List<T, A: IAllocator = HeapAlloc> {
             return
         }
         const newLayout = try checkedBytes(this.count, sizeOf<T>(), alignOf<T>())
-        const np = this.alloc.reallocate(raw { ptrCast<u8>(this.ptr) }, this.layoutOf(this.cap), newLayout) catch (e) => throw e
-        this.ptr = raw { ptrCast<T>(np) }
+        const sp = this.alloc.shrink(raw { ptrCast<u8>(this.ptr) }, this.layoutOf(this.cap), newLayout) catch (e) => throw e
+        this.ptr = raw { ptrCast<T>(sp.ptr) }
         this.cap = this.count
     }
 
@@ -455,8 +451,8 @@ export class List<T, A: IAllocator = HeapAlloc> {
             return
         }
         const newLayout = try checkedBytes(target, sizeOf<T>(), alignOf<T>())
-        const np = this.alloc.reallocate(raw { ptrCast<u8>(this.ptr) }, this.layoutOf(this.cap), newLayout) catch (e) => throw e
-        this.ptr = raw { ptrCast<T>(np) }
+        const sp = this.alloc.shrink(raw { ptrCast<u8>(this.ptr) }, this.layoutOf(this.cap), newLayout) catch (e) => throw e
+        this.ptr = raw { ptrCast<T>(sp.ptr) }
         this.cap = target
     }
 
@@ -621,7 +617,7 @@ export class List<T, A: IAllocator = HeapAlloc> {
             trapAllocErr(AllocErr.CapacityOverflow)
         }
         const layout = MemLayout.checkedBytes(n, sizeOf<T>(), alignOf<T>()) catch (e) => trapAllocErr(e)
-        const block = this.tryAllocBlock(layout) catch (e) => AllocBlock { ptr: raw { ptrNull<u8>() }, layout: layout }
+        const block = this.tryAllocSpan(layout) catch (e) => RawSpan { ptr: raw { ptrNull<u8>() }, usableBytes: 0 }
         if raw { ptrIsNull(block.ptr) } {
             trapAllocErr(AllocErr.OutOfMemory)
         }
@@ -1046,8 +1042,8 @@ export type InitSlice<T> = UninitSlice<T>
 // ArenaList 32 B (8 B state pointer), AnyList/AnyFrameList 40 B
 // (16 B fat handle).
 export type HeapList<T> = List<T, HeapAlloc>
-export type ArenaList<T> = List<T, ArenaAlloc>
-export type AnyList<T> = List<T, AnyStaticAlloc>
+export type ArenaList<T> = List<T, FixedBufAlloc>
+export type AnyList<T> = List<T, AnyAlloc>
 export type AnyFrameList<T> = List<T, AnyFrameAlloc>
 
 // Free-function spare append with the POD gate asserted at the
@@ -1078,22 +1074,8 @@ export func extendSpareUninit<T: Movable + Droppable>(inout xs: List<T>, n: usiz
     return xs.extendSpareUninit(n, writer)
 }
 
-export func withArenaAlloc<R>(inout arena: Arena, op: fn(ArenaAlloc): R): R {
-    const alloc = ArenaAlloc.from(inout arena)
-    return op(alloc)
-}
-
-// Sprint 78: method-form callback-scoped arena allocator handle (W7-2-19).
-// Lives in std.list because this module already imports both Arena and
-// ArenaAlloc (std.arena cannot import std.alloc without a cycle).
-extend Arena {
-    export inout func withAlloc<R>(op: fn(ArenaAlloc): R): R {
-        return withArenaAlloc(inout this, op)
-    }
-}
-
-export func withArenaList<T, R>(inout arena: Arena, cap: usize, op: fn(List<T, ArenaAlloc>): R): R uses { Alloc.Heap, Alloc.Frame } {
-    const xs = List<T, ArenaAlloc>.withCapacityUsing(cap, ArenaAlloc.from(inout arena))
+export func withFixedBufList<T, R>(inout alloc: FixedBufAlloc, cap: usize, op: fn(List<T, FixedBufAlloc>): R): R uses { Alloc.Heap, Alloc.Frame } {
+    const xs = List<T, FixedBufAlloc>.withCapacityUsing(cap, alloc)
     return op(xs)
 }
 
@@ -1158,60 +1140,24 @@ export class UnmanagedList<T> {
     private ptr: T*
     private count: usize
     private cap: usize
-    private alloc: ArenaAlloc
+    private alloc: FixedBufAlloc
 
     static func sentinel(): T* => raw { ptrFromAddr<T>(alignOf<T>()) }
 
     func layoutOf(cap: usize): MemLayout => MemLayout.checkedBytes(cap, sizeOf<T>(), alignOf<T>()) catch (e) => trapAllocErr(e)
 
-    export static func new(): UnmanagedList<T> {
-        return UnmanagedList<T> { ptr: UnmanagedList<T>.sentinel(), count: 0, cap: 0 }
-    }
-
-    export static func tryWithCapacityIn(cap: usize, alloc: ArenaAlloc): UnmanagedList<T> ! AllocErr uses { Alloc.Frame } {
+    export static func tryWithCapacityIn(cap: usize, inout alloc: FixedBufAlloc): UnmanagedList<T> ! AllocErr uses { Alloc.Frame } {
         if cap == 0 {
-            return UnmanagedList<T> { ptr: UnmanagedList<T>.sentinel(), count: 0, cap: 0, alloc: ArenaAlloc { state: alloc.state } }
+            return UnmanagedList<T> { ptr: UnmanagedList<T>.sentinel(), count: 0, cap: 0, alloc: alloc }
         }
         const layout = try checkedBytes(cap, sizeOf<T>(), alignOf<T>())
-        const rawPtr = try arenaBump(alloc.state, layout)
-        const p = raw { ptrCast<T>(rawPtr) }
-        return UnmanagedList<T> { ptr: p, count: 0, cap: cap, alloc: ArenaAlloc { state: alloc.state } }
+        const sp = try alloc.allocate(layout)
+        const p = raw { ptrCast<T>(sp.ptr) }
+        return UnmanagedList<T> { ptr: p, count: 0, cap: cap, alloc: alloc }
     }
 
-    export static func withCapacityIn(cap: usize, alloc: ArenaAlloc): UnmanagedList<T> uses { Alloc.Frame } {
-        if cap == 0 {
-            return UnmanagedList<T> { ptr: UnmanagedList<T>.sentinel(), count: 0, cap: 0, alloc: ArenaAlloc { state: alloc.state } }
-        }
-        if sizeOf<T>() > 0 && cap > ISIZE_MAX / sizeOf<T>() {
-            trapAllocErr(AllocErr.CapacityOverflow)
-        }
-        if raw { ptrIsNull(alloc.state) } {
-            trapAllocErr(AllocErr.OutOfMemory)
-        }
-        const stCap: usize = raw { ptrRead(ptrCast<usize>(ptrAdd(alloc.state, 8))) }
-        const stUsed: usize = raw { ptrRead(ptrCast<usize>(ptrAdd(alloc.state, 16))) }
-        const alignedOpt = checkedAlignUp(stUsed, alignOf<T>())
-        if alignedOpt == none {
-            trapAllocErr(AllocErr.OutOfMemory)
-        }
-        let aligned: usize = 0
-        if const av = alignedOpt {
-            aligned = av
-        }
-        const byteSize: usize = cap * sizeOf<T>()
-        if aligned > stCap || byteSize > stCap - aligned {
-            trapAllocErr(AllocErr.OutOfMemory)
-        }
-        const stNewUsed: usize = aligned + byteSize
-        raw { ptrWrite(ptrCast<usize>(ptrAdd(alloc.state, 16)), stNewUsed) }
-        const stPeak: usize = raw { ptrRead(ptrCast<usize>(ptrAdd(alloc.state, 24))) }
-        if stNewUsed > stPeak {
-            raw { ptrWrite(ptrCast<usize>(ptrAdd(alloc.state, 24)), stNewUsed) }
-        }
-        const stBase: u8* = raw { ptrRead(ptrCast<u8*>(alloc.state)) }
-        const rawPtr = raw { ptrAdd(stBase, aligned) }
-        const p = raw { ptrCast<T>(rawPtr) }
-        return UnmanagedList<T> { ptr: p, count: 0, cap: cap, alloc: ArenaAlloc { state: alloc.state } }
+    export static func withCapacityIn(cap: usize, inout alloc: FixedBufAlloc): UnmanagedList<T> uses { Alloc.Frame } {
+        return UnmanagedList<T>.tryWithCapacityIn(cap, inout alloc) catch (e) => trapAllocErr(e)
     }
 
     @inline(.always)
@@ -1233,8 +1179,8 @@ export class UnmanagedList<T> {
     // `withCapacityIn` or the first `pushIn`).
     export inout func tryGrowArena(newCap: usize) ! AllocErr uses { Alloc.Frame } {
         const newLayout = try checkedBytes(newCap, sizeOf<T>(), alignOf<T>())
-        const np = try this.alloc.reallocate(raw { ptrCast<u8>(this.ptr) }, this.layoutOf(this.cap), newLayout)
-        this.ptr = raw { ptrCast<T>(np) }
+        const sp = try this.alloc.grow(raw { ptrCast<u8>(this.ptr) }, this.layoutOf(this.cap), newLayout)
+        this.ptr = raw { ptrCast<T>(sp.ptr) }
         this.cap = newCap
     }
 
@@ -1266,8 +1212,7 @@ export class UnmanagedList<T> {
     }
 
     realm ArenaPushRealm
-    export inout func pushIn(inout arena: Arena, val: T): bool uses { Alloc.Frame } {
-        this.alloc.state = arena.statePtr()
+    export inout func pushIn(inout arena: FixedBufAlloc, val: T): bool uses { Alloc.Frame } {
         if this.count == this.cap {
             if this.cap > ISIZE_MAX / 2 {
                 return false
@@ -1277,15 +1222,13 @@ export class UnmanagedList<T> {
             } else {
                 this.cap * 2
             }
-            if sizeOf<T>() > 0 && newCap > ISIZE_MAX / sizeOf<T>() {
+            const layout = checkedBytes(newCap, sizeOf<T>(), alignOf<T>()) catch (e) => {
                 return false
             }
-            const opt = arena.allocRaw(newCap * sizeOf<T>(), alignOf<T>())
-            if opt == none {
+            const sp = arena.allocate(layout) catch (e) => {
                 return false
             }
-            const rawP = opt.unwrap()
-            const newPtr = raw { ptrCast<T>(rawP) }
+            const newPtr = raw { ptrCast<T>(sp.ptr) }
             if this.count > 0 {
                 raw {
                     memMove(ptrCast<u8>(newPtr), raw { ptrCast<u8>(this.ptr) }, this.count * sizeOf<T>())
@@ -1336,7 +1279,7 @@ export class PolyList<T> {
     }
 
     realm ArenaPushRealm
-    export inout func pushIn(inout arena: Arena, move item: T): bool uses { Alloc.Frame } {
+    export inout func pushIn(inout arena: FixedBufAlloc, move item: T): bool uses { Alloc.Frame } {
         if this.count == this.cap {
             if this.cap > ISIZE_MAX / 2 {
                 return false
@@ -1346,23 +1289,21 @@ export class PolyList<T> {
             } else {
                 this.cap * 2
             }
-            if sizeOf<T>() > 0 && newCap > ISIZE_MAX / sizeOf<T>() {
+            const layout = checkedBytes(newCap, sizeOf<T>(), alignOf<T>()) catch (e) => {
                 return false
             }
-            const opt = arena.allocRaw(newCap * sizeOf<T>(), alignOf<T>())
-            if opt == none {
+            const sp = arena.allocate(layout) catch (e) => {
                 return false
             }
-            const rawP = opt.unwrap()
-            const newPtr = raw { ptrCast<T>(rawP) }
+            const newPtr = raw { ptrCast<T>(sp.ptr) }
             if this.count > 0 {
                 raw {
                     memMove(ptrCast<u8>(newPtr), raw { ptrCast<u8>(this.ptr) }, this.count * sizeOf<T>())
                 }
             }
             if this.heapBacked && this.cap > 0 {
-                let heap = HeapAlloc {}
-                heap.deallocate(raw { ptrCast<u8>(this.ptr) }, MemLayout.checkedBytes(this.cap, sizeOf<T>(), alignOf<T>()) catch (e) => trapAllocErr(e))
+                const oldL = MemLayout.checkedBytes(this.cap, sizeOf<T>(), alignOf<T>()) catch (e) => trapAllocErr(e)
+                dealloc(raw { ptrCast<u8>(this.ptr) }, oldL.size(), oldL.align())
             }
             this.ptr = newPtr
             this.cap = newCap
@@ -1395,7 +1336,8 @@ export class PolyList<T> {
                 }
             }
             if this.heapBacked && this.cap > 0 {
-                heap.deallocate(raw { ptrCast<u8>(this.ptr) }, MemLayout.checkedBytes(this.cap, sizeOf<T>(), alignOf<T>()) catch (e) => trapAllocErr(e))
+                const oldL = MemLayout.checkedBytes(this.cap, sizeOf<T>(), alignOf<T>()) catch (e) => trapAllocErr(e)
+                dealloc(raw { ptrCast<u8>(this.ptr) }, oldL.size(), oldL.align())
             }
             this.ptr = newPtr
             this.cap = newCap
@@ -1477,8 +1419,8 @@ export class RawBuffer<T, A: IAllocator = HeapAlloc> {
             return
         }
         const newLayout = try checkedBytes(newCap, sizeOf<T>(), alignOf<T>())
-        const np = this.alloc.reallocate(raw { ptrCast<u8>(this.ptr) }, this.layoutOf(this.cap), newLayout) catch (e) => throw e
-        this.ptr = raw { ptrCast<T>(np) }
+        const sp = this.alloc.grow(raw { ptrCast<u8>(this.ptr) }, this.layoutOf(this.cap), newLayout) catch (e) => throw e
+        this.ptr = raw { ptrCast<T>(sp.ptr) }
         this.cap = newCap
     }
 

@@ -1,6 +1,7 @@
 module std.string
 
-import std.alloc { AllocErr, HeapAlloc, ISIZE_MAX, MemLayout, trapAllocErr }
+import std.alloc.core { AllocErr, HeapAlloc, ISIZE_MAX, MemLayout, trapAllocErr }
+import sys.pal { dealloc, realloc }
 import core.intrinsics { memCopy }
 import core.text { IStringSink as CoreStringSink, StrErr, encodeUtf8, isCharBoundary }
 import std.str { Str, strEq }
@@ -15,15 +16,22 @@ func ptrToAddr(p: u8*): usize {
 
 func tryAllocAddr(layout: MemLayout): usize ! AllocErr uses { Alloc.Heap } {
     let ha = HeapAlloc {}
-    const p: u8* = try ha.allocate(layout)
-    return ptrToAddr(p)
+    const sp = try ha.allocate(layout)
+    return sp.ptr.addr()
 }
 
 func tryReallocAddr(ptrAddr: usize, oldLayout: MemLayout, newLayout: MemLayout): usize ! AllocErr uses { Alloc.Heap } {
-    let ha = HeapAlloc {}
     const p: u8* = raw { ptrFromAddr<u8>(ptrAddr) }
-    const np: u8* = try ha.reallocate(p, oldLayout, newLayout)
-    return ptrToAddr(np)
+    if newLayout.isZeroSized() {
+        return raw { ptrFromAddr<u8>(newLayout.align()) }.addr()
+    }
+    if oldLayout.isZeroSized() {
+        return try tryAllocAddr(newLayout)
+    }
+    if const np = realloc(p, oldLayout.size(), newLayout.size(), newLayout.align()) {
+        return np.addr()
+    }
+    throw AllocErr.OutOfMemory
 }
 
 // Owning UTF-8 string with a 24-byte small-string-inline layout (RFC-0001):
@@ -218,8 +226,7 @@ export class String: CoreStringSink {
                 this.repr.inlineBuf[i] = b
             }
             const layout = MemLayout.checked(this.cap.toUsize(), PTR_ALIGN) catch (e) => trapAllocErr(e)
-            let ha = HeapAlloc {}
-            ha.deallocate(hp, layout)
+            dealloc(hp, layout.size(), layout.align())
             this.cap = SSO_CAP
             return
         }

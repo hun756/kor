@@ -2,13 +2,14 @@ module std.arena.slab
 
 import core.atomic { Atomic }
 import core.intrinsics { memMove, memSet, trap }
-import std.alloc {
+import std.alloc.core {
     AllocErr,
     AllocPureRealm,
     FrameAllocRealm,
     HeapAlloc,
     IAllocator,
     MemLayout,
+    RawSpan,
     trapAllocErr
 }
 import std.arena.core {
@@ -139,8 +140,7 @@ export class SlabArena<A: IAllocator = HeapAlloc> {
         this.curLastSize = h.lastSize
     }
 
-    // TODO(kor1-E0276): uses this.upstream.allocate
-    inout func acquireChunk(minUsableBytes: usize, reqAlign: usize, oversized: bool): ChunkHeader* ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
+    inout func acquireChunk(minUsableBytes: usize, reqAlign: usize, oversized: bool): ChunkHeader* ! AllocErr uses this.upstream.allocate {
         const hdrOffset = try chunkDataOffset(reqAlign)
         if minUsableBytes > (0x7FFFFFFFFFFFFFFF - hdrOffset) {
             throw AllocErr.CapacityOverflow
@@ -199,8 +199,9 @@ export class SlabArena<A: IAllocator = HeapAlloc> {
             }
         }
         const slabLayout = try MemLayout.checked(targetTotal, slabAlign)
-        const p: u8* = this.upstream.allocate(slabLayout) catch (e) => throw e
-        const hdr = raw { ptrCast<ChunkHeader>(p) }
+        const span = this.upstream.allocate(slabLayout) catch (e) => throw e
+        const p: u8* = span.ptr
+        const hdr = raw { p.cast<ChunkHeader>() }
 
         if !oversized {
             const doubled = if this.nextChunkSize >= this.cfg.maxChunkBytes / 2 {
@@ -267,9 +268,7 @@ export class SlabArena<A: IAllocator = HeapAlloc> {
         }
     }
 
-    // Hot path: ZERO `ptrRead<ChunkHeader>` / `ptrWrite<ChunkHeader>` for normal bumps.
-    // TODO(kor1-E0276): uses this.upstream.allocate
-    export inout func allocate(layout: MemLayout): u8* ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
+    export inout func allocate(layout: MemLayout): u8* ! AllocErr uses this.upstream.allocate {
         if layout.isZeroSized() {
             return layout.danglingPtr()
         }
@@ -328,8 +327,7 @@ export class SlabArena<A: IAllocator = HeapAlloc> {
         return p
     }
 
-    // TODO(kor1-E0276): uses this.upstream.allocate
-    export inout func allocateZeroed(layout: MemLayout): u8* ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
+    export inout func allocateZeroed(layout: MemLayout): u8* ! AllocErr uses this.upstream.allocate {
         const p = try this.allocate(layout)
         if !layout.isZeroSized() {
             raw { memSet(p, 0, layout.size()) }
@@ -363,8 +361,7 @@ export class SlabArena<A: IAllocator = HeapAlloc> {
         return true
     }
 
-    // TODO(kor1-E0276): uses this.upstream.allocate
-    export inout func reallocate(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): u8* ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
+    export inout func reallocate(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): u8* ! AllocErr uses this.upstream.allocate {
         if newLayout.isZeroSized() {
             const _ = this.tryResizeInPlace(ptr, oldLayout, newLayout)
             return newLayout.danglingPtr()
@@ -388,10 +385,7 @@ export class SlabArena<A: IAllocator = HeapAlloc> {
     export pure func deallocate(ptr: u8*, layout: MemLayout) {
     }
 
-    // Typed constructors: POD pays 0 DropNode bytes; `allocWithDrop` registers LIFO teardown.
-    // TODO(kor1-E0276): uses this.upstream.allocate
-    // TODO(kor1-E0276): uses this.upstream.allocate
-    export inout func allocVal<T>(move val: T): T* ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
+    export inout func allocVal<T>(move val: T): T* ! AllocErr uses this.upstream.allocate {
         const l = try MemLayout.checkedBytes(1, sizeOf<T>(), alignOf<T>())
         const p = try this.allocate(l)
         const tp = raw { ptrCast<T>(p) }
@@ -399,11 +393,10 @@ export class SlabArena<A: IAllocator = HeapAlloc> {
         return tp
     }
 
-    // TODO(kor1-E0276): uses this.upstream.allocate
     export inout func allocWithDrop<T>(
         move val: T,
         dropFn: fn(u8*): void
-    ): T* ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
+    ): T* ! AllocErr uses this.upstream.allocate {
         const objLay = try MemLayout.checkedBytes(1, sizeOf<T>(), alignOf<T>())
         const nodeLay = try MemLayout.checkedBytes(1, sizeOf<DropNode>(), alignOf<DropNode>())
         const objRaw = try this.allocate(objLay)
@@ -423,8 +416,7 @@ export class SlabArena<A: IAllocator = HeapAlloc> {
         return objPtr
     }
 
-    // TODO(kor1-E0276): uses this.upstream.allocate
-    export inout func allocCopyBytes(src: u8[]): u8[] ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
+    export inout func allocCopyBytes(src: u8[]): u8[] ! AllocErr uses this.upstream.allocate {
         const lay = try MemLayout.checkedBytes(src.len, 1, 1)
         const p = try this.allocate(lay)
         if src.len > 0 {
