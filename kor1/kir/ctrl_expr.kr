@@ -42,6 +42,7 @@ import kir.ctx_types {
     f64Bits,
     f64Of,
     fieldCountOf,
+    fieldIndexByName,
     fieldTypeAt,
     findTypeItem,
     i32Of,
@@ -1552,6 +1553,52 @@ export func lowerExprNodeImpl(
             return badE()
         }
         let lbase = lowerExprNodeImpl(inout m, inout c, inout interner, lbaseId, want, true, mv, hook)
+        // Compile-time string field projection: `obj.("field")` or `obj.(META_STR_CONST)`.
+        const lNode = mv.nodes[lensId.toUsize()]
+        let dynSym: u32 = 0
+        if lNode.kind == NodeKind.LiteralExpr && lNode.firstTok < mv.toks.len {
+            const ltk = mv.toks[lNode.firstTok]
+            if ltk.kind == TokKind.StringLit && ltk.len >= 2 {
+                dynSym = interner.intern(mv.src[(ltk.start + 1)..(ltk.start + ltk.len.toUsize() - 1)])
+            }
+        } else if lNode.kind == NodeKind.IdentExpr && lNode.firstTok < mv.toks.len {
+            const itk = mv.toks[lNode.firstTok]
+            const mi = metaFind(c, itk.sym)
+            if mi != NO_SLOT && metaKindAt(c, mi) == 1 {
+                const h = metaLoAt(c, mi).toUsize()
+                const starts = c.module.metaStrStart
+                const lens = c.module.metaStrLen
+                const text = c.module.metaText
+                if h < starts.len && h < lens.len {
+                    const sAt = starts[h]
+                    const sLen = lens[h]
+                    if sAt + sLen <= text.len {
+                        dynSym = interner.intern(text[sAt..(sAt + sLen)])
+                    }
+                }
+            }
+        }
+        if dynSym != 0 {
+            let dPtr = if lbase.ptr != NO_VAL { lbase.ptr } else { lbase.v }
+            let dMut = lbase.placeMut
+            let dAgg = if lbase.ty != NO_TY && typeTagOf(m, lbase.ty) == KTY_PTR {
+                pointeeOf(m, lbase.ty)
+            } else {
+                lbase.ty
+            }
+            const dIdx = fieldIndexByName(m, c, dAgg, dynSym)
+            if dIdx == NO_SLOT {
+                return badE()
+            }
+            const dSema = semaFieldTyOf(m, inout c, dAgg, dIdx)
+            const dTy = semaFieldTypeAt(m, c, dAgg, dIdx)
+            const dFp = fieldPtr(inout m, inout c, dPtr, dIdx, dMut)
+            if isAggregateKir(m, dTy) || typeTagOf(m, dTy) == KTY_ARRAY {
+                return placeEId(dTy, dFp, dFp, dTy, dMut, dSema)
+            }
+            const dLoaded = memLoad(inout m, inout c, dFp, dTy)
+            return placeEId(dTy, dLoaded, dFp, dTy, dMut, dSema)
+        }
         let chainTy = lensChainTyOfNode(inout m, inout c, inout interner, lensId, mv)
         if chainTy == TY_NONE || c.types.pool.lensChainLen(chainTy) == 0 {
             return valE(want, zeroOf(inout m, inout c, want))
