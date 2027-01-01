@@ -718,15 +718,12 @@ pub(crate) fn lower_module<M: Module>(
         .params
         .push(cranelift_codegen::ir::AbiParam::new(pointer_type));
     err_alloc_sig
-        .params
-        .push(cranelift_codegen::ir::AbiParam::new(pointer_type));
-    err_alloc_sig
         .returns
         .push(cranelift_codegen::ir::AbiParam::new(pointer_type));
     let err_alloc_extern = if result_err_needs_heap(omega) {
         Some(runtime_helper_import(
             module,
-            "kor_rt_alloc",
+            "malloc",
             &err_alloc_sig,
             &extern_decls,
         )?)

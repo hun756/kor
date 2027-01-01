@@ -199,7 +199,6 @@ fn default_linker_name() -> &'static str {
 
 fn legacy_shim_required(omega: &Omega) -> bool {
     runtime_helper_ops_present(omega)
-        || crate::lower::result_err_needs_heap(omega)
         || omega.externs.iter().any(|(_, function)| {
             let name = function.name.as_str();
             name.starts_with("kor_rt_")
