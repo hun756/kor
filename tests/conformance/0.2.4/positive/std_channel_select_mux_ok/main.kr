@@ -1,49 +1,58 @@
 // #expect_result(42)
 module conformance.std_channel_select_mux_ok
 
-import std.channel { BoundedChanU64, SelectCursor }
+import std.channel.core { SelectSet }
+import std.channel.spsc { spscPair }
 
-// RFC-0007 deterministic fair round-robin 3-way receive multiplexer:
-// verifies starvation-free alternation across ready channels and -1
-// when all channels are empty.
+// RFC-0007 deterministic fair round-robin 3-way receive multiplexer using
+// `SelectSet` and split `SpscTx`/`SpscRx` pairs.
 
-export func main(): i32 {
-    let a = BoundedChanU64.withPower(2)
-    let b = BoundedChanU64.withPower(2)
-    let c = BoundedChanU64.withPower(2)
+export func main(): i32 uses { Alloc.Heap, Atomic, Reclaim.Memory } {
+    let pa = spscPair<u64>(2) catch (e) => { return 91 }
+    let pb = spscPair<u64>(2) catch (e) => { return 92 }
+    let pc = spscPair<u64>(2) catch (e) => { return 93 }
 
-    try a.trySend(1) catch (e) => { return 1 }
-    try a.trySend(10) catch (e) => { return 2 }
-    try b.trySend(2) catch (e) => { return 3 }
-    try b.trySend(11) catch (e) => { return 4 }
-    try c.trySend(3) catch (e) => { return 5 }
-    try c.trySend(15) catch (e) => { return 6 }
+    let aTx = move pa.tx
+    let aRx = move pa.rx
+    let bTx = move pb.tx
+    let bRx = move pb.rx
+    let cTx = move pc.tx
+    let cRx = move pc.rx
 
-    let cursor = SelectCursor.new()
+    try aTx.trySend(1) catch (e) => { return 1 }
+    try aTx.trySend(10) catch (e) => { return 2 }
+    try bTx.trySend(2) catch (e) => { return 3 }
+    try bTx.trySend(11) catch (e) => { return 4 }
+    try cTx.trySend(3) catch (e) => { return 5 }
+    try cTx.trySend(15) catch (e) => { return 6 }
+
+    let sel = SelectSet.new(4)
     let sum: u64 = 0
     let step: usize = 0
     while step < 7 {
-        const pick = cursor.pickReady3(!a.isEmpty(), !b.isEmpty(), !c.isEmpty())
+        let mask: u64 = 0
+        if !aRx.isEmpty() { mask = mask | 1 }
+        if !bRx.isEmpty() { mask = mask | 2 }
+        if !cRx.isEmpty() { mask = mask | 4 }
+        const pickOpt = sel.pickFair(mask)
         if step < 6 {
-            const expected: i32 = (step % 3).toI32()
-            if pick != expected {
+            const expected: u8 = (step % 3).toU8()
+            if pickOpt == null || pickOpt.unwrap() != expected {
                 return 7 + step.toI32()
             }
-        } else if pick != -1 {
+            const pick = pickOpt.unwrap()
+            if pick == 0 {
+                const v = aRx.tryRecv() catch (e) => { return 40 }
+                sum += v
+            } else if pick == 1 {
+                const v = bRx.tryRecv() catch (e) => { return 41 }
+                sum += v
+            } else {
+                const v = cRx.tryRecv() catch (e) => { return 42 }
+                sum += v
+            }
+        } else if pickOpt != null {
             return 20
-        }
-        if pick == 0 {
-            if const v = a.pop() {
-                sum += v
-            }
-        } else if pick == 1 {
-            if const v = b.pop() {
-                sum += v
-            }
-        } else if pick == 2 {
-            if const v = c.pop() {
-                sum += v
-            }
         }
         step += 1
     }
