@@ -43,24 +43,75 @@ export linear class BumpScope {
         }
 }
 
+// Shared 56-byte header stored at the start of the caller-provided buffer
+// (zero heap allocation, safe to copy the 8-byte `FixedBufAlloc` handle into
+// multi-buffer collections like `SlotMap` / `FlatMap` / `FrozenMap`):
+//   slot 0: baseAddr
+//   slot 1: cap
+//   slot 2: used
+//   slot 3: peak
+//   slot 4: lastAddr
+//   slot 5: lastSize
+//   slot 6: flags = (depth << 1) | poisonOnRewind
+meta const FB_SLOT_BASE: usize = 0
+meta const FB_SLOT_CAP: usize = 1
+meta const FB_SLOT_USED: usize = 2
+meta const FB_SLOT_PEAK: usize = 3
+meta const FB_SLOT_LAST_ADDR: usize = 4
+meta const FB_SLOT_LAST_SIZE: usize = 5
+meta const FB_SLOT_FLAGS: usize = 6
+meta const FB_HDR_BYTES: usize = 56
+
 export class FixedBufAlloc : IAllocator {
-    private state: BumpState
+    private hdr: usize*
 
-    export static pure func over(inout buf: u8[], poisonOnRewind: bool): FixedBufAlloc =>
-        FixedBufAlloc {
-            state: BumpState {
-                base: raw { buf.ptr }, cap: buf.len, used: 0, peak: 0,
-                lastPtr: raw { ptrNull<u8>() }, lastSize: 0, depth: 0, poisonOnRewind: poisonOnRewind
-            }
+    func loadSlot(idx: usize): usize => raw { ptrRead<usize>(ptrAdd(this.hdr, idx)) }
+
+    inout func storeSlot(idx: usize, val: usize) {
+        raw { ptrWrite<usize>(ptrAdd(this.hdr, idx), val) }
+    }
+
+    export static pure func over(inout buf: u8[], poisonOnRewind: bool): FixedBufAlloc {
+        const rawBase: u8* = if buf.len > 0 {
+            raw { ptrAddrOf(inout buf[0]) }
+        } else {
+            raw { ptrNull<u8>() }
         }
+        const baseAddr = rawBase.addr()
+        const hdrAddr = checkedAlignUp(baseAddr, 8) ?? baseAddr
+        const hdrOff = hdrAddr - baseAddr
+        const dataOff = checkedAlignUp(hdrOff + FB_HDR_BYTES, 8) ?? buf.len
+        const usableCap = if buf.len > dataOff { buf.len - dataOff } else { 0 }
+        const h: usize* = raw { ptrFromAddr<usize>(hdrAddr) }
+        const pFlag: usize = if poisonOnRewind { 1 } else { 0 }
+        raw {
+            ptrWrite<usize>(ptrAdd(h, FB_SLOT_BASE), baseAddr + dataOff)
+            ptrWrite<usize>(ptrAdd(h, FB_SLOT_CAP), usableCap)
+            ptrWrite<usize>(ptrAdd(h, FB_SLOT_USED), 0)
+            ptrWrite<usize>(ptrAdd(h, FB_SLOT_PEAK), 0)
+            ptrWrite<usize>(ptrAdd(h, FB_SLOT_LAST_ADDR), 0)
+            ptrWrite<usize>(ptrAdd(h, FB_SLOT_LAST_SIZE), 0)
+            ptrWrite<usize>(ptrAdd(h, FB_SLOT_FLAGS), pFlag)
+        }
+        return FixedBufAlloc { hdr: h }
+    }
 
-    export pure in func usedBytes(): usize => this.state.used
-    export pure in func peakBytes(): usize => this.state.peak
-    export pure in func remainingBytes(): usize => this.state.cap - this.state.used
+    export pure in func usedBytes(): usize => this.loadSlot(FB_SLOT_USED)
+
+    export pure in func peakBytes(): usize => this.loadSlot(FB_SLOT_PEAK)
+
+    export pure in func remainingBytes(): usize => this.loadSlot(FB_SLOT_CAP) - this.loadSlot(FB_SLOT_USED)
 
     export inout func beginScope(): BumpScope {
-        this.state.depth += 1
-        return BumpScope.open(this.state, this.state.depth)
+        const flags = this.loadSlot(FB_SLOT_FLAGS)
+        const nextDepth: u32 = ((flags >> 1) + 1).toU32()
+        this.storeSlot(FB_SLOT_FLAGS, (nextDepth.toUsize() << 1) | (flags & 1))
+        return BumpScope {
+            savedUsed: this.loadSlot(FB_SLOT_USED),
+            savedLastPtrAddr: this.loadSlot(FB_SLOT_LAST_ADDR),
+            savedLastSize: this.loadSlot(FB_SLOT_LAST_SIZE),
+            savedDepth: nextDepth
+        }
     }
 
     realm FrameAllocRealm
@@ -70,47 +121,64 @@ export class FixedBufAlloc : IAllocator {
         const savedLastS = scope.savedLastSize
         const expectedDepth = scope.savedDepth
         consume(move scope)
-        if expectedDepth != this.state.depth { trapMemViolation(.OutOfOrderScope) }
-        this.state.depth -= 1
-        if this.state.poisonOnRewind && this.state.used > savedUsed {
-            raw { memSet(this.state.base.wrappingAdd(savedUsed), BUMP_POISON_BYTE, this.state.used - savedUsed) }
+        const flags = this.loadSlot(FB_SLOT_FLAGS)
+        const curDepth = (flags >> 1).toU32()
+        if expectedDepth != curDepth { trapMemViolation(.OutOfOrderScope) }
+        const curUsed = this.loadSlot(FB_SLOT_USED)
+        if (flags & 1) != 0 && curUsed > savedUsed {
+            const basePtr: u8* = raw { ptrFromAddr<u8>(this.loadSlot(FB_SLOT_BASE) + savedUsed) }
+            raw { memSet(basePtr, BUMP_POISON_BYTE, curUsed - savedUsed) }
         }
-        this.state.used = savedUsed
-        this.state.lastPtr = raw { ptrFromAddr<u8>(savedLastAddr) }
-        this.state.lastSize = savedLastS
+        const nextDepth = curDepth - 1
+        this.storeSlot(FB_SLOT_FLAGS, (nextDepth.toUsize() << 1) | (flags & 1))
+        this.storeSlot(FB_SLOT_USED, savedUsed)
+        this.storeSlot(FB_SLOT_LAST_ADDR, savedLastAddr)
+        this.storeSlot(FB_SLOT_LAST_SIZE, savedLastS)
     }
 
     export inout func commit(move scope: BumpScope) {
         const expectedDepth = scope.savedDepth
         consume(move scope)
-        if expectedDepth != this.state.depth { trapMemViolation(.OutOfOrderScope) }
-        this.state.depth -= 1
+        const flags = this.loadSlot(FB_SLOT_FLAGS)
+        const curDepth = (flags >> 1).toU32()
+        if expectedDepth != curDepth { trapMemViolation(.OutOfOrderScope) }
+        const nextDepth = curDepth - 1
+        this.storeSlot(FB_SLOT_FLAGS, (nextDepth.toUsize() << 1) | (flags & 1))
     }
 
     realm FrameAllocRealm
     export inout func reset() uses { Reclaim.Local } {
-        if this.state.depth != 0 { trapMemViolation(.OutOfOrderScope) }
-        if this.state.poisonOnRewind && this.state.used > 0 {
-            raw { memSet(this.state.base, BUMP_POISON_BYTE, this.state.used) }
+        const flags = this.loadSlot(FB_SLOT_FLAGS)
+        const curDepth = (flags >> 1).toU32()
+        if curDepth != 0 { trapMemViolation(.OutOfOrderScope) }
+        const curUsed = this.loadSlot(FB_SLOT_USED)
+        if (flags & 1) != 0 && curUsed > 0 {
+            const basePtr: u8* = raw { ptrFromAddr<u8>(this.loadSlot(FB_SLOT_BASE)) }
+            raw { memSet(basePtr, BUMP_POISON_BYTE, curUsed) }
         }
-        this.state.used = 0
-        this.state.lastPtr = raw { ptrNull<u8>() }
-        this.state.lastSize = 0
+        this.storeSlot(FB_SLOT_USED, 0)
+        this.storeSlot(FB_SLOT_LAST_ADDR, 0)
+        this.storeSlot(FB_SLOT_LAST_SIZE, 0)
     }
 
     realm FrameAllocRealm
     export inout func allocate(layout: MemLayout): RawSpan ! AllocErr uses { Alloc.Frame } {
         if layout.isZeroSized() { return RawSpan.empty(layout) }
-        const aligned = checkedAlignUp(this.state.used, layout.align()) ?? throw AllocErr.OutOfMemory
-        if aligned > this.state.cap || layout.size() > this.state.cap - aligned {
+        const curUsed = this.loadSlot(FB_SLOT_USED)
+        const curCap = this.loadSlot(FB_SLOT_CAP)
+        const curPeak = this.loadSlot(FB_SLOT_PEAK)
+        const baseAddr = this.loadSlot(FB_SLOT_BASE)
+        const aligned = checkedAlignUp(curUsed, layout.align()) ?? throw AllocErr.OutOfMemory
+        if aligned > curCap || layout.size() > curCap - aligned {
             throw AllocErr.OutOfMemory
         }
         const newUsed = aligned + layout.size()
-        const ptr = raw { this.state.base.wrappingAdd(aligned) }
-        this.state.used = newUsed
-        if newUsed > this.state.peak { this.state.peak = newUsed }
-        this.state.lastPtr = ptr
-        this.state.lastSize = layout.size()
+        const outAddr = baseAddr + aligned
+        const ptr: u8* = raw { ptrFromAddr<u8>(outAddr) }
+        this.storeSlot(FB_SLOT_USED, newUsed)
+        if newUsed > curPeak { this.storeSlot(FB_SLOT_PEAK, newUsed) }
+        this.storeSlot(FB_SLOT_LAST_ADDR, outAddr)
+        this.storeSlot(FB_SLOT_LAST_SIZE, layout.size())
         return RawSpan { ptr: ptr, usableBytes: layout.size() }
     }
 
@@ -124,20 +192,26 @@ export class FixedBufAlloc : IAllocator {
     realm FrameAllocRealm
     export inout func tryResizeInPlace(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): bool {
         if newLayout.align() > oldLayout.align() { return false }
-        const isTail = this.state.lastPtr.addr() == ptr.addr() && this.state.lastSize == oldLayout.size()
+        const lastAddr = this.loadSlot(FB_SLOT_LAST_ADDR)
+        const lastS = this.loadSlot(FB_SLOT_LAST_SIZE)
+        const curUsed = this.loadSlot(FB_SLOT_USED)
+        const curCap = this.loadSlot(FB_SLOT_CAP)
+        const curPeak = this.loadSlot(FB_SLOT_PEAK)
+        const isTail = lastAddr == ptr.addr() && lastS == oldLayout.size()
         if newLayout.size() <= oldLayout.size() {
             if isTail {
-                this.state.used -= (oldLayout.size() - newLayout.size())
-                this.state.lastSize = newLayout.size()
+                this.storeSlot(FB_SLOT_USED, curUsed - (oldLayout.size() - newLayout.size()))
+                this.storeSlot(FB_SLOT_LAST_SIZE, newLayout.size())
             }
             return true
         }
         if !isTail { return false }
         const delta = newLayout.size() - oldLayout.size()
-        if delta > this.state.cap - this.state.used { return false }
-        this.state.used += delta
-        if this.state.used > this.state.peak { this.state.peak = this.state.used }
-        this.state.lastSize = newLayout.size()
+        if delta > curCap - curUsed { return false }
+        const nextUsed = curUsed + delta
+        this.storeSlot(FB_SLOT_USED, nextUsed)
+        if nextUsed > curPeak { this.storeSlot(FB_SLOT_PEAK, nextUsed) }
+        this.storeSlot(FB_SLOT_LAST_SIZE, newLayout.size())
         return true
     }
 
@@ -179,11 +253,22 @@ export class FixedBufAlloc : IAllocator {
     realm AllocPureRealm
     export inout func deallocate(ptr: u8*, layout: MemLayout) {}
 
+    realm FrameAllocRealm
+    export inout func allocCopyBytes(src: u8[]): u8[] ! AllocErr uses { Alloc.Frame } {
+        const lay = try MemLayout.checked(src.len, 1)
+        const span = try this.allocate(lay)
+        if src.len > 0 {
+            raw { memMove(span.ptr, src.ptr, src.len) }
+        }
+        return raw { ptrSlice<u8>(span.ptr, src.len) }
+    }
+
     realm AllocPureRealm
     export pure in func owns(ptr: u8*): bool {
         const a = ptr.addr()
-        const b = this.state.base.addr()
-        return a >= b && a < b + this.state.cap
+        const b = this.loadSlot(FB_SLOT_BASE)
+        const c = this.loadSlot(FB_SLOT_CAP)
+        return a >= b && a < b + c
     }
 }
 
