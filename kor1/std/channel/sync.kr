@@ -1,0 +1,492 @@
+module std.channel.sync
+
+import core.atomic { Atomic, Ordering, atomicFence }
+import std.alloc.core {
+    AllocErr,
+    HeapAlloc,
+    IAllocator,
+    MemLayout,
+    SlabPlanner,
+    memLayoutOf
+}
+import std.channel.core { ChanErr, ChannelHotRealm }
+
+// =============================================================================
+// 1. Zero-UB Ref-Counted `linear class OneshotTx<T, A>` / `OneshotRx<T, A>`
+//    Single-slab allocation; `reply` or `cancel` is mandatory (E0303).
+// =============================================================================
+
+private meta const OS_EMPTY: usize      = 0
+private meta const OS_READY: usize      = 1
+private meta const OS_CANCELLED: usize  = 2
+private meta const OS_CONSUMED: usize   = 3
+private meta const OS_RX_DROPPED: usize = 4
+
+class OneshotCore<T, A: IAllocator> {
+    payloadPtr: T*
+    slabLayout: MemLayout
+    state: Atomic<usize>
+    refCount: Atomic<usize>
+    alloc: A
+}
+
+func releaseOneshotCore<T, A: IAllocator>(core: OneshotCore<T, A>*) uses { Atomic, Alloc.Heap, Alloc.Frame, Reclaim.Memory } {
+    const prev = raw { core.*.refCount.fetchSub(1, Ordering.AcqRel) }
+    if prev != 1 { return }
+    raw {
+        if needsDrop<T>() && sizeOf<T>() > 0 && core.*.state.load(Ordering.Relaxed) == OS_READY {
+            core.*.payloadPtr.dropInPlace()
+        }
+        const lay = core.*.slabLayout
+        let a = ptrAddrOf(inout core.*.alloc).readMove()
+        a.deallocate(core.cast<u8>(), lay)
+    }
+}
+
+export linear class OneshotTx<T, A: IAllocator = HeapAlloc> {
+    private core: OneshotCore<T, A>*
+
+    static pure func wrap(core: OneshotCore<T, A>*): OneshotTx<T, A> => OneshotTx<T, A> { core: core }
+
+    realm ChannelHotRealm
+    export in func isRxDropped(): bool uses { Atomic } =>
+        raw { this.core.*.state.load(Ordering.Acquire) == OS_RX_DROPPED }
+
+    export move func reply(move value: T) uses { Atomic, Alloc.Heap, Alloc.Frame, Reclaim.Memory } {
+        const c = this.core
+        const st = raw { c.*.state.load(Ordering.Acquire) }
+        if st != OS_RX_DROPPED {
+            if sizeOf<T>() > 0 {
+                raw { c.*.payloadPtr.writeInit(move value) }
+            }
+            const obs = raw {
+                c.*.state.compareExchange(OS_EMPTY, OS_READY, Ordering.AcqRel)
+            }
+            if obs != OS_EMPTY && needsDrop<T>() && sizeOf<T>() > 0 {
+                raw { c.*.payloadPtr.dropInPlace() }
+            }
+        }
+        releaseOneshotCore<T, A>(c)
+        consume(move this)
+    }
+
+    export move func cancel() uses { Atomic, Alloc.Heap, Alloc.Frame, Reclaim.Memory } {
+        const c = this.core
+        raw { const _ = c.*.state.compareExchange(OS_EMPTY, OS_CANCELLED, Ordering.AcqRel) }
+        releaseOneshotCore<T, A>(c)
+        consume(move this)
+    }
+}
+
+export class OneshotRx<T, A: IAllocator = HeapAlloc> {
+    private core: OneshotCore<T, A>*
+
+    static pure func wrap(core: OneshotCore<T, A>*): OneshotRx<T, A> => OneshotRx<T, A> { core: core }
+
+    realm ChannelHotRealm
+    export inout func tryTake(): T ! ChanErr uses { Atomic } {
+        const st = raw { this.core.*.state.load(Ordering.Acquire) }
+        if st == OS_EMPTY     { throw ChanErr.Empty }
+        if st == OS_CANCELLED { throw ChanErr.Disconnected }
+        if st != OS_READY     { throw ChanErr.Closed }
+
+        const obs = raw {
+            this.core.*.state.compareExchange(OS_READY, OS_CONSUMED, Ordering.AcqRel)
+        }
+        if obs != OS_READY { throw ChanErr.Closed }
+        return raw { this.core.*.payloadPtr.readMove() }
+    }
+
+    realm ChannelHotRealm
+    export inout func close() uses { Atomic } {
+        raw { const _ = this.core.*.state.compareExchange(OS_EMPTY, OS_RX_DROPPED, Ordering.AcqRel) }
+    }
+
+    destroy {
+        raw { const _ = this.core.*.state.compareExchange(OS_EMPTY, OS_RX_DROPPED, Ordering.AcqRel) }
+        releaseOneshotCore<T, A>(this.core)
+    }
+}
+
+export linear class OneshotPair<T, A: IAllocator = HeapAlloc> {
+    export tx: OneshotTx<T, A>
+    export rx: OneshotRx<T, A>
+}
+
+export func oneshotPairWith<T, A: IAllocator>(
+    inout alloc: A
+): OneshotPair<T, A> ! AllocErr uses alloc.allocate {
+    let plan = SlabPlanner.new()
+    const _ = try plan.add(memLayoutOf<OneshotCore<T, A>>())
+    const valOff = try plan.add(memLayoutOf<T>())
+    const totalLay = try plan.finish()
+    const span = alloc.allocate(totalLay) catch (e) => throw e
+
+    const valPtr: T* = if sizeOf<T>() > 0 {
+        raw { span.ptr.wrappingAdd(valOff).cast<T>() }
+    } else {
+        raw { ptrFromAddr<T>(alignOf<T>()) }
+    }
+    const corePtr: OneshotCore<T, A>* = raw { span.ptr.cast<OneshotCore<T, A>>() }
+    raw {
+        corePtr.writeInit(OneshotCore<T, A> {
+            payloadPtr: valPtr,
+            slabLayout: totalLay,
+            state: Atomic<usize>.new(OS_EMPTY),
+            refCount: Atomic<usize>.new(2),
+            alloc: move alloc
+        })
+    }
+    return OneshotPair<T, A> {
+        tx: OneshotTx<T, A>.wrap(corePtr),
+        rx: OneshotRx<T, A>.wrap(corePtr)
+    }
+}
+
+export func oneshotPair<T>(): OneshotPair<T, HeapAlloc> ! AllocErr uses { Alloc.Heap } {
+    let ha = HeapAlloc {}
+    return try oneshotPairWith<T, HeapAlloc>(inout ha)
+}
+
+// =============================================================================
+// 2. Wait-Free Triple-Buffered `WatchTx<T, A>` / `WatchRx<T, A>` (0 UB)
+//    Move-only class safe; zero-copy `T ro*` borrow on reader's private slot.
+// =============================================================================
+
+private meta const WATCH_IDX_MASK: u64  = 3
+private meta const WATCH_DIRTY_BIT: u64 = 4
+private meta const WATCH_VER_SHIFT: u64 = 3
+
+@inline(.always)
+pure func packWatch(idx: u8, dirty: bool, ver: u64): u64 =>
+    (idx.toU64() & WATCH_IDX_MASK)
+    | (if dirty { WATCH_DIRTY_BIT } else { 0 })
+    | (ver << WATCH_VER_SHIFT)
+
+class WatchCore<T, A: IAllocator> {
+    slots: T*
+    hasVal: bool[3]
+    slabLayout: MemLayout
+    sharedState: Atomic<u64>
+    refCount: Atomic<usize>
+    alloc: A
+}
+
+func releaseWatchCore<T, A: IAllocator>(core: WatchCore<T, A>*) uses { Atomic, Alloc.Heap, Alloc.Frame, Reclaim.Memory } {
+    const prev = raw { core.*.refCount.fetchSub(1, Ordering.AcqRel) }
+    if prev != 1 { return }
+    raw {
+        if needsDrop<T>() && sizeOf<T>() > 0 {
+            for i in 0..3 {
+                if core.*.hasVal[i] {
+                    core.*.slots.wrappingAdd(i).dropInPlace()
+                }
+            }
+        }
+        const lay = core.*.slabLayout
+        let a = ptrAddrOf(inout core.*.alloc).readMove()
+        a.deallocate(core.cast<u8>(), lay)
+    }
+}
+
+export class WatchTx<T, A: IAllocator = HeapAlloc> {
+    private core: WatchCore<T, A>*
+    private backIdx: u8
+    private writerVer: u64
+
+    static pure func wrap(core: WatchCore<T, A>*): WatchTx<T, A> =>
+        WatchTx<T, A> { core: core, backIdx: 0, writerVer: 1 }
+
+    realm ChannelHotRealm
+    export inout func publish(move value: T): u64 uses { Atomic } {
+        const idx = this.backIdx.toUsize()
+        raw {
+            const c = this.core
+            if sizeOf<T>() > 0 {
+                if needsDrop<T>() && c.*.hasVal[idx] {
+                    c.*.slots.wrappingAdd(idx).dropInPlace()
+                }
+                c.*.slots.wrappingAdd(idx).writeInit(move value)
+            }
+            c.*.hasVal[idx] = true
+        }
+        this.writerVer += 1
+        const nextPacked = packWatch(this.backIdx, true, this.writerVer)
+        const prev = raw { this.core.*.sharedState.swap(nextPacked, Ordering.AcqRel) }
+        this.backIdx = (prev & WATCH_IDX_MASK).toU8()
+        return this.writerVer
+    }
+
+    destroy {
+        releaseWatchCore<T, A>(this.core)
+    }
+}
+
+export class WatchRx<T, A: IAllocator = HeapAlloc> {
+    private core: WatchCore<T, A>*
+    private frontIdx: u8
+    private readerVer: u64
+
+    static pure func wrap(core: WatchCore<T, A>*): WatchRx<T, A> =>
+        WatchRx<T, A> { core: core, frontIdx: 2, readerVer: 1 }
+
+    export pure in func version(): u64 => this.readerVer
+
+    realm ChannelHotRealm
+    export in func hasUpdate(): bool uses { Atomic } =>
+        raw { (this.core.*.sharedState.load(Ordering.Acquire) & WATCH_DIRTY_BIT) != 0 }
+
+    realm ChannelHotRealm
+    export inout func acquireLatest(): bool uses { Atomic } {
+        let cur = raw { this.core.*.sharedState.load(Ordering.Acquire) }
+        while (cur & WATCH_DIRTY_BIT) != 0 {
+            const ver = cur >> WATCH_VER_SHIFT
+            const desired = packWatch(this.frontIdx, false, ver)
+            const obs = raw {
+                this.core.*.sharedState.compareExchangeWeak(cur, desired, Ordering.AcqRel)
+            }
+            if obs == cur {
+                this.frontIdx = (cur & WATCH_IDX_MASK).toU8()
+                this.readerVer = ver
+                return true
+            }
+            cur = obs
+        }
+        return false
+    }
+
+    realm ChannelHotRealm
+    export pure in func borrowLatest(): T ro* =>
+        raw { this.core.*.slots.wrappingAdd(this.frontIdx.toUsize()) }
+
+    destroy {
+        releaseWatchCore<T, A>(this.core)
+    }
+}
+
+export class WatchPair<T, A: IAllocator = HeapAlloc> {
+    export tx: WatchTx<T, A>
+    export rx: WatchRx<T, A>
+}
+
+export func watchPairWith<T, A: IAllocator>(
+    inout alloc: A,
+    move initial: T
+): WatchPair<T, A> ! AllocErr uses alloc.allocate {
+    let plan = SlabPlanner.new()
+    const _ = try plan.add(memLayoutOf<WatchCore<T, A>>())
+    const slotsOff = try plan.addBytes(3, sizeOf<T>(), alignOf<T>())
+    const totalLay = try plan.finish()
+    const span = alloc.allocate(totalLay) catch (e) => throw e
+
+    const slotsPtr: T* = if sizeOf<T>() > 0 {
+        raw { span.ptr.wrappingAdd(slotsOff).cast<T>() }
+    } else {
+        raw { ptrFromAddr<T>(alignOf<T>()) }
+    }
+    if sizeOf<T>() > 0 {
+        raw { slotsPtr.wrappingAdd(2).writeInit(move initial) }
+    }
+    const corePtr: WatchCore<T, A>* = raw { span.ptr.cast<WatchCore<T, A>>() }
+    raw {
+        corePtr.writeInit(WatchCore<T, A> {
+            slots: slotsPtr,
+            hasVal: [false, false, true],
+            slabLayout: totalLay,
+            sharedState: Atomic<u64>.new(packWatch(1, false, 1)),
+            refCount: Atomic<usize>.new(2),
+            alloc: move alloc
+        })
+    }
+    return WatchPair<T, A> {
+        tx: WatchTx<T, A>.wrap(corePtr),
+        rx: WatchRx<T, A>.wrap(corePtr)
+    }
+}
+
+export func watchPair<T>(move initial: T): WatchPair<T, HeapAlloc> ! AllocErr uses { Alloc.Heap } {
+    let ha = HeapAlloc {}
+    return try watchPairWith<T, HeapAlloc>(inout ha, move initial)
+}
+
+// =============================================================================
+// 3. Wait-Free Seqlock Broadcast (`BroadcastTx<T>` / `BroadcastRx<T>`)
+//    Optimistic torn-read-free reads with exact `Lagged(skipped)` reporting.
+//    Trivial/Copy types only (`!needsDrop<T>()`).
+// =============================================================================
+
+class BroadcastSlot<T> {
+    seq: Atomic<u64> // odd = writing, even = (gen << 1) stable
+    data: T
+}
+
+class BroadcastCore<T, A: IAllocator> {
+    slots: BroadcastSlot<T>*
+    cap: u64
+    mask: usize
+    slabLayout: MemLayout
+    publishedSeq: Atomic<u64>
+    closed: Atomic<usize>
+    refCount: Atomic<usize>
+    alloc: A
+}
+
+func releaseBroadcastCore<T, A: IAllocator>(core: BroadcastCore<T, A>*) uses { Atomic, Alloc.Heap, Alloc.Frame, Reclaim.Memory } {
+    const prev = raw { core.*.refCount.fetchSub(1, Ordering.AcqRel) }
+    if prev != 1 { return }
+    raw {
+        const lay = core.*.slabLayout
+        let a = ptrAddrOf(inout core.*.alloc).readMove()
+        a.deallocate(core.cast<u8>(), lay)
+    }
+}
+
+export enum BroadcastErrKind: u8 {
+    Empty  = 1,
+    Closed = 2,
+    Lagged = 3
+}
+
+export struct BroadcastRecvErr {
+    export kind: BroadcastErrKind
+    export skipped: u64
+}
+
+export class BroadcastTx<T, A: IAllocator = HeapAlloc> {
+    private core: BroadcastCore<T, A>*
+    private nextSeq: u64
+
+    static pure func wrap(core: BroadcastCore<T, A>*): BroadcastTx<T, A> =>
+        BroadcastTx<T, A> { core: core, nextSeq: 1 }
+
+    realm ChannelHotRealm
+    export in func subscribe(): BroadcastRx<T, A> uses { Atomic } {
+        const start = raw { this.core.*.publishedSeq.load(Ordering.Acquire) } + 1
+        raw { const _ = this.core.*.refCount.fetchAdd(1, Ordering.Relaxed) }
+        return BroadcastRx<T, A>.wrap(this.core, start)
+    }
+
+    realm ChannelHotRealm
+    export inout func close() uses { Atomic } {
+        raw { this.core.*.closed.store(1, Ordering.Release) }
+    }
+
+    realm ChannelHotRealm
+    export inout func publish(val: T): u64 uses { Atomic } {
+        const gen = this.nextSeq
+        const idx = ((gen - 1).toUsize()) & raw { this.core.*.mask }
+        raw {
+            const slot = this.core.*.slots.wrappingAdd(idx)
+            slot.*.seq.store((gen << 1) - 1, Ordering.Release)
+            ptrAddrOf(inout slot.*.data).writeInit(val)
+            slot.*.seq.store(gen << 1, Ordering.Release)
+            this.core.*.publishedSeq.store(gen, Ordering.Release)
+        }
+        this.nextSeq = gen + 1
+        return gen
+    }
+
+    destroy {
+        raw { this.core.*.closed.store(1, Ordering.Release) }
+        releaseBroadcastCore<T, A>(this.core)
+    }
+}
+
+export class BroadcastRx<T, A: IAllocator = HeapAlloc> {
+    private core: BroadcastCore<T, A>*
+    private cursor: u64
+    private lastLagVal: u64
+
+    static pure func wrap(core: BroadcastCore<T, A>*, cursor: u64): BroadcastRx<T, A> =>
+        BroadcastRx<T, A> { core: core, cursor: cursor, lastLagVal: 0 }
+
+    export pure in func lastLag(): u64 => this.lastLagVal
+
+    realm ChannelHotRealm
+    export in func cloneRx(): BroadcastRx<T, A> uses { Atomic } {
+        raw { const _ = this.core.*.refCount.fetchAdd(1, Ordering.Relaxed) }
+        return BroadcastRx<T, A>.wrap(this.core, this.cursor)
+    }
+
+    realm ChannelHotRealm
+    export inout func tryRecv(): T ! BroadcastErrKind uses { Atomic } {
+        const pub = raw { this.core.*.publishedSeq.load(Ordering.Acquire) }
+        if this.cursor > pub {
+            if raw { this.core.*.closed.load(Ordering.Acquire) != 0 } {
+                throw BroadcastErrKind.Closed
+            }
+            throw BroadcastErrKind.Empty
+        }
+
+        const cap = raw { this.core.*.cap }
+        if (pub - this.cursor) >= cap {
+            const earliest = pub - cap + 1
+            const skipped = earliest - this.cursor
+            this.cursor = earliest
+            this.lastLagVal = skipped
+            throw BroadcastErrKind.Lagged
+        }
+
+        const idx = ((this.cursor - 1).toUsize()) & raw { this.core.*.mask }
+        const s1 = raw { this.core.*.slots.wrappingAdd(idx).*.seq.load(Ordering.Acquire) }
+        if (s1 & 1) != 0 || (s1 >> 1) != this.cursor {
+            const nowPub = raw { this.core.*.publishedSeq.load(Ordering.Acquire) }
+            const earliest = if nowPub >= cap { nowPub - cap + 1 } else { 1 }
+            const skipped = if earliest > this.cursor { earliest - this.cursor } else { 1 }
+            this.cursor = if earliest > this.cursor { earliest } else { this.cursor + 1 }
+            this.lastLagVal = skipped
+            throw BroadcastErrKind.Lagged
+        }
+
+        const val = raw { this.core.*.slots.wrappingAdd(idx).*.data }
+        atomicFence(Ordering.Acquire)
+        const s2 = raw { this.core.*.slots.wrappingAdd(idx).*.seq.load(Ordering.Relaxed) }
+        if s1 != s2 {
+            const nowPub = raw { this.core.*.publishedSeq.load(Ordering.Acquire) }
+            const earliest = if nowPub >= cap { nowPub - cap + 1 } else { 1 }
+            const skipped = if earliest > this.cursor { earliest - this.cursor } else { 1 }
+            this.cursor = if earliest > this.cursor { earliest } else { this.cursor + 1 }
+            this.lastLagVal = skipped
+            throw BroadcastErrKind.Lagged
+        }
+
+        this.cursor += 1
+        return val
+    }
+
+    destroy {
+        releaseBroadcastCore<T, A>(this.core)
+    }
+}
+
+export func broadcastWith<T, A: IAllocator>(
+    inout alloc: A,
+    power: u8 in 1..=20
+): BroadcastTx<T, A> ! AllocErr uses alloc.allocate {
+    if needsDrop<T>() { throw AllocErr.InvalidLayout }
+    const cap: usize = 1.toUsize() << power.toUsize()
+    let plan = SlabPlanner.new()
+    const _ = try plan.add(memLayoutOf<BroadcastCore<T, A>>())
+    const slotsOff = try plan.addBytes(cap, sizeOf<BroadcastSlot<T>>(), alignOf<BroadcastSlot<T>>())
+    const totalLay = try plan.finish()
+    const span = alloc.allocate(totalLay) catch (e) => throw e
+
+    const slotsPtr: BroadcastSlot<T>* = raw { span.ptr.wrappingAdd(slotsOff).cast<BroadcastSlot<T>>() }
+    for i in 0..cap {
+        raw { ptrAddrOf(inout slotsPtr.wrappingAdd(i).*.seq).writeInit(Atomic<u64>.new(0)) }
+    }
+    const corePtr: BroadcastCore<T, A>* = raw { span.ptr.cast<BroadcastCore<T, A>>() }
+    raw {
+        corePtr.writeInit(BroadcastCore<T, A> {
+            slots: slotsPtr,
+            cap: cap.toU64(),
+            mask: cap - 1,
+            slabLayout: totalLay,
+            publishedSeq: Atomic<u64>.new(0),
+            closed: Atomic<usize>.new(0),
+            refCount: Atomic<usize>.new(1),
+            alloc: move alloc
+        })
+    }
+    return BroadcastTx<T, A>.wrap(corePtr)
+}

@@ -1,0 +1,361 @@
+module std.channel.mpmc
+
+import core.atomic { Atomic, Ordering }
+import std.alloc.core {
+    AllocErr,
+    HeapAlloc,
+    IAllocator,
+    MemLayout,
+    SlabPlanner,
+    memLayoutOf
+}
+import std.channel.core {
+    ChanErr,
+    ChannelHotRealm,
+    FullPolicy,
+    IReceiver,
+    ISender,
+    IWaitPolicy,
+    TrySendFail
+}
+
+// Wrap-safe 63-bit signed delta (POS_MASK leaves top bit for CLOSED_BIT).
+private meta const CLOSED_BIT: usize = 0x8000000000000000
+private meta const POS_MASK: usize   = 0x7FFFFFFFFFFFFFFF
+
+@inline(.always)
+export pure func signExtend63(diff: usize): i64 {
+    const shifted = diff << 1
+    return (shifted.toI64()) >> 1
+}
+
+class MpmcSlot<T> {
+    seq: Atomic<usize>
+    data: T
+}
+
+class MpmcCore<T, A: IAllocator> {
+    slots: MpmcSlot<T>*
+    cap: usize
+    mask: usize
+    slabLayout: MemLayout
+    enqPos: Atomic<usize>   // top bit == CLOSED_BIT
+    pad0: u64
+    pad1: u64
+    pad2: u64
+    pad3: u64
+    pad4: u64
+    pad5: u64
+    pad6: u64
+    deqPos: Atomic<usize>
+    pad7: u64
+    pad8: u64
+    pad9: u64
+    pad10: u64
+    pad11: u64
+    pad12: u64
+    pad13: u64
+    txCount: Atomic<usize>  // reaching 0 seals CLOSED_BIT
+    rxCount: Atomic<usize>  // reaching 0 signals Disconnected to producers
+    refCount: Atomic<usize> // txCount + rxCount (reaching 0 frees slab)
+    alloc: A
+}
+
+func releaseMpmcCore<T, A: IAllocator>(core: MpmcCore<T, A>*) uses { Atomic, Alloc.Heap, Alloc.Frame, Reclaim.Memory } {
+    const prev = raw { core.*.refCount.fetchSub(1, Ordering.AcqRel) }
+    if prev != 1 { return }
+    raw {
+        if needsDrop<T>() && sizeOf<T>() > 0 {
+            let pos = core.*.deqPos.load(Ordering.Relaxed)
+            const end = core.*.enqPos.load(Ordering.Relaxed) & POS_MASK
+            while pos != end {
+                const s = core.*.slots.wrappingAdd(pos & core.*.mask)
+                if s.*.seq.load(Ordering.Relaxed) == ((pos +% 1) & POS_MASK) {
+                    ptrAddrOf(inout s.*.data).dropInPlace()
+                }
+                pos = (pos +% 1) & POS_MASK
+            }
+        }
+        const lay = core.*.slabLayout
+        let a = ptrAddrOf(inout core.*.alloc).readMove()
+        a.deallocate(core.cast<u8>(), lay)
+    }
+}
+
+func mpmcTryRecvRaw<T, A: IAllocator>(core: MpmcCore<T, A>*): T ! ChanErr uses { Atomic } {
+    let pos = raw { core.*.deqPos.load(Ordering.Relaxed) }
+    while true {
+        const slot = raw { core.*.slots.wrappingAdd(pos & core.*.mask) }
+        const seq = raw { slot.*.seq.load(Ordering.Acquire) }
+        const expected = (pos +% 1) & POS_MASK
+        const diff = signExtend63(seq -% expected)
+
+        if diff == 0 {
+            const obs = raw {
+                core.*.deqPos.compareExchangeWeak(pos, expected, Ordering.Relaxed)
+            }
+            if obs == pos {
+                const val = raw { ptrAddrOf(inout slot.*.data).readMove() }
+                raw { slot.*.seq.store((pos +% core.*.cap) & POS_MASK, Ordering.Release) }
+                return move val
+            }
+            pos = obs
+        } else if diff < 0 {
+            const enq = raw { core.*.enqPos.load(Ordering.Acquire) }
+            if (enq & CLOSED_BIT) != 0 && (enq & POS_MASK) == pos {
+                throw ChanErr.Closed
+            }
+            throw ChanErr.Empty
+        } else {
+            pos = raw { core.*.deqPos.load(Ordering.Relaxed) }
+        }
+    }
+    throw ChanErr.Empty
+}
+
+export class MpmcTx<T, A: IAllocator = HeapAlloc> : ISender<T> {
+    private core: MpmcCore<T, A>*
+
+    static pure func wrap(core: MpmcCore<T, A>*): MpmcTx<T, A> => MpmcTx<T, A> { core: core }
+
+    export pure in func capacity(): usize => raw { this.core.*.cap }
+    export in func isClosed(): bool =>
+        raw { (this.core.*.enqPos.load(Ordering.Acquire) & CLOSED_BIT) != 0 }
+    export in func isDisconnected(): bool =>
+        raw { this.core.*.rxCount.load(Ordering.Acquire) == 0 }
+
+    realm ChannelHotRealm
+    export in func cloneTx(): MpmcTx<T, A> uses { Atomic } {
+        raw {
+            const _ = this.core.*.refCount.fetchAdd(1, Ordering.Relaxed)
+            const _ = this.core.*.txCount.fetchAdd(1, Ordering.Relaxed)
+        }
+        return MpmcTx<T, A>.wrap(this.core)
+    }
+
+    realm ChannelHotRealm
+    export in func close() uses { Atomic } {
+        raw { const _ = this.core.*.enqPos.fetchOr(CLOSED_BIT, Ordering.Release) }
+    }
+
+    realm ChannelHotRealm
+    export inout func trySend(move value: T): void ! ChanErr uses { Atomic } {
+        if this.isDisconnected() {
+            throw ChanErr.Disconnected
+        }
+        let pos = raw { this.core.*.enqPos.load(Ordering.Relaxed) }
+        while true {
+            if (pos & CLOSED_BIT) != 0 {
+                throw ChanErr.Closed
+            }
+            const slot = raw { this.core.*.slots.wrappingAdd(pos & this.core.*.mask) }
+            const seq = raw { slot.*.seq.load(Ordering.Acquire) }
+            const diff = signExtend63(seq -% pos)
+
+            if diff == 0 {
+                const nextPos = (pos +% 1) & POS_MASK
+                const obs = raw {
+                    this.core.*.enqPos.compareExchangeWeak(pos, nextPos, Ordering.Relaxed)
+                }
+                if obs == pos {
+                    if sizeOf<T>() > 0 {
+                        raw { ptrAddrOf(inout slot.*.data).writeInit(move value) }
+                    }
+                    raw { slot.*.seq.store(nextPos, Ordering.Release) }
+                    return
+                }
+                pos = obs
+            } else if diff < 0 {
+                throw ChanErr.Full
+            } else {
+                pos = raw { this.core.*.enqPos.load(Ordering.Relaxed) }
+            }
+        }
+    }
+
+    realm ChannelHotRealm
+    export inout func trySendWithPolicy(move value: T, policy: FullPolicy): bool ! ChanErr uses { Atomic } {
+        if policy == FullPolicy.Reject {
+            try this.trySend(move value)
+            return true
+        }
+        if policy == FullPolicy.DropNewest {
+            this.trySend(move value) catch (e) => {
+                if e != ChanErr.Full { throw e }
+                return false
+            }
+            return true
+        }
+        // DropOldest: loop until a slot is claimed; evict oldest when full.
+        if this.isDisconnected() { throw ChanErr.Disconnected }
+        let pos = raw { this.core.*.enqPos.load(Ordering.Relaxed) }
+        while true {
+            if (pos & CLOSED_BIT) != 0 { throw ChanErr.Closed }
+            const slot = raw { this.core.*.slots.wrappingAdd(pos & this.core.*.mask) }
+            const seq = raw { slot.*.seq.load(Ordering.Acquire) }
+            const diff = signExtend63(seq -% pos)
+            if diff == 0 {
+                const nextPos = (pos +% 1) & POS_MASK
+                const obs = raw {
+                    this.core.*.enqPos.compareExchangeWeak(pos, nextPos, Ordering.Relaxed)
+                }
+                if obs == pos {
+                    if sizeOf<T>() > 0 {
+                        raw { ptrAddrOf(inout slot.*.data).writeInit(move value) }
+                    }
+                    raw { slot.*.seq.store(nextPos, Ordering.Release) }
+                    return true
+                }
+                pos = obs
+            } else if diff < 0 {
+                const _ = mpmcTryRecvRaw<T, A>(this.core) catch (_e) => {
+                    return false
+                }
+                pos = raw { this.core.*.enqPos.load(Ordering.Relaxed) }
+            } else {
+                pos = raw { this.core.*.enqPos.load(Ordering.Relaxed) }
+            }
+        }
+        return true
+    }
+
+    export inout func sendWithWait<W: IWaitPolicy>(
+        move value: T,
+        inout wait: W
+    ): void ! ChanErr uses { Atomic, wait.onContention } {
+        if this.isDisconnected() {
+            throw ChanErr.Disconnected
+        }
+        let attempt: u32 = 0
+        let pos = raw { this.core.*.enqPos.load(Ordering.Relaxed) }
+        while true {
+            if (pos & CLOSED_BIT) != 0 {
+                throw ChanErr.Closed
+            }
+            const slot = raw { this.core.*.slots.wrappingAdd(pos & this.core.*.mask) }
+            const seq = raw { slot.*.seq.load(Ordering.Acquire) }
+            const diff = signExtend63(seq -% pos)
+            if diff == 0 {
+                const nextPos = (pos +% 1) & POS_MASK
+                const obs = raw {
+                    this.core.*.enqPos.compareExchangeWeak(pos, nextPos, Ordering.Relaxed)
+                }
+                if obs == pos {
+                    if sizeOf<T>() > 0 {
+                        raw { ptrAddrOf(inout slot.*.data).writeInit(move value) }
+                    }
+                    raw { slot.*.seq.store(nextPos, Ordering.Release) }
+                    return
+                }
+                pos = obs
+            } else if diff < 0 {
+                if !wait.onContention(attempt) {
+                    throw ChanErr.Full
+                }
+                attempt += 1
+                pos = raw { this.core.*.enqPos.load(Ordering.Relaxed) }
+            } else {
+                pos = raw { this.core.*.enqPos.load(Ordering.Relaxed) }
+            }
+        }
+    }
+
+    destroy {
+        const prevTx = raw { this.core.*.txCount.fetchSub(1, Ordering.AcqRel) }
+        if prevTx == 1 {
+            raw { const _ = this.core.*.enqPos.fetchOr(CLOSED_BIT, Ordering.Release) }
+        }
+        releaseMpmcCore<T, A>(this.core)
+    }
+}
+
+export class MpmcRx<T, A: IAllocator = HeapAlloc> : IReceiver<T> {
+    private core: MpmcCore<T, A>*
+
+    static pure func wrap(core: MpmcCore<T, A>*): MpmcRx<T, A> => MpmcRx<T, A> { core: core }
+
+    export pure in func capacity(): usize => raw { this.core.*.cap }
+    export in func isClosed(): bool =>
+        raw { (this.core.*.enqPos.load(Ordering.Acquire) & CLOSED_BIT) != 0 }
+
+    realm ChannelHotRealm
+    export in func cloneRx(): MpmcRx<T, A> uses { Atomic } {
+        raw {
+            const _ = this.core.*.refCount.fetchAdd(1, Ordering.Relaxed)
+            const _ = this.core.*.rxCount.fetchAdd(1, Ordering.Relaxed)
+        }
+        return MpmcRx<T, A>.wrap(this.core)
+    }
+
+    realm ChannelHotRealm
+    export inout func tryRecv(): T ! ChanErr uses { Atomic } =>
+        try mpmcTryRecvRaw<T, A>(this.core)
+
+    export inout func recvWithWait<W: IWaitPolicy>(
+        inout wait: W
+    ): T ! ChanErr uses { Atomic, wait.onContention } {
+        let attempt: u32 = 0
+        while true {
+            const val = this.tryRecv() catch (e) => {
+                if e != ChanErr.Empty || !wait.onContention(attempt) { throw e }
+                attempt += 1
+                continue
+            }
+            return move val
+        }
+        throw ChanErr.Empty
+    }
+
+    destroy {
+        raw { const _ = this.core.*.rxCount.fetchSub(1, Ordering.AcqRel) }
+        releaseMpmcCore<T, A>(this.core)
+    }
+}
+
+export class MpmcPair<T, A: IAllocator = HeapAlloc> {
+    export tx: MpmcTx<T, A>
+    export rx: MpmcRx<T, A>
+}
+
+export func mpmcPairWith<T, A: IAllocator>(
+    inout alloc: A,
+    power: u8 in 1..=20
+): MpmcPair<T, A> ! AllocErr uses alloc.allocate {
+    const cap: usize = 1.toUsize() << power.toUsize()
+    let plan = SlabPlanner.new()
+    const _ = try plan.add(memLayoutOf<MpmcCore<T, A>>())
+    const slotsOff = try plan.addBytes(cap, sizeOf<MpmcSlot<T>>(), alignOf<MpmcSlot<T>>())
+    const totalLay = try plan.finish()
+    const span = alloc.allocate(totalLay) catch (e) => throw e
+
+    const slotsPtr: MpmcSlot<T>* = raw { span.ptr.wrappingAdd(slotsOff).cast<MpmcSlot<T>>() }
+    for i in 0..cap {
+        raw { ptrAddrOf(inout slotsPtr.wrappingAdd(i).*.seq).writeInit(Atomic<usize>.new(i)) }
+    }
+    const corePtr: MpmcCore<T, A>* = raw { span.ptr.cast<MpmcCore<T, A>>() }
+    raw {
+        corePtr.writeInit(MpmcCore<T, A> {
+            slots: slotsPtr,
+            cap: cap,
+            mask: cap - 1,
+            slabLayout: totalLay,
+            enqPos: Atomic<usize>.new(0),
+            pad0: 0, pad1: 0, pad2: 0, pad3: 0, pad4: 0, pad5: 0, pad6: 0,
+            deqPos: Atomic<usize>.new(0),
+            pad7: 0, pad8: 0, pad9: 0, pad10: 0, pad11: 0, pad12: 0, pad13: 0,
+            txCount: Atomic<usize>.new(1),
+            rxCount: Atomic<usize>.new(1),
+            refCount: Atomic<usize>.new(2),
+            alloc: move alloc
+        })
+    }
+    return MpmcPair<T, A> {
+        tx: MpmcTx<T, A>.wrap(corePtr),
+        rx: MpmcRx<T, A>.wrap(corePtr)
+    }
+}
+
+export func mpmcPair<T>(power: u8 in 1..=20): MpmcPair<T, HeapAlloc> ! AllocErr uses { Alloc.Heap } {
+    let ha = HeapAlloc {}
+    return try mpmcPairWith<T, HeapAlloc>(inout ha, power)
+}
