@@ -881,9 +881,9 @@ mod tests {
 
     #[test]
     fn long_import_lists_wrap_across_lines_while_short_ones_stay_inline() {
-        let source = "import std.str { Str, strEq }\nimport kir.expr { EVal, LCtx, NO_ITEM, NO_SLOT, NO_TY, NO_VAL, allocSlotIdx, badE, bindFind, bindPush }\n";
+        let source = "import std.str { Str, cmpBytes }\nimport kir.expr { EVal, LCtx, NO_ITEM, NO_SLOT, NO_TY, NO_VAL, allocSlotIdx, badE, bindFind, bindPush }\n";
         let text = formatted(source).unwrap_or_default();
-        assert!(text.contains("import std.str { Str, strEq }\n"), "{text}");
+        assert!(text.contains("import std.str { Str, cmpBytes }\n"), "{text}");
         assert!(
             text.contains("import kir.expr {\n    EVal,\n    LCtx,\n"),
             "{text}"
