@@ -1,0 +1,771 @@
+module std.hash.blake3.core
+
+import sys.simd { Simd }
+import std.hash.blake3.types {
+    BLAKE3_BLOCK_LEN,
+    BLAKE3_CHUNK_LEN,
+    Blake3Realm,
+    Digest32,
+    SecretKey,
+    scrubBytes
+}
+
+export meta const B3_CHUNK_START: u32         = 1
+export meta const B3_CHUNK_END: u32           = 2
+export meta const B3_PARENT: u32              = 4
+export meta const B3_ROOT: u32                = 8
+export meta const B3_KEYED_HASH: u32          = 16
+export meta const B3_DERIVE_KEY_CONTEXT: u32  = 32
+export meta const B3_DERIVE_KEY_MATERIAL: u32 = 64
+
+export meta const B3_IV0: u32 = 0x6A09E667
+export meta const B3_IV1: u32 = 0xBB67AE85
+export meta const B3_IV2: u32 = 0x3C6EF372
+export meta const B3_IV3: u32 = 0xA54FF53A
+export meta const B3_IV4: u32 = 0x510E527F
+export meta const B3_IV5: u32 = 0x9B05688C
+export meta const B3_IV6: u32 = 0x1F83D9AB
+export meta const B3_IV7: u32 = 0x5BE0CD19
+
+meta const TARGET_LITTLE_ENDIAN: bool = true
+
+export struct Words8 {
+    export w0: u32
+    export w1: u32
+    export w2: u32
+    export w3: u32
+    export w4: u32
+    export w5: u32
+    export w6: u32
+    export w7: u32
+}
+
+export struct CvPair {
+    export left: Words8
+    export right: Words8
+}
+
+export struct Words16 {
+    export w0: u32
+    export w1: u32
+    export w2: u32
+    export w3: u32
+    export w4: u32
+    export w5: u32
+    export w6: u32
+    export w7: u32
+    export w8: u32
+    export w9: u32
+    export w10: u32
+    export w11: u32
+    export w12: u32
+    export w13: u32
+    export w14: u32
+    export w15: u32
+}
+
+export struct Block16 {
+    export m0: u32
+    export m1: u32
+    export m2: u32
+    export m3: u32
+    export m4: u32
+    export m5: u32
+    export m6: u32
+    export m7: u32
+    export m8: u32
+    export m9: u32
+    export m10: u32
+    export m11: u32
+    export m12: u32
+    export m13: u32
+    export m14: u32
+    export m15: u32
+}
+
+export struct Vec8 {
+    export v0: Simd<u32, 4>
+    export v1: Simd<u32, 4>
+    export v2: Simd<u32, 4>
+    export v3: Simd<u32, 4>
+    export v4: Simd<u32, 4>
+    export v5: Simd<u32, 4>
+    export v6: Simd<u32, 4>
+    export v7: Simd<u32, 4>
+}
+
+struct Block4x16 {
+    m0: Simd<u32, 4>
+    m1: Simd<u32, 4>
+    m2: Simd<u32, 4>
+    m3: Simd<u32, 4>
+    m4: Simd<u32, 4>
+    m5: Simd<u32, 4>
+    m6: Simd<u32, 4>
+    m7: Simd<u32, 4>
+    m8: Simd<u32, 4>
+    m9: Simd<u32, 4>
+    m10: Simd<u32, 4>
+    m11: Simd<u32, 4>
+    m12: Simd<u32, 4>
+    m13: Simd<u32, 4>
+    m14: Simd<u32, 4>
+    m15: Simd<u32, 4>
+}
+
+struct Quad4 {
+    a: Simd<u32, 4>
+    b: Simd<u32, 4>
+    c: Simd<u32, 4>
+    d: Simd<u32, 4>
+}
+
+@inline(.always)
+export pure func words8Zero(): Words8 =>
+    Words8 { w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0 }
+
+@inline(.always)
+export pure func b3Iv(): Words8 =>
+    Words8 {
+        w0: B3_IV0, w1: B3_IV1, w2: B3_IV2, w3: B3_IV3,
+        w4: B3_IV4, w5: B3_IV5, w6: B3_IV6, w7: B3_IV7
+    }
+
+@inline(.always)
+export pure func splatWords8(w: Words8): Vec8 =>
+    Vec8 {
+        v0: Simd<u32, 4>.splat(w.w0), v1: Simd<u32, 4>.splat(w.w1),
+        v2: Simd<u32, 4>.splat(w.w2), v3: Simd<u32, 4>.splat(w.w3),
+        v4: Simd<u32, 4>.splat(w.w4), v5: Simd<u32, 4>.splat(w.w5),
+        v6: Simd<u32, 4>.splat(w.w6), v7: Simd<u32, 4>.splat(w.w7)
+    }
+
+@inline(.always)
+export pure func extractLane(v: Vec8, lane: u32): Words8 => switch lane {
+    0 => Words8 {
+        w0: v.v0.extract(0), w1: v.v1.extract(0), w2: v.v2.extract(0), w3: v.v3.extract(0),
+        w4: v.v4.extract(0), w5: v.v5.extract(0), w6: v.v6.extract(0), w7: v.v7.extract(0)
+    }
+    1 => Words8 {
+        w0: v.v0.extract(1), w1: v.v1.extract(1), w2: v.v2.extract(1), w3: v.v3.extract(1),
+        w4: v.v4.extract(1), w5: v.v5.extract(1), w6: v.v6.extract(1), w7: v.v7.extract(1)
+    }
+    2 => Words8 {
+        w0: v.v0.extract(2), w1: v.v1.extract(2), w2: v.v2.extract(2), w3: v.v3.extract(2),
+        w4: v.v4.extract(2), w5: v.v5.extract(2), w6: v.v6.extract(2), w7: v.v7.extract(2)
+    }
+    _ => Words8 {
+        w0: v.v0.extract(3), w1: v.v1.extract(3), w2: v.v2.extract(3), w3: v.v3.extract(3),
+        w4: v.v4.extract(3), w5: v.v5.extract(3), w6: v.v6.extract(3), w7: v.v7.extract(3)
+    }
+}
+
+@inline(.always)
+export pure func loadLe32(data: u8[], at: usize): u32 =>
+    data[at].toU32()
+    | (data[at + 1].toU32() << 8)
+    | (data[at + 2].toU32() << 16)
+    | (data[at + 3].toU32() << 24)
+
+@inline(.always)
+export pure func writeLe32(inout out: u8[], at: usize, w: u32) {
+    out[at] = (w & 0xFF).toU8()
+    out[at + 1] = ((w >> 8) & 0xFF).toU8()
+    out[at + 2] = ((w >> 16) & 0xFF).toU8()
+    out[at + 3] = ((w >> 24) & 0xFF).toU8()
+}
+
+export pure func words8FromSecretKey(in key: SecretKey): Words8 {
+    let b: u8[32] = [0; 32]
+    for i in 0..32 { b[i] = key.byteAt(i) }
+    const s = b[0..32]
+    const w = Words8 {
+        w0: loadLe32(s, 0), w1: loadLe32(s, 4), w2: loadLe32(s, 8), w3: loadLe32(s, 12),
+        w4: loadLe32(s, 16), w5: loadLe32(s, 20), w6: loadLe32(s, 24), w7: loadLe32(s, 28)
+    }
+    scrubBytes(raw { ptrAddrOf(inout b[0]) }, 32)
+    return w
+}
+
+export pure func words8FromDigest(in d: Digest32): Words8 {
+    const s = d.bytes[0..32]
+    return Words8 {
+        w0: loadLe32(s, 0), w1: loadLe32(s, 4), w2: loadLe32(s, 8), w3: loadLe32(s, 12),
+        w4: loadLe32(s, 16), w5: loadLe32(s, 20), w6: loadLe32(s, 24), w7: loadLe32(s, 28)
+    }
+}
+
+export pure func digest32FromWords8(w: Words8): Digest32 {
+    let out: u8[32] = [0; 32]
+    out[0] = (w.w0 & 0xFF).toU8()
+    out[1] = ((w.w0 >> 8) & 0xFF).toU8()
+    out[2] = ((w.w0 >> 16) & 0xFF).toU8()
+    out[3] = ((w.w0 >> 24) & 0xFF).toU8()
+    out[4] = (w.w1 & 0xFF).toU8()
+    out[5] = ((w.w1 >> 8) & 0xFF).toU8()
+    out[6] = ((w.w1 >> 16) & 0xFF).toU8()
+    out[7] = ((w.w1 >> 24) & 0xFF).toU8()
+    out[8] = (w.w2 & 0xFF).toU8()
+    out[9] = ((w.w2 >> 8) & 0xFF).toU8()
+    out[10] = ((w.w2 >> 16) & 0xFF).toU8()
+    out[11] = ((w.w2 >> 24) & 0xFF).toU8()
+    out[12] = (w.w3 & 0xFF).toU8()
+    out[13] = ((w.w3 >> 8) & 0xFF).toU8()
+    out[14] = ((w.w3 >> 16) & 0xFF).toU8()
+    out[15] = ((w.w3 >> 24) & 0xFF).toU8()
+    out[16] = (w.w4 & 0xFF).toU8()
+    out[17] = ((w.w4 >> 8) & 0xFF).toU8()
+    out[18] = ((w.w4 >> 16) & 0xFF).toU8()
+    out[19] = ((w.w4 >> 24) & 0xFF).toU8()
+    out[20] = (w.w5 & 0xFF).toU8()
+    out[21] = ((w.w5 >> 8) & 0xFF).toU8()
+    out[22] = ((w.w5 >> 16) & 0xFF).toU8()
+    out[23] = ((w.w5 >> 24) & 0xFF).toU8()
+    out[24] = (w.w6 & 0xFF).toU8()
+    out[25] = ((w.w6 >> 8) & 0xFF).toU8()
+    out[26] = ((w.w6 >> 16) & 0xFF).toU8()
+    out[27] = ((w.w6 >> 24) & 0xFF).toU8()
+    out[28] = (w.w7 & 0xFF).toU8()
+    out[29] = ((w.w7 >> 8) & 0xFF).toU8()
+    out[30] = ((w.w7 >> 16) & 0xFF).toU8()
+    out[31] = ((w.w7 >> 24) & 0xFF).toU8()
+    return Digest32 { bytes: out }
+}
+
+export pure func writeWords16Le(w: Words16, inout out: u8[], at: usize) {
+    writeLe32(inout out, at, w.w0)
+    writeLe32(inout out, at + 4, w.w1)
+    writeLe32(inout out, at + 8, w.w2)
+    writeLe32(inout out, at + 12, w.w3)
+    writeLe32(inout out, at + 16, w.w4)
+    writeLe32(inout out, at + 20, w.w5)
+    writeLe32(inout out, at + 24, w.w6)
+    writeLe32(inout out, at + 28, w.w7)
+    writeLe32(inout out, at + 32, w.w8)
+    writeLe32(inout out, at + 36, w.w9)
+    writeLe32(inout out, at + 40, w.w10)
+    writeLe32(inout out, at + 44, w.w11)
+    writeLe32(inout out, at + 48, w.w12)
+    writeLe32(inout out, at + 52, w.w13)
+    writeLe32(inout out, at + 56, w.w14)
+    writeLe32(inout out, at + 60, w.w15)
+}
+
+export pure func scrubWords8(inout w: Words8) {
+    scrubBytes(raw { ptrAddrOf(inout w).cast<u8>() }, sizeOf<Words8>())
+}
+
+export pure func loadBlockFull(data: u8[], base: usize): Block16 {
+    return Block16 {
+        m0: loadLe32(data, base), m1: loadLe32(data, base + 4),
+        m2: loadLe32(data, base + 8), m3: loadLe32(data, base + 12),
+        m4: loadLe32(data, base + 16), m5: loadLe32(data, base + 20),
+        m6: loadLe32(data, base + 24), m7: loadLe32(data, base + 28),
+        m8: loadLe32(data, base + 32), m9: loadLe32(data, base + 36),
+        m10: loadLe32(data, base + 40), m11: loadLe32(data, base + 44),
+        m12: loadLe32(data, base + 48), m13: loadLe32(data, base + 52),
+        m14: loadLe32(data, base + 56), m15: loadLe32(data, base + 60)
+    }
+}
+
+export pure func loadBlockPartial(data: u8[], base: usize, avail: usize): Block16 {
+    if avail >= BLAKE3_BLOCK_LEN { return loadBlockFull(data, base) }
+    let pad: u8[64] = [0; 64]
+    for i in 0..avail { pad[i] = data[base + i] }
+    return loadBlockFull(pad[0..64], 0)
+}
+
+// =============================================================================
+// 1. Zero-Permutation 7-Round Scalar Core
+// =============================================================================
+
+@inline(.always)
+pure func gScalar(inout a: u32, inout b: u32, inout c: u32, inout d: u32, mx: u32, my: u32) {
+    a = a +% b +% mx
+    let t = d ^ a
+    d = (t >> 16) | (t << 16)
+    c = c +% d
+    t = b ^ c
+    b = (t >> 12) | (t << 20)
+    a = a +% b +% my
+    t = d ^ a
+    d = (t >> 8) | (t << 24)
+    c = c +% d
+    t = b ^ c
+    b = (t >> 7) | (t << 25)
+}
+
+@inline(.always)
+pure func roundScalar(
+    inout v0: u32, inout v1: u32, inout v2: u32, inout v3: u32,
+    inout v4: u32, inout v5: u32, inout v6: u32, inout v7: u32,
+    inout v8: u32, inout v9: u32, inout v10: u32, inout v11: u32,
+    inout v12: u32, inout v13: u32, inout v14: u32, inout v15: u32,
+    s0: u32, s1: u32, s2: u32, s3: u32,
+    s4: u32, s5: u32, s6: u32, s7: u32,
+    s8: u32, s9: u32, s10: u32, s11: u32,
+    s12: u32, s13: u32, s14: u32, s15: u32
+) {
+    gScalar(inout v0, inout v4, inout v8, inout v12, s0, s1)
+    gScalar(inout v1, inout v5, inout v9, inout v13, s2, s3)
+    gScalar(inout v2, inout v6, inout v10, inout v14, s4, s5)
+    gScalar(inout v3, inout v7, inout v11, inout v15, s6, s7)
+    gScalar(inout v0, inout v5, inout v10, inout v15, s8, s9)
+    gScalar(inout v1, inout v6, inout v11, inout v12, s10, s11)
+    gScalar(inout v2, inout v7, inout v8, inout v13, s12, s13)
+    gScalar(inout v3, inout v4, inout v9, inout v14, s14, s15)
+}
+
+export pure func compress16(cv: Words8, msg: Block16, counter: u64, blockLen: u32, flags: u32): Words16 {
+    let v0 = cv.w0
+    let v1 = cv.w1
+    let v2 = cv.w2
+    let v3 = cv.w3
+    let v4 = cv.w4
+    let v5 = cv.w5
+    let v6 = cv.w6
+    let v7 = cv.w7
+    let v8 = B3_IV0
+    let v9 = B3_IV1
+    let v10 = B3_IV2
+    let v11 = B3_IV3
+    let v12 = (counter & 0xFFFFFFFF).toU32()
+    let v13 = (counter >> 32).toU32()
+    let v14 = blockLen
+    let v15 = flags
+
+    roundScalar(inout v0, inout v1, inout v2, inout v3, inout v4, inout v5, inout v6, inout v7, inout v8, inout v9, inout v10, inout v11, inout v12, inout v13, inout v14, inout v15,
+        msg.m0, msg.m1, msg.m2, msg.m3, msg.m4, msg.m5, msg.m6, msg.m7, msg.m8, msg.m9, msg.m10, msg.m11, msg.m12, msg.m13, msg.m14, msg.m15)
+    roundScalar(inout v0, inout v1, inout v2, inout v3, inout v4, inout v5, inout v6, inout v7, inout v8, inout v9, inout v10, inout v11, inout v12, inout v13, inout v14, inout v15,
+        msg.m2, msg.m6, msg.m3, msg.m10, msg.m7, msg.m0, msg.m4, msg.m13, msg.m1, msg.m11, msg.m12, msg.m5, msg.m9, msg.m14, msg.m15, msg.m8)
+    roundScalar(inout v0, inout v1, inout v2, inout v3, inout v4, inout v5, inout v6, inout v7, inout v8, inout v9, inout v10, inout v11, inout v12, inout v13, inout v14, inout v15,
+        msg.m3, msg.m4, msg.m10, msg.m12, msg.m13, msg.m2, msg.m7, msg.m14, msg.m6, msg.m5, msg.m9, msg.m0, msg.m11, msg.m15, msg.m8, msg.m1)
+    roundScalar(inout v0, inout v1, inout v2, inout v3, inout v4, inout v5, inout v6, inout v7, inout v8, inout v9, inout v10, inout v11, inout v12, inout v13, inout v14, inout v15,
+        msg.m10, msg.m7, msg.m12, msg.m9, msg.m14, msg.m3, msg.m13, msg.m15, msg.m4, msg.m0, msg.m11, msg.m2, msg.m5, msg.m8, msg.m1, msg.m6)
+    roundScalar(inout v0, inout v1, inout v2, inout v3, inout v4, inout v5, inout v6, inout v7, inout v8, inout v9, inout v10, inout v11, inout v12, inout v13, inout v14, inout v15,
+        msg.m12, msg.m13, msg.m9, msg.m11, msg.m15, msg.m10, msg.m14, msg.m8, msg.m7, msg.m2, msg.m5, msg.m3, msg.m0, msg.m1, msg.m6, msg.m4)
+    roundScalar(inout v0, inout v1, inout v2, inout v3, inout v4, inout v5, inout v6, inout v7, inout v8, inout v9, inout v10, inout v11, inout v12, inout v13, inout v14, inout v15,
+        msg.m9, msg.m14, msg.m11, msg.m5, msg.m8, msg.m12, msg.m15, msg.m1, msg.m13, msg.m3, msg.m0, msg.m10, msg.m2, msg.m6, msg.m4, msg.m7)
+    roundScalar(inout v0, inout v1, inout v2, inout v3, inout v4, inout v5, inout v6, inout v7, inout v8, inout v9, inout v10, inout v11, inout v12, inout v13, inout v14, inout v15,
+        msg.m11, msg.m15, msg.m5, msg.m0, msg.m1, msg.m9, msg.m8, msg.m6, msg.m14, msg.m10, msg.m2, msg.m12, msg.m3, msg.m4, msg.m7, msg.m13)
+
+    return Words16 {
+        w0: v0 ^ v8, w1: v1 ^ v9, w2: v2 ^ v10, w3: v3 ^ v11,
+        w4: v4 ^ v12, w5: v5 ^ v13, w6: v6 ^ v14, w7: v7 ^ v15,
+        w8: v8 ^ cv.w0, w9: v9 ^ cv.w1, w10: v10 ^ cv.w2, w11: v11 ^ cv.w3,
+        w12: v12 ^ cv.w4, w13: v13 ^ cv.w5, w14: v14 ^ cv.w6, w15: v15 ^ cv.w7
+    }
+}
+
+@inline(.always)
+export pure func compress8(cv: Words8, msg: Block16, counter: u64, blockLen: u32, flags: u32): Words8 {
+    const f = compress16(cv, msg, counter, blockLen, flags)
+    return Words8 { w0: f.w0, w1: f.w1, w2: f.w2, w3: f.w3, w4: f.w4, w5: f.w5, w6: f.w6, w7: f.w7 }
+}
+
+// =============================================================================
+// 2. Zero-Permutation 4-Way & 8-Way (100% Lane-Utilized) SIMD Engine
+// =============================================================================
+
+@inline(.always)
+pure func gSimd(
+    inout a: Simd<u32, 4>, inout b: Simd<u32, 4>,
+    inout c: Simd<u32, 4>, inout d: Simd<u32, 4>,
+    mx: Simd<u32, 4>, my: Simd<u32, 4>
+) {
+    a = a + b + mx
+    let t = d ^ a
+    d = (t >> 16) | (t << 16)
+    c = c + d
+    t = b ^ c
+    b = (t >> 12) | (t << 20)
+    a = a + b + my
+    t = d ^ a
+    d = (t >> 8) | (t << 24)
+    c = c + d
+    t = b ^ c
+    b = (t >> 7) | (t << 25)
+}
+
+@inline(.always)
+pure func roundSimd4(
+    inout v0: Simd<u32, 4>, inout v1: Simd<u32, 4>, inout v2: Simd<u32, 4>, inout v3: Simd<u32, 4>,
+    inout v4: Simd<u32, 4>, inout v5: Simd<u32, 4>, inout v6: Simd<u32, 4>, inout v7: Simd<u32, 4>,
+    inout v8: Simd<u32, 4>, inout v9: Simd<u32, 4>, inout v10: Simd<u32, 4>, inout v11: Simd<u32, 4>,
+    inout v12: Simd<u32, 4>, inout v13: Simd<u32, 4>, inout v14: Simd<u32, 4>, inout v15: Simd<u32, 4>,
+    s0: Simd<u32, 4>, s1: Simd<u32, 4>, s2: Simd<u32, 4>, s3: Simd<u32, 4>,
+    s4: Simd<u32, 4>, s5: Simd<u32, 4>, s6: Simd<u32, 4>, s7: Simd<u32, 4>,
+    s8: Simd<u32, 4>, s9: Simd<u32, 4>, s10: Simd<u32, 4>, s11: Simd<u32, 4>,
+    s12: Simd<u32, 4>, s13: Simd<u32, 4>, s14: Simd<u32, 4>, s15: Simd<u32, 4>
+) {
+    gSimd(inout v0, inout v4, inout v8, inout v12, s0, s1)
+    gSimd(inout v1, inout v5, inout v9, inout v13, s2, s3)
+    gSimd(inout v2, inout v6, inout v10, inout v14, s4, s5)
+    gSimd(inout v3, inout v7, inout v11, inout v15, s6, s7)
+    gSimd(inout v0, inout v5, inout v10, inout v15, s8, s9)
+    gSimd(inout v1, inout v6, inout v11, inout v12, s10, s11)
+    gSimd(inout v2, inout v7, inout v8, inout v13, s12, s13)
+    gSimd(inout v3, inout v4, inout v9, inout v14, s14, s15)
+}
+
+@inline(.always)
+pure func transpose4(view: u32[], o0: usize, o1: usize, o2: usize, o3: usize): Quad4 {
+    const x0 = Simd<u32, 4>.load(view, o0)
+    const x1 = Simd<u32, 4>.load(view, o1)
+    const x2 = Simd<u32, 4>.load(view, o2)
+    const x3 = Simd<u32, 4>.load(view, o3)
+    const a0 = x0.shuffle4(x1, 0, 4, 1, 5)
+    const a1 = x0.shuffle4(x1, 2, 6, 3, 7)
+    const b0 = x2.shuffle4(x3, 0, 4, 1, 5)
+    const b1 = x2.shuffle4(x3, 2, 6, 3, 7)
+    return Quad4 {
+        a: a0.shuffle4(b0, 0, 1, 4, 5),
+        b: a0.shuffle4(b0, 2, 3, 6, 7),
+        c: a1.shuffle4(b1, 0, 1, 4, 5),
+        d: a1.shuffle4(b1, 2, 3, 6, 7)
+    }
+}
+
+pure func loadBlock4Aligned(view: u32[], o0: usize, strideWords: usize): Block4x16 {
+    const o1 = o0 + strideWords
+    const o2 = o1 + strideWords
+    const o3 = o2 + strideWords
+    const g0 = transpose4(view, o0, o1, o2, o3)
+    const g1 = transpose4(view, o0 + 4, o1 + 4, o2 + 4, o3 + 4)
+    const g2 = transpose4(view, o0 + 8, o1 + 8, o2 + 8, o3 + 8)
+    const g3 = transpose4(view, o0 + 12, o1 + 12, o2 + 12, o3 + 12)
+    return Block4x16 {
+        m0: g0.a, m1: g0.b, m2: g0.c, m3: g0.d,
+        m4: g1.a, m5: g1.b, m6: g1.c, m7: g1.d,
+        m8: g2.a, m9: g2.b, m10: g2.c, m11: g2.d,
+        m12: g3.a, m13: g3.b, m14: g3.c, m15: g3.d
+    }
+}
+
+pure func loadBlock4Unaligned(data: u8[], base: usize, blockIdx: usize): Block4x16 {
+    let scratch: u32[64] = [0; 64]
+    const bOff = blockIdx * BLAKE3_BLOCK_LEN
+    for lane in 0..4 {
+        const src = base + lane * BLAKE3_CHUNK_LEN + bOff
+        const dst = lane * 16
+        for i in 0..16 { scratch[dst + i] = loadLe32(data, src + i * 4) }
+    }
+    return loadBlock4Aligned(scratch[0..64], 0, 16)
+}
+
+pure func compressSimd4(
+    cv: Vec8,
+    msg: Block4x16,
+    ctrLo: Simd<u32, 4>,
+    ctrHi: Simd<u32, 4>,
+    blockLen: u32,
+    flags: u32
+): Vec8 {
+    let v0 = cv.v0
+    let v1 = cv.v1
+    let v2 = cv.v2
+    let v3 = cv.v3
+    let v4 = cv.v4
+    let v5 = cv.v5
+    let v6 = cv.v6
+    let v7 = cv.v7
+    let v8 = Simd<u32, 4>.splat(B3_IV0)
+    let v9 = Simd<u32, 4>.splat(B3_IV1)
+    let v10 = Simd<u32, 4>.splat(B3_IV2)
+    let v11 = Simd<u32, 4>.splat(B3_IV3)
+    let v12 = ctrLo
+    let v13 = ctrHi
+    let v14 = Simd<u32, 4>.splat(blockLen)
+    let v15 = Simd<u32, 4>.splat(flags)
+
+    roundSimd4(inout v0, inout v1, inout v2, inout v3, inout v4, inout v5, inout v6, inout v7, inout v8, inout v9, inout v10, inout v11, inout v12, inout v13, inout v14, inout v15,
+        msg.m0, msg.m1, msg.m2, msg.m3, msg.m4, msg.m5, msg.m6, msg.m7, msg.m8, msg.m9, msg.m10, msg.m11, msg.m12, msg.m13, msg.m14, msg.m15)
+    roundSimd4(inout v0, inout v1, inout v2, inout v3, inout v4, inout v5, inout v6, inout v7, inout v8, inout v9, inout v10, inout v11, inout v12, inout v13, inout v14, inout v15,
+        msg.m2, msg.m6, msg.m3, msg.m10, msg.m7, msg.m0, msg.m4, msg.m13, msg.m1, msg.m11, msg.m12, msg.m5, msg.m9, msg.m14, msg.m15, msg.m8)
+    roundSimd4(inout v0, inout v1, inout v2, inout v3, inout v4, inout v5, inout v6, inout v7, inout v8, inout v9, inout v10, inout v11, inout v12, inout v13, inout v14, inout v15,
+        msg.m3, msg.m4, msg.m10, msg.m12, msg.m13, msg.m2, msg.m7, msg.m14, msg.m6, msg.m5, msg.m9, msg.m0, msg.m11, msg.m15, msg.m8, msg.m1)
+    roundSimd4(inout v0, inout v1, inout v2, inout v3, inout v4, inout v5, inout v6, inout v7, inout v8, inout v9, inout v10, inout v11, inout v12, inout v13, inout v14, inout v15,
+        msg.m10, msg.m7, msg.m12, msg.m9, msg.m14, msg.m3, msg.m13, msg.m15, msg.m4, msg.m0, msg.m11, msg.m2, msg.m5, msg.m8, msg.m1, msg.m6)
+    roundSimd4(inout v0, inout v1, inout v2, inout v3, inout v4, inout v5, inout v6, inout v7, inout v8, inout v9, inout v10, inout v11, inout v12, inout v13, inout v14, inout v15,
+        msg.m12, msg.m13, msg.m9, msg.m11, msg.m15, msg.m10, msg.m14, msg.m8, msg.m7, msg.m2, msg.m5, msg.m3, msg.m0, msg.m1, msg.m6, msg.m4)
+    roundSimd4(inout v0, inout v1, inout v2, inout v3, inout v4, inout v5, inout v6, inout v7, inout v8, inout v9, inout v10, inout v11, inout v12, inout v13, inout v14, inout v15,
+        msg.m9, msg.m14, msg.m11, msg.m5, msg.m8, msg.m12, msg.m15, msg.m1, msg.m13, msg.m3, msg.m0, msg.m10, msg.m2, msg.m6, msg.m4, msg.m7)
+    roundSimd4(inout v0, inout v1, inout v2, inout v3, inout v4, inout v5, inout v6, inout v7, inout v8, inout v9, inout v10, inout v11, inout v12, inout v13, inout v14, inout v15,
+        msg.m11, msg.m15, msg.m5, msg.m0, msg.m1, msg.m9, msg.m8, msg.m6, msg.m14, msg.m10, msg.m2, msg.m12, msg.m3, msg.m4, msg.m7, msg.m13)
+
+    return Vec8 {
+        v0: v0 ^ v8, v1: v1 ^ v9, v2: v2 ^ v10, v3: v3 ^ v11,
+        v4: v4 ^ v12, v5: v5 ^ v13, v6: v6 ^ v14, v7: v7 ^ v15
+    }
+}
+
+export pure func hashFourChunksVec(
+    data: u8[],
+    base: usize,
+    counter: u64,
+    keyWords: Words8,
+    baseFlags: u32
+): Vec8 {
+    const c1 = counter + 1
+    const c2 = counter + 2
+    const c3 = counter + 3
+    const c0Lo: u32 = (counter & 0xFFFFFFFF).toU32()
+    const c1Lo: u32 = (c1 & 0xFFFFFFFF).toU32()
+    const c2Lo: u32 = (c2 & 0xFFFFFFFF).toU32()
+    const c3Lo: u32 = (c3 & 0xFFFFFFFF).toU32()
+    const c0Hi: u32 = (counter >> 32).toU32()
+    const c1Hi: u32 = (c1 >> 32).toU32()
+    const c2Hi: u32 = (c2 >> 32).toU32()
+    const c3Hi: u32 = (c3 >> 32).toU32()
+    const ctrLo = Simd<u32, 4>.splat(c0Lo).replace(1, c1Lo).replace(2, c2Lo).replace(3, c3Lo)
+    const ctrHi = Simd<u32, 4>.splat(c0Hi).replace(1, c1Hi).replace(2, c2Hi).replace(3, c3Hi)
+
+    let cv = splatWords8(keyWords)
+    for blk in 0..16 {
+        let fl = baseFlags
+        if blk == 0 { fl = fl | B3_CHUNK_START }
+        if blk == 15 { fl = fl | B3_CHUNK_END }
+        const msg = loadBlock4Unaligned(data, base, blk)
+        cv = compressSimd4(cv, msg, ctrLo, ctrHi, BLAKE3_BLOCK_LEN.toU32(), fl)
+    }
+    return cv
+}
+
+export pure func mergeTwoParentsSimd(cv: Vec8, keyWords: Words8, baseFlags: u32): CvPair {
+    const pmsg = Block4x16 {
+        m0: cv.v0.shuffle4(cv.v0, 0, 2, 0, 2), m1: cv.v1.shuffle4(cv.v1, 0, 2, 0, 2),
+        m2: cv.v2.shuffle4(cv.v2, 0, 2, 0, 2), m3: cv.v3.shuffle4(cv.v3, 0, 2, 0, 2),
+        m4: cv.v4.shuffle4(cv.v4, 0, 2, 0, 2), m5: cv.v5.shuffle4(cv.v5, 0, 2, 0, 2),
+        m6: cv.v6.shuffle4(cv.v6, 0, 2, 0, 2), m7: cv.v7.shuffle4(cv.v7, 0, 2, 0, 2),
+        m8: cv.v0.shuffle4(cv.v0, 1, 3, 1, 3), m9: cv.v1.shuffle4(cv.v1, 1, 3, 1, 3),
+        m10: cv.v2.shuffle4(cv.v2, 1, 3, 1, 3), m11: cv.v3.shuffle4(cv.v3, 1, 3, 1, 3),
+        m12: cv.v4.shuffle4(cv.v4, 1, 3, 1, 3), m13: cv.v5.shuffle4(cv.v5, 1, 3, 1, 3),
+        m14: cv.v6.shuffle4(cv.v6, 1, 3, 1, 3), m15: cv.v7.shuffle4(cv.v7, 1, 3, 1, 3)
+    }
+    const zeroVal: u32 = 0
+    const zero = Simd<u32, 4>.splat(zeroVal)
+    const pout = compressSimd4(splatWords8(keyWords), pmsg, zero, zero, BLAKE3_BLOCK_LEN.toU32(), baseFlags | B3_PARENT)
+    return CvPair { left: extractLane(pout, 0), right: extractLane(pout, 1) }
+}
+
+// 8-chunk (8192 B) super-block: 4/4 SIMD lane utilization for parent compression.
+export pure func hashEightChunksToPair(
+    data: u8[],
+    base: usize,
+    counter: u64,
+    keyWords: Words8,
+    baseFlags: u32
+): CvPair {
+    const a = hashFourChunksVec(data, base, counter, keyWords, baseFlags)
+    const b = hashFourChunksVec(data, base + 4 * BLAKE3_CHUNK_LEN, counter + 4, keyWords, baseFlags)
+    const p4msg = Block4x16 {
+        m0: a.v0.shuffle4(b.v0, 0, 2, 4, 6), m1: a.v1.shuffle4(b.v1, 0, 2, 4, 6),
+        m2: a.v2.shuffle4(b.v2, 0, 2, 4, 6), m3: a.v3.shuffle4(b.v3, 0, 2, 4, 6),
+        m4: a.v4.shuffle4(b.v4, 0, 2, 4, 6), m5: a.v5.shuffle4(b.v5, 0, 2, 4, 6),
+        m6: a.v6.shuffle4(b.v6, 0, 2, 4, 6), m7: a.v7.shuffle4(b.v7, 0, 2, 4, 6),
+        m8: a.v0.shuffle4(b.v0, 1, 3, 5, 7), m9: a.v1.shuffle4(b.v1, 1, 3, 5, 7),
+        m10: a.v2.shuffle4(b.v2, 1, 3, 5, 7), m11: a.v3.shuffle4(b.v3, 1, 3, 5, 7),
+        m12: a.v4.shuffle4(b.v4, 1, 3, 5, 7), m13: a.v5.shuffle4(b.v5, 1, 3, 5, 7),
+        m14: a.v6.shuffle4(b.v6, 1, 3, 5, 7), m15: a.v7.shuffle4(b.v7, 1, 3, 5, 7)
+    }
+    const zeroVal2: u32 = 0
+    const zero = Simd<u32, 4>.splat(zeroVal2)
+    const parents4 = compressSimd4(splatWords8(keyWords), p4msg, zero, zero, BLAKE3_BLOCK_LEN.toU32(), baseFlags | B3_PARENT)
+    return mergeTwoParentsSimd(parents4, keyWords, baseFlags)
+}
+
+// =============================================================================
+// 3. `Output`, `OutputReader` (O(1) `seek` XOF) & Single-Chunk Fast Path
+// =============================================================================
+
+export struct Output {
+    export inputCv: Words8
+    export blockWords: Block16
+    export counter: u64
+    export blockLen: u32
+    export flags: u32
+
+    export pure in func chainingValue(): Words8 =>
+        compress8(this.inputCv, this.blockWords, this.counter, this.blockLen, this.flags)
+
+    export pure in func rootOutputBlock(outBlockCounter: u64): Words16 =>
+        compress16(this.inputCv, this.blockWords, outBlockCounter, this.blockLen, this.flags | B3_ROOT)
+
+    export pure in func rootFirst8(): Words8 {
+        const f = this.rootOutputBlock(0)
+        return Words8 { w0: f.w0, w1: f.w1, w2: f.w2, w3: f.w3, w4: f.w4, w5: f.w5, w6: f.w6, w7: f.w7 }
+    }
+}
+
+export pure func parentOutput(left: Words8, right: Words8, keyWords: Words8, flags: u32): Output =>
+    Output {
+        inputCv: keyWords,
+        blockWords: Block16 {
+            m0: left.w0, m1: left.w1, m2: left.w2, m3: left.w3,
+            m4: left.w4, m5: left.w5, m6: left.w6, m7: left.w7,
+            m8: right.w0, m9: right.w1, m10: right.w2, m11: right.w3,
+            m12: right.w4, m13: right.w5, m14: right.w6, m15: right.w7
+        },
+        counter: 0,
+        blockLen: BLAKE3_BLOCK_LEN.toU32(),
+        flags: flags | B3_PARENT
+    }
+
+export pure func parentCv(left: Words8, right: Words8, keyWords: Words8, flags: u32): Words8 =>
+    parentOutput(left, right, keyWords, flags).chainingValue()
+
+export pure func singleChunkOutput(
+    data: u8[],
+    base: usize,
+    len: usize,
+    counter: u64,
+    keyWords: Words8,
+    flags: u32
+): Output {
+    let cv = keyWords
+    let pos: usize = 0
+    let blocks: u32 = 0
+    while len - pos > BLAKE3_BLOCK_LEN {
+        const sf: u32 = if blocks == 0 { B3_CHUNK_START } else { 0 }
+        cv = compress8(cv, loadBlockFull(data, base + pos), counter, BLAKE3_BLOCK_LEN.toU32(), flags | sf)
+        blocks += 1
+        pos += BLAKE3_BLOCK_LEN
+    }
+    const tail = len - pos
+    let fl = flags | B3_CHUNK_END
+    if blocks == 0 { fl = fl | B3_CHUNK_START }
+    return Output {
+        inputCv: cv,
+        blockWords: loadBlockPartial(data, base + pos, tail),
+        counter: counter,
+        blockLen: tail.toU32(),
+        flags: fl
+    }
+}
+
+export struct OutputReader {
+    private output: Output
+    private bytePos: u64
+    private cachedBlock: u64
+    private hasCache: bool
+    private blockBuf: u8[64]
+
+    export static pure func fromOutput(out: Output): OutputReader =>
+        OutputReader {
+            output: out, bytePos: 0, cachedBlock: 0, hasCache: false, blockBuf: [0; 64]
+        }
+
+    realm Blake3Realm
+    export pure in func position(): u64 => this.bytePos
+
+    realm Blake3Realm
+    export pure inout func seek(byteOffset: u64) { this.bytePos = byteOffset }
+
+    realm Blake3Realm
+    export pure inout func fill(inout dst: u8[]) {
+        let written: usize = 0
+        while written < dst.len {
+            const blockIdx = this.bytePos >> 6
+            const inBlock = (this.bytePos & 63).toUsize()
+            const rem = dst.len - written
+
+            if inBlock == 0 && rem >= BLAKE3_BLOCK_LEN {
+                writeWords16Le(this.output.rootOutputBlock(blockIdx), inout dst, written)
+                written += BLAKE3_BLOCK_LEN
+                this.bytePos += 64
+            } else {
+                if !this.hasCache || this.cachedBlock != blockIdx {
+                    writeWords16Le(this.output.rootOutputBlock(blockIdx), inout this.blockBuf[0..64], 0)
+                    this.cachedBlock = blockIdx
+                    this.hasCache = true
+                }
+                const avail = BLAKE3_BLOCK_LEN - inBlock
+                const take = if rem < avail { rem } else { avail }
+                for i in 0..take { dst[written + i] = this.blockBuf[inBlock + i] }
+                written += take
+                this.bytePos += take.toU64()
+            }
+        }
+    }
+
+    realm Blake3Realm
+    export pure inout func nextU32(): u32 {
+        let b: u8[4] = [0; 4]
+        this.fill(inout b[0..4])
+        return loadLe32(b[0..4], 0)
+    }
+
+    realm Blake3Realm
+    export pure inout func nextU64(): u64 {
+        let b: u8[8] = [0; 8]
+        this.fill(inout b[0..8])
+        return loadLe32(b[0..8], 0).toU64() | (loadLe32(b[0..8], 4).toU64() << 32)
+    }
+
+    realm Blake3Realm
+    export pure inout func scrub() {
+        scrubWords8(inout this.output.inputCv)
+        scrubBytes(raw { ptrAddrOf(inout this.output.blockWords).cast<u8>() }, sizeOf<Block16>())
+        scrubBytes(raw { ptrAddrOf(inout this.blockBuf[0]) }, 64)
+        this.hasCache = false
+    }
+}
+
+// =============================================================================
+// 4. Precomputed KDF Context & Subtree CV Engine
+// =============================================================================
+
+@inline(.always)
+export pure func largestPow2LessThan(n: u64): u64 {
+    let p: u64 = 1
+    while (p << 1) < n {
+        p = p << 1
+    }
+    return p
+}
+
+export pure func hashSubtreeCvRaw(
+    data: u8[],
+    base: usize,
+    len: usize,
+    startChunk: u64,
+    keyWords: Words8,
+    flags: u32
+): Words8 {
+    if len <= BLAKE3_CHUNK_LEN {
+        return singleChunkOutput(data, base, len, startChunk, keyWords, flags).chainingValue()
+    }
+    if len == 8 * BLAKE3_CHUNK_LEN {
+        const pair8 = hashEightChunksToPair(data, base, startChunk, keyWords, flags)
+        return parentCv(pair8.left, pair8.right, keyWords, flags)
+    }
+    if len == 4 * BLAKE3_CHUNK_LEN {
+        const vec4 = hashFourChunksVec(data, base, startChunk, keyWords, flags)
+        const pair4 = mergeTwoParentsSimd(vec4, keyWords, flags)
+        return parentCv(pair4.left, pair4.right, keyWords, flags)
+    }
+    const chunks = ((len + BLAKE3_CHUNK_LEN - 1) / BLAKE3_CHUNK_LEN).toU64()
+    const leftChunks = largestPow2LessThan(chunks)
+    const leftBytes = leftChunks.toUsize() * BLAKE3_CHUNK_LEN
+    const leftCv = hashSubtreeCvRaw(data, base, leftBytes, startChunk, keyWords, flags)
+    const rightCv = hashSubtreeCvRaw(data, base + leftBytes, len - leftBytes, startChunk + leftChunks, keyWords, flags)
+    return parentCv(leftCv, rightCv, keyWords, flags)
+}
+
+export struct PrecomputedKdf {
+    export contextKey: Words8
+
+    realm Blake3Realm
+    export static pure func fromContext(context: u8[]): PrecomputedKdf {
+        if context.len <= BLAKE3_CHUNK_LEN {
+            return PrecomputedKdf {
+                contextKey: singleChunkOutput(context, 0, context.len, 0, b3Iv(), B3_DERIVE_KEY_CONTEXT).rootFirst8()
+            }
+        }
+        const split = largestPow2LessThan(((context.len + BLAKE3_CHUNK_LEN - 1) / BLAKE3_CHUNK_LEN).toU64())
+        const splitBytes = split.toUsize() * BLAKE3_CHUNK_LEN
+        const l = hashSubtreeCvRaw(context, 0, splitBytes, 0, b3Iv(), B3_DERIVE_KEY_CONTEXT)
+        const r = hashSubtreeCvRaw(context, splitBytes, context.len - splitBytes, split, b3Iv(), B3_DERIVE_KEY_CONTEXT)
+        return PrecomputedKdf { contextKey: parentOutput(l, r, b3Iv(), B3_DERIVE_KEY_CONTEXT).rootFirst8() }
+    }
+}

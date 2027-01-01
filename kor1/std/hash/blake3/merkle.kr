@@ -1,0 +1,175 @@
+module std.hash.blake3.merkle
+
+import std.hash.blake3.types {
+    AuthErr,
+    BLAKE3_CHUNK_LEN,
+    BLAKE3_MAX_DEPTH,
+    Blake3Err,
+    Blake3Realm,
+    Digest32,
+    digest32Eq
+}
+import std.hash.blake3.core {
+    Output,
+    OutputReader,
+    Words8,
+    b3Iv,
+    digest32FromWords8,
+    hashSubtreeCvRaw,
+    largestPow2LessThan,
+    parentCv,
+    parentOutput,
+    singleChunkOutput,
+    words8Zero
+}
+
+// =============================================================================
+// 1. Lock-Free Parallel Subtree Combining (`SubtreeCv`)
+// =============================================================================
+
+export struct SubtreeCv {
+    export cv: Words8
+    export startChunk: u64
+    export chunkCount: u64
+
+    realm Blake3Realm
+    export static pure func hashRange(data: u8[], startChunk: u64): SubtreeCv ! Blake3Err {
+        if data.len == 0 {
+            if startChunk != 0 { throw Blake3Err.InvalidSubtree }
+            const c = singleChunkOutput(data, 0, 0, 0, b3Iv(), 0).chainingValue()
+            return SubtreeCv { cv: c, startChunk: 0, chunkCount: 1 }
+        }
+        const chunks = ((data.len + BLAKE3_CHUNK_LEN - 1) / BLAKE3_CHUNK_LEN).toU64()
+        const c = hashSubtreeCvRaw(data, 0, data.len, startChunk, b3Iv(), 0)
+        return SubtreeCv { cv: c, startChunk: startChunk, chunkCount: chunks }
+    }
+
+    realm Blake3Realm
+    export static pure func join(in left: SubtreeCv, in right: SubtreeCv): SubtreeCv ! Blake3Err {
+        if left.chunkCount == 0 || right.chunkCount == 0 { throw Blake3Err.InvalidSubtree }
+        if (left.chunkCount & (left.chunkCount - 1)) != 0 { throw Blake3Err.InvalidSubtree }
+        if left.startChunk + left.chunkCount != right.startChunk { throw Blake3Err.InvalidSubtree }
+        if right.chunkCount > left.chunkCount { throw Blake3Err.InvalidSubtree }
+        return SubtreeCv {
+            cv: parentCv(left.cv, right.cv, b3Iv(), 0),
+            startChunk: left.startChunk,
+            chunkCount: left.chunkCount + right.chunkCount
+        }
+    }
+
+    static pure func finalizeRootOutput(in left: SubtreeCv, in right: SubtreeCv): Output ! Blake3Err {
+        if left.startChunk != 0 || left.chunkCount == 0 || right.chunkCount == 0 {
+            throw Blake3Err.InvalidSubtree
+        }
+        if (left.chunkCount & (left.chunkCount - 1)) != 0 { throw Blake3Err.InvalidSubtree }
+        if left.chunkCount != right.startChunk || right.chunkCount > left.chunkCount {
+            throw Blake3Err.InvalidSubtree
+        }
+        return parentOutput(left.cv, right.cv, b3Iv(), 0)
+    }
+
+    realm Blake3Realm
+    export static pure func finalizeRoot(in left: SubtreeCv, in right: SubtreeCv): Digest32 ! Blake3Err {
+        const out = try SubtreeCv.finalizeRootOutput(left, right)
+        return digest32FromWords8(out.rootFirst8())
+    }
+
+    realm Blake3Realm
+    export static pure func finalizeRootXof(in left: SubtreeCv, in right: SubtreeCv): OutputReader ! Blake3Err {
+        const out = try SubtreeCv.finalizeRootOutput(left, right)
+        return OutputReader.fromOutput(out)
+    }
+}
+
+// =============================================================================
+// 2. Built-in Bao-Class O(log N) `MerkleProof`
+// =============================================================================
+
+export struct MerkleProof {
+    export chunkIndex: u64
+    export totalChunks: u64
+    export depth: u8
+    export sideMask: u64
+    export siblings: Words8[54]
+
+    static pure func buildRec(
+        data: u8[],
+        base: usize,
+        len: usize,
+        startChunk: u64,
+        targetChunk: u64,
+        inout proof: MerkleProof
+    ) {
+        if len <= BLAKE3_CHUNK_LEN { return }
+        const chunks = ((len + BLAKE3_CHUNK_LEN - 1) / BLAKE3_CHUNK_LEN).toU64()
+        const leftChunks = largestPow2LessThan(chunks)
+        const leftBytes = leftChunks.toUsize() * BLAKE3_CHUNK_LEN
+
+        if targetChunk < startChunk + leftChunks {
+            MerkleProof.buildRec(data, base, leftBytes, startChunk, targetChunk, inout proof)
+            const sib = hashSubtreeCvRaw(data, base + leftBytes, len - leftBytes, startChunk + leftChunks, b3Iv(), 0)
+            const lvl = proof.depth.toUsize()
+            proof.siblings[lvl] = sib
+            proof.depth += 1
+        } else {
+            MerkleProof.buildRec(data, base + leftBytes, len - leftBytes, startChunk + leftChunks, targetChunk, inout proof)
+            const sib = hashSubtreeCvRaw(data, base, leftBytes, startChunk, b3Iv(), 0)
+            const lvl = proof.depth.toUsize()
+            proof.siblings[lvl] = sib
+            const one64: u64 = 1
+            proof.sideMask = proof.sideMask | (one64 << lvl.toU64())
+            proof.depth += 1
+        }
+    }
+
+    realm Blake3Realm
+    export static pure func buildForChunk(data: u8[], targetChunk: u64): MerkleProof ! Blake3Err {
+        const totalChunks: u64 = if data.len == 0 {
+            1
+        } else {
+            ((data.len + BLAKE3_CHUNK_LEN - 1) / BLAKE3_CHUNK_LEN).toU64()
+        }
+        if targetChunk >= totalChunks { throw Blake3Err.ChunkOutOfRange }
+
+        let p = MerkleProof {
+            chunkIndex: targetChunk,
+            totalChunks: totalChunks,
+            depth: 0,
+            sideMask: 0,
+            siblings: [words8Zero(); 54]
+        }
+        MerkleProof.buildRec(data, 0, data.len, 0, targetChunk, inout p)
+        return p
+    }
+
+    realm Blake3Realm
+    export pure in func verifyChunk(chunkData: u8[], in expectedRoot: Digest32): void ! AuthErr {
+        if chunkData.len > BLAKE3_CHUNK_LEN { throw AuthErr.ProofMismatch }
+        if this.depth.toUsize() > BLAKE3_MAX_DEPTH { throw AuthErr.ProofMismatch }
+
+        if this.depth == 0 {
+            if this.chunkIndex != 0 || this.totalChunks != 1 { throw AuthErr.ProofMismatch }
+            const got = digest32FromWords8(singleChunkOutput(chunkData, 0, chunkData.len, 0, b3Iv(), 0).rootFirst8())
+            if !digest32Eq(got, expectedRoot) { throw AuthErr.ProofMismatch }
+            return
+        }
+
+        let cv = singleChunkOutput(chunkData, 0, chunkData.len, this.chunkIndex, b3Iv(), 0).chainingValue()
+        const lastIdx = this.depth.toUsize() - 1
+        for i in 0..lastIdx {
+            const sib = this.siblings[i]
+            const sibIsLeft = ((this.sideMask >> i.toU64()) & 1) != 0
+            cv = if sibIsLeft { parentCv(sib, cv, b3Iv(), 0) } else { parentCv(cv, sib, b3Iv(), 0) }
+        }
+
+        const rootSib = this.siblings[lastIdx]
+        const rootSibIsLeft = ((this.sideMask >> lastIdx.toU64()) & 1) != 0
+        const rootOut = if rootSibIsLeft {
+            parentOutput(rootSib, cv, b3Iv(), 0)
+        } else {
+            parentOutput(cv, rootSib, b3Iv(), 0)
+        }
+        const gotRoot = digest32FromWords8(rootOut.rootFirst8())
+        if !digest32Eq(gotRoot, expectedRoot) { throw AuthErr.ProofMismatch }
+    }
+}
