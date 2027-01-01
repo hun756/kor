@@ -254,6 +254,60 @@ export func metaBuilderFieldIndex(prog: SemaProgram, handle: i64, idx: usize): u
     return prog.metaBuilderOrder.asSlice()[at].toUsize()
 }
 
+func metaBuilderIsLayoutType(k: HirItemKind): bool => k == HirItemKind.Struct || k == HirItemKind.Class || k == HirItemKind.LinearClass || k == HirItemKind.ViewStruct || k == HirItemKind.Enum || k == HirItemKind.SealedStruct || k == HirItemKind.DistinctStruct || k == HirItemKind.TypeAlias
+
+func metaBuilderTypeVisible(prog: SemaProgram, modIdx: u32, targetModIdx: u32): bool {
+    if targetModIdx == modIdx {
+        return true
+    }
+    if modIdx.toUsize() >= prog.modules.len() {
+        return false
+    }
+    const mm = prog.modules.asSlice()[modIdx.toUsize()]
+    for mi in 0..mm.importCount {
+        const imp = prog.imports.asSlice()[mm.importStart + mi]
+        let targetIdx = imp.targetModIdx
+        if targetIdx < 0 {
+            if const found = prog.modBySym.get(imp.targetModSym) {
+                targetIdx = found.toI32()
+            }
+        }
+        if targetIdx >= 0 && targetIdx.toU32() == targetModIdx {
+            return true
+        }
+    }
+    return false
+}
+
+func metaBuilderFindTypeSym(prog: SemaProgram, modIdx: u32, sym: u32): u32 {
+    if sym == 0 {
+        return NONE_ITEM
+    }
+    if sym.toUsize() < prog.metaStrStart.len() && prog.metaStrLen.asSlice()[sym.toUsize()] != 0 {
+        const byHandle = metaBuilderFindType(prog, modIdx, sym.toI64())
+        if byHandle != NONE_ITEM {
+            return byHandle
+        }
+    }
+    const direct = metaFindTypeItem(prog, modIdx, sym)
+    if direct != NONE_ITEM {
+        return direct
+    }
+    for i in 0..prog.items.len() {
+        const it = prog.items.asSlice()[i]
+        if it.ownerItemIdx != NONE_ITEM || it.nameSym != sym {
+            continue
+        }
+        if !metaBuilderTypeVisible(prog, modIdx, it.modIdx) {
+            continue
+        }
+        if metaBuilderIsLayoutType(it.kind) {
+            return i.toU32()
+        }
+    }
+    return NONE_ITEM
+}
+
 func metaBuilderFindType(prog: SemaProgram, modIdx: u32, typeHandle: i64): u32 {
     if typeHandle < 0 || typeHandle.toUsize() >= prog.metaStrStart.len() {
         return NONE_ITEM
@@ -266,24 +320,12 @@ func metaBuilderFindType(prog: SemaProgram, modIdx: u32, typeHandle: i64): u32 {
     const at = prog.metaStrStart.asSlice()[sym.toUsize()]
     const len = prog.metaStrLen.asSlice()[sym.toUsize()]
     const expr = prog.exprText.asSlice()
-    const hasMod = modIdx.toUsize() < prog.modules.len()
     for i in 0..prog.items.len() {
         const it = prog.items.asSlice()[i]
         if it.ownerItemIdx != NONE_ITEM {
             continue
         }
-        let visible = it.modIdx == modIdx
-        if !visible && hasMod {
-            const mm = prog.modules.asSlice()[modIdx.toUsize()]
-            for mi in 0..mm.importCount {
-                const imp = prog.imports.asSlice()[mm.importStart + mi]
-                if imp.targetModIdx >= 0 && imp.targetModIdx.toU32() == it.modIdx {
-                    visible = true
-                    break
-                }
-            }
-        }
-        if !visible {
+        if !metaBuilderTypeVisible(prog, modIdx, it.modIdx) {
             continue
         }
         if it.nameSym.toUsize() >= prog.metaStrStart.len() {
@@ -307,7 +349,14 @@ func metaBuilderFindType(prog: SemaProgram, modIdx: u32, typeHandle: i64): u32 {
     return NONE_ITEM
 }
 
-func metaBuilderSpecLayout(prog: SemaProgram, modIdx: u32, specIdx: u32, depth: u32): MetaLayout uses { Alloc.Heap } {
+func metaBuilderSpecLayout(
+    prog: SemaProgram,
+    modIdx: u32,
+    specIdx: u32,
+    depth: u32,
+    genSyms: u32[],
+    genLays: MetaLayout[]
+): MetaLayout uses { Alloc.Heap } {
     if depth >= 16 || specIdx.toUsize() >= prog.typeSpecs.len() {
         return MetaLayout { ok: false, size: 0, align: 1 }
     }
@@ -319,7 +368,35 @@ func metaBuilderSpecLayout(prog: SemaProgram, modIdx: u32, specIdx: u32, depth: 
     if sp.hasSlice {
         return MetaLayout { ok: true, size: pb * 2, align: pb }
     }
-    let base = metaBuilderTypeLayout(prog, modIdx, sp.baseSym.toI64(), depth + 1)
+    let base = MetaLayout { ok: false, size: 0, align: 1 }
+    let fromGen = false
+    for gi in 0..genSyms.len {
+        if genSyms[gi] == sp.baseSym && gi < genLays.len {
+            base = genLays[gi]
+            fromGen = true
+            break
+        }
+    }
+    if !fromGen {
+        if sp.argCount > 0 && sp.argStart + sp.argCount <= prog.typeArgSpecs.len() {
+            const gItem = metaBuilderFindTypeSym(prog, modIdx, sp.baseSym)
+            if gItem == NONE_ITEM {
+                return MetaLayout { ok: false, size: 0, align: 1 }
+            }
+            base = metaBuilderGenericItemLayout(
+                prog,
+                gItem,
+                depth + 1,
+                modIdx,
+                sp.argStart,
+                sp.argCount,
+                genSyms,
+                genLays
+            )
+        } else {
+            base = metaBuilderTypeLayout(prog, modIdx, sp.baseSym.toI64(), depth + 1, genSyms, genLays)
+        }
+    }
     if !base.ok {
         return base
     }
@@ -333,9 +410,69 @@ func metaBuilderSpecLayout(prog: SemaProgram, modIdx: u32, specIdx: u32, depth: 
     return base
 }
 
+func metaBuilderGenericItemLayout(
+    prog: SemaProgram,
+    itemIdx: u32,
+    depth: u32,
+    callMod: u32,
+    argStart: usize,
+    argCount: usize,
+    genSyms: u32[],
+    genLays: MetaLayout[]
+): MetaLayout uses { Alloc.Heap } {
+    if depth >= 16 || itemIdx.toUsize() >= prog.items.len() {
+        return MetaLayout { ok: false, size: 0, align: 1 }
+    }
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    let childSyms = List<u32>.withCapacity(it.genericCount.toUsize())
+    defer {
+        (move childSyms).free()
+    }
+    let childLays = List<MetaLayout>.withCapacity(it.genericCount.toUsize())
+    defer {
+        (move childLays).free()
+    }
+    const gparams = prog.genericParams.asSlice()
+    const argSpecs = prog.typeArgSpecs.asSlice()
+    let ai: usize = 0
+    while ai < it.genericCount.toUsize() && ai < argCount {
+        const flatArg = argStart + ai
+        if flatArg >= argSpecs.len {
+            break
+        }
+        const al = metaBuilderSpecLayout(prog, callMod, argSpecs[flatArg], depth + 1, genSyms, genLays)
+        if !al.ok {
+            return al
+        }
+        let gsym: u32 = 0
+        const flatParam = it.genericStart + ai
+        if flatParam < gparams.len {
+            gsym = gparams[flatParam]
+        }
+        childSyms.push(gsym)
+        childLays.push(al)
+        ai += 1
+    }
+    return metaBuilderItemLayout(
+        prog,
+        callMod,
+        itemIdx,
+        depth + 1,
+        childSyms.asSlice(),
+        childLays.asSlice()
+    )
+}
+
 // Declared struct fields still carry TY_NONE + a TypeRefSpec during `meta const`
 // folding, so compute their layout from the unresolved spec spelling.
-func metaBuilderItemLayout(prog: SemaProgram, modIdx: u32, itemIdx: u32, depth: u32): MetaLayout uses { Alloc.Heap } {
+func metaBuilderItemLayout(
+    prog: SemaProgram,
+    modIdx: u32,
+    itemIdx: u32,
+    depth: u32,
+    genSyms: u32[],
+    genLays: MetaLayout[]
+): MetaLayout uses { Alloc.Heap } {
     if depth >= 16 || itemIdx.toUsize() >= prog.items.len() {
         return MetaLayout { ok: false, size: 0, align: 1 }
     }
@@ -352,6 +489,7 @@ func metaBuilderItemLayout(prog: SemaProgram, modIdx: u32, itemIdx: u32, depth: 
     defer {
         (move none).free()
     }
+    const fmod = it.modIdx
     let offset: u32 = 0
     let maxAlign: u32 = 1
     for f in it.fieldStart..fend {
@@ -361,7 +499,7 @@ func metaBuilderItemLayout(prog: SemaProgram, modIdx: u32, itemIdx: u32, depth: 
             fl = metaLayoutOfTy(prog, fld.tyId, none.asSlice(), depth + 1)
         }
         if !fl.ok {
-            fl = metaBuilderSpecLayout(prog, modIdx, fld.specIdx, depth + 1)
+            fl = metaBuilderSpecLayout(prog, fmod, fld.specIdx, depth + 1, genSyms, genLays)
         }
         if !fl.ok {
             return fl
@@ -374,7 +512,14 @@ func metaBuilderItemLayout(prog: SemaProgram, modIdx: u32, itemIdx: u32, depth: 
     return MetaLayout { ok: true, size: metaBuilderAlignUp(offset, maxAlign), align: maxAlign }
 }
 
-func metaBuilderTypeLayout(prog: SemaProgram, modIdx: u32, typeHandle: i64, depth: u32): MetaLayout uses { Alloc.Heap } {
+func metaBuilderTypeLayout(
+    prog: SemaProgram,
+    modIdx: u32,
+    typeHandle: i64,
+    depth: u32,
+    genSyms: u32[],
+    genLays: MetaLayout[]
+): MetaLayout uses { Alloc.Heap } {
     if depth >= 16 {
         return MetaLayout { ok: false, size: 0, align: 1 }
     }
@@ -402,9 +547,21 @@ func metaBuilderTypeLayout(prog: SemaProgram, modIdx: u32, typeHandle: i64, dept
     }
     const itemIdx = metaBuilderFindType(prog, modIdx, typeHandle)
     if itemIdx != NONE_ITEM {
-        return metaBuilderItemLayout(prog, modIdx, itemIdx, depth + 1)
+        return metaBuilderItemLayout(prog, modIdx, itemIdx, depth + 1, genSyms, genLays)
     }
     return MetaLayout { ok: false, size: 0, align: 1 }
+}
+
+func metaBuilderTypeLayoutTop(prog: SemaProgram, modIdx: u32, typeHandle: i64): MetaLayout uses { Alloc.Heap } {
+    let noSyms = List<u32>.new()
+    defer {
+        (move noSyms).free()
+    }
+    let noLays = List<MetaLayout>.new()
+    defer {
+        (move noLays).free()
+    }
+    return metaBuilderTypeLayout(prog, modIdx, typeHandle, 0, noSyms.asSlice(), noLays.asSlice())
 }
 
 func metaBuilderAlignUp(v: u32, a: u32): u32 {
@@ -438,7 +595,7 @@ export func metaBuilderCompute(
     let i: usize = 0
     while i < count {
         const orig = metaBuilderFieldIndex(prog, handle, i)
-        const fl = metaBuilderTypeLayout(prog, modIdx, metaBuilderFieldTypeAt(prog, handle, orig), 0)
+        const fl = metaBuilderTypeLayoutTop(prog, modIdx, metaBuilderFieldTypeAt(prog, handle, orig))
         if !fl.ok {
             return bad
         }
@@ -625,7 +782,7 @@ export func metaBuilderOptimizePadding(inout prog: SemaProgram, handle: i64, ino
     let i: usize = 0
     while i < count {
         const orig = prog.metaBuilderOrder.asSlice()[start + i]
-        const fl = metaBuilderTypeLayout(prog, modIdx, metaBuilderFieldTypeAt(prog, handle, orig), 0)
+        const fl = metaBuilderTypeLayoutTop(prog, modIdx, metaBuilderFieldTypeAt(prog, handle, orig))
         if !fl.ok {
             metaBuilderSetErr(inout prog, inout st, "unresolved TypeBuilder field type")
             return false
