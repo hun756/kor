@@ -1,0 +1,348 @@
+// #expect_result(42)
+module conformance.std_sim_v3_adversarial_ok
+
+import std.sim.disk { DiskFaultProfile, SECTOR_BYTES, SimDisk }
+import std.sim.net {
+    DeliverResult,
+    NetFaultProfile,
+    SimNetwork,
+    SimPacket
+}
+import std.sim.types {
+    AssertKind,
+    AssertRegistry,
+    BoundedRing,
+    NodeClock,
+    NodeId,
+    Seed,
+    SimErr,
+    SimRng,
+    TraceEntry,
+    TraceKind,
+    TraceRing
+}
+
+private static mut DROPS: i32 = 0
+
+export class Tracked {
+    export id: i32
+
+    destroy {
+        DROPS = DROPS + 1
+    }
+}
+
+// 1. Anchored piecewise-linear NodeClock: strict monotonicity across drift
+// flips and backward wall-clock NTP jumps.
+func testClockMonotonicity(): i32 {
+    let clk = NodeClock.synced()
+    clk.setDriftAt(50000, 0)
+    const t0 = clk.monoAt(10000000000)
+    clk.setDriftAt(-50000, 10000000000)
+    const t1 = clk.monoAt(10000000001)
+    const t2 = clk.monoAt(20000000000)
+    if !(t0 <= t1 && t1 <= t2) { return 1 }
+    const wBefore = clk.wallAt(10000000001)
+    clk.jumpWall(-5000000000)
+    if !(clk.wallAt(10000000001) < wBefore) { return 2 }
+    if clk.monoAt(10000000001).ns != t1.ns { return 3 }
+    if clk.wallJumps != 1 { return 4 }
+    return 0
+}
+
+// 2. Real write-back journal reordering: B survives while A is dropped, plus
+// fsyncRange(0, 1) guaranteeing A never drops.
+func testDiskWriteReordering(): i32 uses { Alloc.Heap } {
+    const prof = DiskFaultProfile {
+        reorderBps: 10000,
+        dropDirtyBps: 5000,
+        tornWriteBps: 0,
+        nonContiguousTearBps: 0,
+        bitrotBps: 0,
+        readIoErrBps: 0,
+        misdirectedWriteBps: 0
+    }
+    let bufA: u8[4096] = [0xAA; 4096]
+    let bufB: u8[4096] = [0xBB; 4096]
+    let out: u8[4096] = [0; 4096]
+    let observed = false
+    for seed in 0..100 {
+        let disk = SimDisk.create(2, prof)
+        let rng = SimRng.seeded(Seed.of(seed.toU64() + 1))
+        const _wa = disk.writeSector(0, bufA)
+        const _wb = disk.writeSector(1, bufB)
+        const _crash = disk.simulatePowerLoss(inout rng)
+        const _ra = disk.readSector(0, inout out, inout rng)
+        const aSurvived = out[0] == 0xAA
+        const _rb = disk.readSector(1, inout out, inout rng)
+        const bSurvived = out[0] == 0xBB
+        if bSurvived && !aSurvived { observed = true }
+    }
+    if !observed { return 10 }
+
+    // Range-scoped barrier: sector 0 committed before power loss.
+    const barrier = DiskFaultProfile {
+        reorderBps: 10000,
+        dropDirtyBps: 10000,
+        tornWriteBps: 0,
+        nonContiguousTearBps: 0,
+        bitrotBps: 0,
+        readIoErrBps: 0,
+        misdirectedWriteBps: 0
+    }
+    let disk2 = SimDisk.create(2, barrier)
+    let rng2 = SimRng.seeded(Seed.of(99))
+    const _w0 = disk2.writeSector(0, bufA)
+    const _w1 = disk2.writeSector(1, bufB)
+    if disk2.fsyncRange(0, 1) != SimErr.None { return 11 }
+    const _c2 = disk2.simulatePowerLoss(inout rng2)
+    const _r0 = disk2.readSector(0, inout out, inout rng2)
+    if out[0] != 0xAA { return 12 }
+    return 0
+}
+
+// 3. Non-contiguous 512 B bitmask tear and persistent media bitrot.
+func testTearAndPersistentBitrot(): i32 uses { Alloc.Heap } {
+    const prof = DiskFaultProfile {
+        reorderBps: 0,
+        dropDirtyBps: 0,
+        tornWriteBps: 10000,
+        nonContiguousTearBps: 10000,
+        bitrotBps: 0,
+        readIoErrBps: 0,
+        misdirectedWriteBps: 0
+    }
+    let disk = SimDisk.create(1, prof)
+    let rng = SimRng.seeded(Seed.of(777))
+    let bufA: u8[4096] = [0xAA; 4096]
+    let bufB: u8[4096] = [0xBB; 4096]
+    let out: u8[4096] = [0; 4096]
+    const _w0 = disk.writeSector(0, bufA)
+    disk.fsync()
+    const _w1 = disk.writeSector(0, bufB)
+    const crash = disk.simulatePowerLoss(inout rng)
+    if crash.tornWrites != 1 { return 20 }
+    const _r0 = disk.readSector(0, inout out, inout rng)
+    let sawNew = false
+    let sawOld = false
+    for sub in 0..8 {
+        const b = out[sub * 512]
+        if b == 0xBB { sawNew = true }
+        if b == 0xAA { sawOld = true }
+    }
+    if !sawNew || !sawOld { return 21 }
+
+    const original = out[13]
+    if disk.injectPersistentBitrot(0, 13, 0x01) != SimErr.None { return 22 }
+    const _r1 = disk.readSector(0, inout out, inout rng)
+    const firstBitrot = out[13]
+    const _r2 = disk.readSector(0, inout out, inout rng)
+    const secondBitrot = out[13]
+    if firstBitrot != (original ^ 0x01) || secondBitrot != firstBitrot { return 23 }
+    const _w2 = disk.writeSector(0, bufB)
+    const _r3 = disk.readSector(0, inout out, inout rng)
+    if out[13] != 0xBB { return 24 }
+    return 0
+}
+
+// 4. Generational staging pool prevents ABA aliasing on slot reuse.
+func testGenerationalAba(): i32 uses { Alloc.Heap } {
+    let net = SimNetwork.create(2, NetFaultProfile.ideal(), 4)
+    let rng = SimRng.seeded(Seed.of(1))
+    const src = NodeId.of(0)
+    const dst = NodeId.of(1)
+    const p1 = SimPacket {
+        fromNode: src, toNode: dst, tag: 1, seq: 1,
+        payload0: 0, payload1: 0, deliverAtNs: 0,
+        duplicated: false, corrupted: false
+    }
+    const p2 = SimPacket {
+        fromNode: src, toNode: dst, tag: 1, seq: 2,
+        payload0: 0, payload1: 0, deliverAtNs: 0,
+        duplicated: false, corrupted: false
+    }
+    const h1 = net.send(p1, 0, inout rng).primary
+    if net.deliverHandle(h1) != DeliverResult.Delivered { return 30 }
+    net.clearInbox(dst)
+    const h2 = net.send(p2, 0, inout rng).primary
+    if h2.slot != h1.slot || h2.gen != h1.gen + 1 { return 31 }
+    if net.deliverHandle(h1) != DeliverResult.StaleHandle { return 32 }
+    if net.deliverHandle(h2) != DeliverResult.Delivered { return 33 }
+    const got = net.recv(dst)
+    if got == null || (got ?? p1).seq != 2 { return 34 }
+    return 0
+}
+
+// 5. In-transit partition drop + split-brain partition matrix.
+func testInTransitPartition(): i32 uses { Alloc.Heap } {
+    let net = SimNetwork.create(4, NetFaultProfile.ideal(), 4)
+    let rng = SimRng.seeded(Seed.of(2))
+    const n0 = NodeId.of(0)
+    const n1 = NodeId.of(1)
+    const n3 = NodeId.of(3)
+    const p03 = SimPacket {
+        fromNode: n0, toNode: n3, tag: 1, seq: 1,
+        payload0: 0, payload1: 0, deliverAtNs: 0,
+        duplicated: false, corrupted: false
+    }
+    const h = net.send(p03, 0, inout rng).primary
+    net.partitionSplit(3) // 0b0011: {0,1} vs {2,3}
+    if net.deliverHandle(h) != DeliverResult.DroppedPartition { return 40 }
+    const p01 = SimPacket {
+        fromNode: n0, toNode: n1, tag: 1, seq: 2,
+        payload0: 0, payload1: 0, deliverAtNs: 0,
+        duplicated: false, corrupted: false
+    }
+    const h01 = net.send(p01, 0, inout rng).primary
+    if net.deliverHandle(h01) != DeliverResult.Delivered { return 41 }
+    return 0
+}
+
+// 6. Gilbert-Elliott burst loss and canonical (deliverAtNs, seq, slot) drain.
+func testBurstAndDrainOrder(): i32 uses { Alloc.Heap } {
+    const burst = NetFaultProfile {
+        dropBps: 0,
+        burstEnterBps: 10000,
+        burstExitBps: 0,
+        burstDropBps: 10000,
+        duplicateBps: 0,
+        corruptBps: 0,
+        minLatencyNs: 0,
+        maxJitterNs: 0,
+        spikeBps: 0,
+        maxSpikeNs: 0,
+        dropOnTransitPartition: true
+    }
+    let storm = SimNetwork.create(2, burst, 8)
+    let rngS = SimRng.seeded(Seed.of(3))
+    const src = NodeId.of(0)
+    const dst = NodeId.of(1)
+    for i in 0..5 {
+        const pkt = SimPacket {
+            fromNode: src, toNode: dst, tag: 1, seq: i.toU64(),
+            payload0: 0, payload1: 0, deliverAtNs: 0,
+            duplicated: false, corrupted: false
+        }
+        const _ = storm.send(pkt, 0, inout rngS)
+    }
+    if storm.metrics().droppedBurst < 1 { return 50 }
+
+    let net = SimNetwork.create(2, NetFaultProfile.ideal(), 8)
+    let rng = SimRng.seeded(Seed.of(4))
+    for seq in 0..3 {
+        const s = (3 - seq).toU64() // submission order 3, 2, 1
+        const pkt = SimPacket {
+            fromNode: src, toNode: dst, tag: 1, seq: s,
+            payload0: 0, payload1: 0, deliverAtNs: 0,
+            duplicated: false, corrupted: false
+        }
+        const _ = net.send(pkt, 0, inout rng)
+    }
+    if net.drainDue(0) != 3 { return 51 }
+    for expect in 1..4 {
+        if const p = net.recv(dst) {
+            if p.seq != expect.toU64() { return 52 }
+        } else {
+            return 52
+        }
+    }
+    return 0
+}
+
+// 7. RFC-0003 move-safe BoundedRing<T>: exact drop accounting, no double-drop.
+func testBoundedRingOwnership(): i32 uses { Alloc.Heap, Reclaim.Memory } {
+    DROPS = 0
+    {
+        let ring = BoundedRing<Tracked>.withPower(2) // capacity 4
+        for i in 0..10 {
+            let item = Tracked { id: i }
+            const _ = ring.pushOverwrite(move item)
+        }
+        if ring.len() != 4 { return 60 }
+        if DROPS != 6 { return 61 }
+    }
+    if DROPS != 10 { return 62 }
+    return 0
+}
+
+export struct RunDigest {
+    diskFp: u64
+    netFp: u64
+    traceFp: u64
+}
+
+func runDeterministic(seedRaw: u64): RunDigest uses { Alloc.Heap } {
+    let disk = SimDisk.create(2, DiskFaultProfile.hostileNvme())
+    let net = SimNetwork.create(4, NetFaultProfile.hostileLan(), 4)
+    let trace = TraceRing.withPower(6)
+    let rng = SimRng.seeded(Seed.of(seedRaw))
+    let buf: u8[4096] = [0x5A; 4096]
+    let out: u8[4096] = [0; 4096]
+    for i in 0..4 {
+        const _w = disk.writeSector(i % 2, buf)
+        const _f = disk.backgroundFlushStep(inout rng)
+        trace.push(TraceEntry { step: i.toU64(), timeNs: i.toU64(), kind: TraceKind.DiskFlush, a: i.toU64(), b: 0 })
+    }
+    const _c = disk.simulatePowerLoss(inout rng)
+    const _r = disk.readSector(0, inout out, inout rng)
+    for i in 0..4 {
+        const pkt = SimPacket {
+            fromNode: NodeId.of(0),
+            toNode: NodeId.of(((i + 1) % 4).toU8()),
+            tag: 1,
+            seq: i.toU64(),
+            payload0: rng.nextU64(),
+            payload1: 0,
+            deliverAtNs: 0,
+            duplicated: false,
+            corrupted: false
+        }
+        const _s = net.send(pkt, i.toU64(), inout rng)
+        const _d = net.drainDue(i.toU64() + 1000000000)
+        trace.push(TraceEntry { step: i.toU64(), timeNs: i.toU64(), kind: TraceKind.Send, a: i.toU64(), b: 0 })
+    }
+    return RunDigest {
+        diskFp: disk.stateFingerprint(),
+        netFp: net.stateFingerprint(),
+        traceFp: trace.traceDigest()
+    }
+}
+
+// 8. Bit-exact repeatability + AssertRegistry kind-conflict guard.
+func testFingerprintAndConflicts(): i32 uses { Alloc.Heap } {
+    const a = runDeterministic(0xCAFEBABE)
+    const b = runDeterministic(0xCAFEBABE)
+    const c = runDeterministic(0xDEADBEEF)
+    if a.diskFp != b.diskFp || a.netFp != b.netFp || a.traceFp != b.traceFp { return 70 }
+    if a.diskFp == c.diskFp && a.netFp == c.netFp && a.traceFp == c.traceFp { return 71 }
+
+    let reg = AssertRegistry.new()
+    reg.record(7, AssertKind.Always, true, 1)
+    reg.record(7, AssertKind.Never, false, 2)
+    const sum = reg.summarize()
+    if sum.kindConflicts != 1 { return 72 }
+    if !reg.hasHardFailure() { return 73 }
+    if sum.failed != 1 { return 74 }
+    return 0
+}
+
+export func main(): i32 uses { Alloc.Heap, Reclaim.Memory } {
+    let rc0 = testClockMonotonicity()
+    if rc0 != 0 { return rc0 }
+    let mutRc = testDiskWriteReordering()
+    if mutRc != 0 { return mutRc }
+    let rc1 = testTearAndPersistentBitrot()
+    if rc1 != 0 { return rc1 }
+    let rc2 = testGenerationalAba()
+    if rc2 != 0 { return rc2 }
+    let rc3 = testInTransitPartition()
+    if rc3 != 0 { return rc3 }
+    let rc4 = testBurstAndDrainOrder()
+    if rc4 != 0 { return rc4 }
+    let rc5 = testBoundedRingOwnership()
+    if rc5 != 0 { return rc5 }
+    let rc6 = testFingerprintAndConflicts()
+    if rc6 != 0 { return rc6 }
+    return 42
+}
+
