@@ -1,0 +1,205 @@
+// #expect_result(42)
+module conformance.std_policy_tier_b_adversarial_ok
+
+import std.alloc.core { HeapAlloc }
+import std.channel.sync { WatchRx, watchPair }
+import std.policy.cold {
+    ColdDecisionOps,
+    IDecision,
+    invokeCold,
+    liftColdDecision
+}
+import std.policy.guards {
+    BreakerState,
+    BulkheadGuard,
+    BulkheadTicket,
+    BreakerTicket,
+    CallDeadlineGuard,
+    CircuitBreakerGuard,
+    DeadlineTicket,
+    GcraGuard,
+    GcraTicket,
+    PolicyErr
+}
+import std.policy.synth {
+    SYNTH_RPC_CERT_HASH,
+    SynthRpcContext,
+    SynthRpcState,
+    SynthRpcTicket,
+    SynthRpcTunables,
+    pollTunables,
+    synthDefaultRpcPipeline,
+    synthFieldCount
+}
+import std.policy.traits { PolicyPureRealm }
+
+struct ZstIncrement : IDecision<i32, i32, PolicyErr> {
+    realm PolicyPureRealm
+    export pure in func decide(in req: i32): i32 ! PolicyErr => req + 1
+}
+
+struct OffsetDecision : IDecision<i32, i32, PolicyErr> {
+    export offset: i32
+
+    realm PolicyPureRealm
+    export pure in func decide(in req: i32): i32 ! PolicyErr => req + this.offset
+}
+
+struct ResettableCell {
+    export val: i32
+
+    inout func resetAt(nowNs: u64) {
+        this.val = nowNs.toI32()
+    }
+}
+
+meta func buildProbeState(): i32 {
+    const b = TypeBuilder.begin("GuardProbeState", "Kor")
+    b.setKind("ValueStruct")
+    b.addField("p0", "ResettableCell")
+    b.addField("p1", "ResettableCell")
+    return b.finish()
+}
+
+meta const PROBE_FIELDS: i32 = buildProbeState()
+meta const CERT_RECOMPUTED: i64 = synthDefaultRpcPipeline()
+
+export func main(): i32 uses { Alloc.Heap, Atomic, Reclaim.Memory } {
+    if PROBE_FIELDS != 2 {
+        return 1
+    }
+    if SYNTH_RPC_CERT_HASH == 0 || CERT_RECOMPUTED != SYNTH_RPC_CERT_HASH {
+        return 2
+    }
+    if synthFieldCount<SynthRpcState>() != 4 {
+        return 3
+    }
+    if synthFieldCount<SynthRpcTicket>() != 4 {
+        return 4
+    }
+    if synthFieldCount<SynthRpcContext>() != 4 {
+        return 5
+    }
+    if synthFieldCount<SynthRpcTunables>() != 5 {
+        return 6
+    }
+
+    // Compile-time SAT verification return value.
+    if synthDefaultRpcPipeline() == 0 {
+        return 7
+    }
+
+    // Cold decisions: ZST path and stateful pointer path via hoisted trampoline.
+    const zOps = liftColdDecision<i32, i32, PolicyErr, ZstIncrement>()
+    const zRes = invokeCold<i32, i32, PolicyErr>(zOps, raw { ptrNull<u8>() }, 41) catch (e) => {
+        return 10
+    }
+    if zRes != 42 {
+        return 11
+    }
+    let dec = OffsetDecision { offset: 5 }
+    const dOps = liftColdDecision<i32, i32, PolicyErr, OffsetDecision>()
+    const sPtr: u8* = raw { ptrCast<u8>(ptrAddrOf(inout dec)) }
+    const dRes = invokeCold<i32, i32, PolicyErr>(dOps, sPtr, 37) catch (e) => {
+        return 12
+    }
+    if dRes != 42 {
+        return 13
+    }
+
+    // Synthesized core types: construct and reset state via meta-for projection.
+    let state = SynthRpcState {
+        deadline: CallDeadlineGuard.new(7),
+        rate: GcraGuard.new(),
+        bulkhead: BulkheadGuard.new(),
+        breaker: CircuitBreakerGuard.new()
+    }
+    meta for f in Type<SynthRpcState>.fields {
+        state.(f.name).resetAt(21)
+    }
+    if state.deadline.remainingNs(0, 0) != 21 {
+        return 20
+    }
+    if state.rate.allowedTotal() != 0 || state.bulkhead.activeCount() != 0 {
+        return 21
+    }
+    if state.breaker.state() != BreakerState.Closed {
+        return 22
+    }
+
+    let ctx = SynthRpcContext {
+        priority: 1,
+        deadlineNs: 21,
+        remainingDeadlineNs: 0,
+        attemptIdx: 0
+    }
+    if ctx.deadlineNs != 21 {
+        return 23
+    }
+
+    // Local synthesized probe: meta-for reset, read, and write through f.name.
+    let probe = GuardProbeState {
+        p0: ResettableCell { val: 1 },
+        p1: ResettableCell { val: 2 }
+    }
+    meta for f in Type<GuardProbeState>.fields {
+        probe.(f.name).resetAt(21)
+    }
+    let sum: i32 = 0
+    meta for f in Type<GuardProbeState>.fields {
+        sum += probe.(f.name).val
+    }
+    if sum != 42 {
+        return 30
+    }
+    meta for f in Type<GuardProbeState>.fields {
+        probe.(f.name).val = 7
+    }
+    let sum2: i32 = 0
+    meta for f in Type<GuardProbeState>.fields {
+        sum2 += probe.(f.name).val
+    }
+    if sum2 != 14 {
+        return 31
+    }
+
+    // Live tunables via real WatchRx<SynthRpcTunables> (cycle-free ITunableSource).
+    let initTun = SynthRpcTunables {
+        emissionIntervalNs: 1000,
+        burstCapacity: 4,
+        maxConcurrent: 8,
+        failureThreshold: 3,
+        openDurationNs: 50000
+    }
+    const wp = watchPair<SynthRpcTunables>(initTun) catch (e) => {
+        return 40
+    }
+    let wTx = move wp.tx
+    let wRx = move wp.rx
+    const firstTun = pollTunables<SynthRpcTunables, WatchRx<SynthRpcTunables, HeapAlloc>>(inout wRx) catch (e) => {
+        return 41
+    }
+    if firstTun.burstCapacity != 4 {
+        return 42
+    }
+    let nextTun = initTun
+    nextTun.burstCapacity = 9
+    const _ver = wTx.publish(nextTun)
+    const secondTun = pollTunables<SynthRpcTunables, WatchRx<SynthRpcTunables, HeapAlloc>>(inout wRx) catch (e) => {
+        return 43
+    }
+    if secondTun.burstCapacity != 9 {
+        return 44
+    }
+
+    // Linear synthesized ticket consumed exactly once.
+    let tok = SynthRpcTicket {
+        deadline: DeadlineTicket { entered: true },
+        rate: GcraTicket { allowed: true },
+        bulkhead: BulkheadTicket { slotId: 1 },
+        breaker: BreakerTicket { probe: false }
+    }
+    consume(move tok)
+
+    return 42
+}

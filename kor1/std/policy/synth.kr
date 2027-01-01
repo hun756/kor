@@ -1,0 +1,134 @@
+module std.policy.synth
+
+import std.policy.exec { ITunableSource }
+import std.policy.guards {
+    BulkheadGuard,
+    BulkheadTicket,
+    BreakerTicket,
+    CallDeadlineGuard,
+    CircuitBreakerGuard,
+    DeadlineTicket,
+    GcraGuard,
+    GcraTicket,
+    PolicyErr
+}
+import std.policy.traits {
+    CAP_BLOCKING,
+    CAP_BREAKER,
+    CAP_BULKHEAD,
+    CAP_DEADLINE,
+    CAP_DETERMINISTIC,
+    CAP_HEAP_ALLOC,
+    CAP_LOCK_FREE,
+    CAP_RATE_LIMIT,
+    GuardOutcome,
+    PolicyPureRealm
+}
+
+// =============================================================================
+// 1. Compile-Time SAT & PackSeal Verification (pure meta integer bitmasks)
+//    Violations trigger E0261 during meta evaluation.
+// =============================================================================
+
+export meta func verifyPolicyCaps(
+    provided: i64,
+    required: i64,
+    banned: i64
+): i64 {
+    if (provided & banned) != 0 {
+        // Compile-time E0261: banned capability present in pipeline.
+        return 1 / 0
+    }
+    if (required & ~provided) != 0 {
+        // Compile-time E0261: required capability missing from pipeline.
+        return 1 / 0
+    }
+    return 1
+}
+
+// =============================================================================
+// 2. Synthesized Nominal Pipeline Types + Canonical Layout Certificate Hash
+//    - SynthRpcState:    OwnedClass, topological order (NO optimizePadding!)
+//    - SynthRpcTicket:   LinearClass (E0303 enforced), optimizePadding() ON
+//    - SynthRpcContext:  ValueStruct (0-boxing), optimizePadding() ON
+//    - SynthRpcTunables: ValueStruct (Pod for WatchRx), optimizePadding() ON
+// =============================================================================
+
+export meta func synthDefaultRpcPipeline(): i64 {
+    const provided: i64 = (CAP_DEADLINE | CAP_RATE_LIMIT | CAP_BULKHEAD | CAP_BREAKER | CAP_LOCK_FREE | CAP_DETERMINISTIC).toI64()
+    const required: i64 = (CAP_DEADLINE | CAP_BREAKER | CAP_LOCK_FREE | CAP_DETERMINISTIC).toI64()
+    const banned: i64   = (CAP_BLOCKING | CAP_HEAP_ALLOC).toI64()
+    const _sat = verifyPolicyCaps(provided, required, banned)
+
+    // 1) State: STRICT topological phase order (15 -> 20 -> 30 -> 40).
+    //    DO NOT call optimizePadding() here.
+    let bs = TypeBuilder.begin("SynthRpcState", "Kor")
+    bs.setKind("OwnedClass")
+    bs.addField("deadline", "CallDeadlineGuard")    // Phase 15
+    bs.addField("rate",     "GcraGuard")            // Phase 20
+    bs.addField("bulkhead", "BulkheadGuard")        // Phase 30
+    bs.addField("breaker",  "CircuitBreakerGuard")  // Phase 40
+    // Stateless/NoOp hooks intentionally omitted -> 0 bytes.
+    bs.defineView("CallView")
+    bs.defineView("AttemptView")
+    bs.defineView("StatsView")
+    bs.assertMaxSize(256)
+    const hState = bs.layoutHash()
+    const _s = bs.finish()
+
+    // 2) Ticket: real LinearClass (forgotten ticket -> E0303).
+    let bt = TypeBuilder.begin("SynthRpcTicket", "Kor")
+    bt.setKind("LinearClass")
+    bt.addField("deadline", "DeadlineTicket")
+    bt.addField("rate",     "GcraTicket")
+    bt.addField("bulkhead", "BulkheadTicket")
+    bt.addField("breaker",  "BreakerTicket")
+    bt.optimizePadding()
+    bt.assertMaxSize(32)
+    const hTicket = bt.layoutHash()
+    const _t = bt.finish()
+
+    // 3) Context: flat stack blackboard (ValueStruct, 0 boxing, 0 heap).
+    let bc = TypeBuilder.begin("SynthRpcContext", "Kor")
+    bc.setKind("ValueStruct")
+    bc.addField("priority",            "u8")
+    bc.addField("deadlineNs",          "u64")
+    bc.addField("remainingDeadlineNs", "u64")
+    bc.addField("attemptIdx",          "u32")
+    bc.optimizePadding()
+    const hCtx = bc.layoutHash()
+    const _c = bc.finish()
+
+    // 4) Tunables: Pod struct compatible with ITunableSource<SynthRpcTunables>.
+    let bn = TypeBuilder.begin("SynthRpcTunables", "Kor")
+    bn.setKind("ValueStruct")
+    bn.addField("emissionIntervalNs", "u64")
+    bn.addField("burstCapacity",      "u64")
+    bn.addField("maxConcurrent",      "u64")
+    bn.addField("failureThreshold",   "u64")
+    bn.addField("openDurationNs",     "u64")
+    bn.optimizePadding()
+    const hTun = bn.layoutHash()
+    const _n = bn.finish()
+
+    // Canonical 64-bit certificate hash over all 4 synthesized schemas.
+    return hState ^ (hTicket *% 0x9E3779B97F4A7C15) ^ (hCtx *% 0xBF58476D1CE4E5B9) ^ hTun
+}
+
+export meta const SYNTH_RPC_CERT_HASH: i64 = synthDefaultRpcPipeline()
+
+// =============================================================================
+// 3. Zero-Boilerplate Helpers via PR #218 `meta for` + `state.(f.name)`
+// =============================================================================
+
+// Reads field count at compile time from any synthesized state/context type.
+export func synthFieldCount<T>(): i32 {
+    let n: i32 = 0
+    meta for _f in Type<T>.fields {
+        n += 1
+    }
+    return n
+}
+
+// Generic live-tunable poll helper (uses cycle-free ITunableSource<T>).
+export func pollTunables<T, S: ITunableSource<T>>(inout src: S): T => src.pollLatest()
