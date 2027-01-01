@@ -1,0 +1,281 @@
+module std.policy.guards
+
+import core.atomic { Atomic, Ordering }
+import std.policy.traits {
+    GuardOutcome,
+    PolicyHotRealm,
+    PolicyPureRealm
+}
+
+// =============================================================================
+// 1. Policy Error & Linear Guard Tickets (Zero `uninit()`, Static E0303 Proof)
+// =============================================================================
+
+export enum PolicyErr: u8 {
+    DeadlineExceeded  = 1,
+    RateLimited       = 2,
+    BulkheadFull      = 3,
+    CircuitOpen       = 4,
+    OpFailed          = 5,
+    AllAttemptsFailed = 6,
+    SealViolation     = 7
+}
+
+export enum BreakerState: u8 {
+    Closed   = 0,
+    Open     = 1,
+    HalfOpen = 2
+}
+
+export linear class DeadlineTicket {
+    export entered: bool
+}
+
+export linear class GcraTicket {
+    export allowed: bool
+}
+
+export linear class BulkheadTicket {
+    export slotId: u64
+}
+
+export linear class BreakerTicket {
+    export probe: bool
+}
+
+export linear class NoOpTicket {
+    export unused: u8
+}
+
+// =============================================================================
+// 2. Call-Scope Guard: `CallDeadlineGuard` (Phase 15)
+// =============================================================================
+
+export struct CallDeadlineGuard {
+    private budgetNs: u64
+
+    realm PolicyPureRealm
+    export static pure func new(budgetNs: u64): CallDeadlineGuard =>
+        CallDeadlineGuard { budgetNs: budgetNs }
+
+    realm PolicyPureRealm
+    export pure in func enter(nowNs: u64, deadlineNs: u64): DeadlineTicket ! PolicyErr {
+        if deadlineNs != 0 && nowNs >= deadlineNs {
+            throw PolicyErr.DeadlineExceeded
+        }
+        return DeadlineTicket { entered: true }
+    }
+
+    realm PolicyPureRealm
+    export pure in func remainingNs(nowNs: u64, deadlineNs: u64): u64 {
+        if deadlineNs == 0 { return this.budgetNs }
+        if nowNs >= deadlineNs { return 0 }
+        return deadlineNs - nowNs
+    }
+
+    realm PolicyPureRealm
+    export pure in func leave(move ticket: DeadlineTicket, outcome: GuardOutcome) {
+        consume(move ticket)
+    }
+}
+
+// =============================================================================
+// 3. Call-Scope Guard: Lock-Free GCRA Rate Limiter (Phase 20)
+//    Exact Generic Cell Rate Algorithm using Atomic<u64> TAT.
+//    Live-tunable burstCapacity & emissionIntervalNs with 0 locks, 0 heap.
+// =============================================================================
+
+export class GcraGuard {
+    private tatNs: Atomic<u64>
+    private allowedCount: Atomic<u64>
+    private rejectedCount: Atomic<u64>
+
+    realm PolicyPureRealm
+    export static pure func new(): GcraGuard =>
+        GcraGuard {
+            tatNs: Atomic<u64>.new(0),
+            allowedCount: Atomic<u64>.new(0),
+            rejectedCount: Atomic<u64>.new(0)
+        }
+
+    export in func allowedTotal(): u64 => raw { this.allowedCount.load(Ordering.Relaxed) }
+    export in func rejectedTotal(): u64 => raw { this.rejectedCount.load(Ordering.Relaxed) }
+
+    realm PolicyHotRealm
+    export inout func enter(
+        nowNs: u64,
+        emissionIntervalNs: u64,
+        burstCapacity: u64
+    ): GcraTicket ! PolicyErr uses { Atomic } {
+        if emissionIntervalNs == 0 || burstCapacity == 0 {
+            raw { const _ = this.allowedCount.fetchAdd(1, Ordering.Relaxed) }
+            return GcraTicket { allowed: true }
+        }
+        const delayVariation = emissionIntervalNs *% burstCapacity
+        let curTat = raw { this.tatNs.load(Ordering.Acquire) }
+        while true {
+            const newTat = if curTat > nowNs {
+                curTat +% emissionIntervalNs
+            } else {
+                nowNs +% emissionIntervalNs
+            }
+            const allowAt = if newTat > delayVariation {
+                newTat - delayVariation
+            } else {
+                0
+            }
+            if nowNs < allowAt {
+                raw { const _ = this.rejectedCount.fetchAdd(1, Ordering.Relaxed) }
+                throw PolicyErr.RateLimited
+            }
+            const obs = raw { this.tatNs.compareExchangeWeak(curTat, newTat, Ordering.AcqRel) }
+            if obs == curTat {
+                raw { const _ = this.allowedCount.fetchAdd(1, Ordering.Relaxed) }
+                return GcraTicket { allowed: true }
+            }
+            curTat = obs
+        }
+        throw PolicyErr.RateLimited
+    }
+
+    realm PolicyPureRealm
+    export pure in func leave(move ticket: GcraTicket, outcome: GuardOutcome) {
+        consume(move ticket)
+    }
+}
+
+// =============================================================================
+// 4. Call-Scope Guard: Lock-Free Bulkhead Concurrency Gate (Phase 30)
+// =============================================================================
+
+export class BulkheadGuard {
+    private active: Atomic<u64>
+    private acquiresVal: Atomic<u64>
+    private rejectedVal: Atomic<u64>
+
+    realm PolicyPureRealm
+    export static pure func new(): BulkheadGuard =>
+        BulkheadGuard {
+            active: Atomic<u64>.new(0),
+            acquiresVal: Atomic<u64>.new(0),
+            rejectedVal: Atomic<u64>.new(0)
+        }
+
+    export in func activeCount(): u64 => raw { this.active.load(Ordering.Acquire) }
+    export in func acquires(): u64 => raw { this.acquiresVal.load(Ordering.Relaxed) }
+    export in func rejections(): u64 => raw { this.rejectedVal.load(Ordering.Relaxed) }
+
+    realm PolicyHotRealm
+    export inout func enter(maxConcurrent: u64): BulkheadTicket ! PolicyErr uses { Atomic } {
+        let cur = raw { this.active.load(Ordering.Acquire) }
+        while true {
+            if cur >= maxConcurrent {
+                raw { const _ = this.rejectedVal.fetchAdd(1, Ordering.Relaxed) }
+                throw PolicyErr.BulkheadFull
+            }
+            const obs = raw { this.active.compareExchangeWeak(cur, cur + 1, Ordering.AcqRel) }
+            if obs == cur {
+                raw { const _ = this.acquiresVal.fetchAdd(1, Ordering.Relaxed) }
+                return BulkheadTicket { slotId: cur + 1 }
+            }
+            cur = obs
+        }
+        throw PolicyErr.BulkheadFull
+    }
+
+    realm PolicyHotRealm
+    export inout func leave(move ticket: BulkheadTicket, outcome: GuardOutcome) uses { Atomic } {
+        consume(move ticket)
+        raw { const _ = this.active.fetchSub(1, Ordering.AcqRel) }
+    }
+}
+
+// =============================================================================
+// 5. Attempt-Scope Guard: Lock-Free Circuit Breaker (Phase 40)
+//    Runs fresh on EVERY attempt inside the retry driver.
+// =============================================================================
+
+export class CircuitBreakerGuard {
+    private stateVal: Atomic<u64>      // 0=Closed, 1=Open, 2=HalfOpen
+    private failuresVal: Atomic<u64>
+    private openedAtNs: Atomic<u64>
+    private samplesVal: Atomic<u64>
+
+    realm PolicyPureRealm
+    export static pure func new(): CircuitBreakerGuard =>
+        CircuitBreakerGuard {
+            stateVal: Atomic<u64>.new(0),
+            failuresVal: Atomic<u64>.new(0),
+            openedAtNs: Atomic<u64>.new(0),
+            samplesVal: Atomic<u64>.new(0)
+        }
+
+    export in func state(): BreakerState {
+        const s = raw { this.stateVal.load(Ordering.Acquire) }
+        if s == 1 { return BreakerState.Open }
+        if s == 2 { return BreakerState.HalfOpen }
+        return BreakerState.Closed
+    }
+
+    export in func samples(): u64 => raw { this.samplesVal.load(Ordering.Relaxed) }
+    export in func failures(): u64 => raw { this.failuresVal.load(Ordering.Relaxed) }
+
+    realm PolicyHotRealm
+    export inout func enter(nowNs: u64, openDurationNs: u64): BreakerTicket ! PolicyErr uses { Atomic } {
+        const s = raw { this.stateVal.load(Ordering.Acquire) }
+        if s == 1 {
+            const openedAt = raw { this.openedAtNs.load(Ordering.Acquire) }
+            if nowNs < (openedAt +% openDurationNs) {
+                throw PolicyErr.CircuitOpen
+            }
+            const _ = raw { this.stateVal.compareExchange(1, 2, Ordering.AcqRel) }
+            return BreakerTicket { probe: true }
+        }
+        return BreakerTicket { probe: s == 2 }
+    }
+
+    realm PolicyHotRealm
+    export inout func leave(
+        move ticket: BreakerTicket,
+        outcome: GuardOutcome,
+        nowNs: u64,
+        failureThreshold: u64
+    ) uses { Atomic } {
+        const isProbe = ticket.probe
+        consume(move ticket)
+        raw { const _ = this.samplesVal.fetchAdd(1, Ordering.Relaxed) }
+        if outcome == GuardOutcome.Succeeded {
+            raw {
+                this.failuresVal.store(0, Ordering.Release)
+                if isProbe {
+                    this.stateVal.store(0, Ordering.Release)
+                }
+            }
+        } else if outcome == GuardOutcome.Failed {
+            const fails = raw { this.failuresVal.fetchAdd(1, Ordering.AcqRel) } + 1
+            if fails >= failureThreshold || isProbe {
+                raw {
+                    this.openedAtNs.store(nowNs, Ordering.Release)
+                    this.stateVal.store(1, Ordering.Release)
+                }
+            }
+        }
+    }
+}
+
+// =============================================================================
+// 6. ZST No-Op Attempt Guard (Phase 70)
+// =============================================================================
+
+export struct NoOpAttemptGuard {
+    realm PolicyPureRealm
+    export static pure func new(): NoOpAttemptGuard => NoOpAttemptGuard {}
+
+    realm PolicyPureRealm
+    export pure in func enter(): NoOpTicket => NoOpTicket { unused: 0 }
+
+    realm PolicyPureRealm
+    export pure in func leave(move ticket: NoOpTicket, outcome: GuardOutcome) {
+        consume(move ticket)
+    }
+}
