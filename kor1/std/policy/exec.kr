@@ -1,0 +1,226 @@
+module std.policy.exec
+
+import std.alloc.core { HeapAlloc }
+import std.channel.sync { WatchRx }
+import std.policy.guards {
+    BulkheadGuard,
+    CallDeadlineGuard,
+    CircuitBreakerGuard,
+    GcraGuard,
+    PolicyErr
+}
+import std.policy.traits { GuardOutcome, PolicyPureRealm }
+
+// =============================================================================
+// 1. Flat Stack Context, Pod Tunables (`WatchRx` hot-swap), and Policy State
+// =============================================================================
+
+export struct RpcContext {
+    export priority: u8
+    export deadlineNs: u64
+    export remainingDeadlineNs: u64
+    export attemptIdx: u32
+    export traceEvents: u32
+
+    realm PolicyPureRealm
+    export static pure func new(priority: u8, deadlineNs: u64): RpcContext =>
+        RpcContext {
+            priority: priority,
+            deadlineNs: deadlineNs,
+            remainingDeadlineNs: 0,
+            attemptIdx: 0,
+            traceEvents: 0
+        }
+}
+
+// Plain Pod struct for wait-free WatchRx<RpcTunables> hot-swap (0 locks, 0 heap).
+export struct RpcTunables {
+    export emissionIntervalNs: u64
+    export burstCapacity: u64
+    export maxConcurrent: u64
+    export failureThreshold: u64
+    export openDurationNs: u64
+    export maxAttempts: u32
+
+    realm PolicyPureRealm
+    export static pure func defaults(): RpcTunables =>
+        RpcTunables {
+            emissionIntervalNs: 1000,
+            burstCapacity: 4,
+            maxConcurrent: 8,
+            failureThreshold: 3,
+            openDurationNs: 50000,
+            maxAttempts: 3
+        }
+}
+
+export class RpcPolicyState {
+    export deadline: CallDeadlineGuard
+    export gcra: GcraGuard
+    export bulkhead: BulkheadGuard
+    export breaker: CircuitBreakerGuard
+
+    realm PolicyPureRealm
+    export static pure func new(defaultBudgetNs: u64): RpcPolicyState =>
+        RpcPolicyState {
+            deadline: CallDeadlineGuard.new(defaultBudgetNs),
+            gcra: GcraGuard.new(),
+            bulkhead: BulkheadGuard.new(),
+            breaker: CircuitBreakerGuard.new()
+        }
+}
+
+export interface IRpcAction {
+    export inout func run(inout ctx: RpcContext): i32 ! PolicyErr
+}
+
+// =============================================================================
+// 2. Two-Layer Lexical `linear` Executor (Zero `uninit()`, Zero `enteredMask`!)
+//    - Call scope:    Deadline -> Gcra -> Bulkhead (entered ONCE per call).
+//    - Attempt scope: CircuitBreaker (entered FRESH per retry attempt).
+//    - Every `linear` ticket is consumed on BOTH success and error paths;
+//      omitting any `leave(...)` is a compile-time E0303 error.
+// =============================================================================
+
+func executeAttempt<Act: IRpcAction>(
+    inout state: RpcPolicyState,
+    in tun: RpcTunables,
+    inout ctx: RpcContext,
+    nowNs: u64,
+    inout action: Act
+): i32 ! PolicyErr uses { Atomic } {
+    const brkTok = state.breaker.enter(nowNs, tun.openDurationNs) catch (e) => {
+        throw e
+    }
+    let failed = false
+    let err = PolicyErr.OpFailed
+    const res = action.run(inout ctx) catch (e) => {
+        failed = true
+        err = e
+        0
+    }
+    if failed {
+        state.breaker.leave(move brkTok, GuardOutcome.Failed, nowNs, tun.failureThreshold)
+        throw err
+    }
+    state.breaker.leave(move brkTok, GuardOutcome.Succeeded, nowNs, tun.failureThreshold)
+    return res
+}
+
+func driveAttempts<Act: IRpcAction>(
+    inout state: RpcPolicyState,
+    in tun: RpcTunables,
+    inout ctx: RpcContext,
+    nowNs: u64,
+    inout action: Act
+): i32 ! PolicyErr uses { Atomic } {
+    const limit: u32 = if tun.maxAttempts > 0 { tun.maxAttempts } else { 1 }
+    let attempt: u32 = 0
+    while attempt < limit {
+        ctx.attemptIdx = attempt
+        let failed = false
+        let lastErr = PolicyErr.OpFailed
+        const val = executeAttempt<Act>(inout state, tun, inout ctx, nowNs, inout action) catch (e) => {
+            lastErr = e
+            failed = true
+            0
+        }
+        if !failed {
+            return val
+        }
+        if lastErr == PolicyErr.CircuitOpen || attempt + 1 >= limit {
+            throw lastErr
+        }
+        attempt += 1
+    }
+    throw PolicyErr.AllAttemptsFailed
+}
+
+func runUnderBulkhead<Act: IRpcAction>(
+    inout state: RpcPolicyState,
+    in tun: RpcTunables,
+    inout ctx: RpcContext,
+    nowNs: u64,
+    inout action: Act
+): i32 ! PolicyErr uses { Atomic } {
+    const bhTok = state.bulkhead.enter(tun.maxConcurrent) catch (e) => {
+        throw e
+    }
+    let failed = false
+    let err = PolicyErr.OpFailed
+    const res = driveAttempts<Act>(inout state, tun, inout ctx, nowNs, inout action) catch (e) => {
+        failed = true
+        err = e
+        0
+    }
+    if failed {
+        state.bulkhead.leave(move bhTok, GuardOutcome.Failed)
+        throw err
+    }
+    state.bulkhead.leave(move bhTok, GuardOutcome.Succeeded)
+    return res
+}
+
+func runUnderGcra<Act: IRpcAction>(
+    inout state: RpcPolicyState,
+    in tun: RpcTunables,
+    inout ctx: RpcContext,
+    nowNs: u64,
+    inout action: Act
+): i32 ! PolicyErr uses { Atomic } {
+    const gcraTok = state.gcra.enter(nowNs, tun.emissionIntervalNs, tun.burstCapacity) catch (e) => {
+        throw e
+    }
+    let failed = false
+    let err = PolicyErr.OpFailed
+    const res = runUnderBulkhead<Act>(inout state, tun, inout ctx, nowNs, inout action) catch (e) => {
+        failed = true
+        err = e
+        0
+    }
+    if failed {
+        state.gcra.leave(move gcraTok, GuardOutcome.Failed)
+        throw err
+    }
+    state.gcra.leave(move gcraTok, GuardOutcome.Succeeded)
+    return res
+}
+
+export func executeRpcCall<Act: IRpcAction>(
+    inout state: RpcPolicyState,
+    in tun: RpcTunables,
+    inout ctx: RpcContext,
+    nowNs: u64,
+    inout action: Act
+): i32 ! PolicyErr uses { Atomic } {
+    const dlTok = state.deadline.enter(nowNs, ctx.deadlineNs) catch (e) => {
+        throw e
+    }
+    ctx.remainingDeadlineNs = state.deadline.remainingNs(nowNs, ctx.deadlineNs)
+    let failed = false
+    let err = PolicyErr.OpFailed
+    const res = runUnderGcra<Act>(inout state, tun, inout ctx, nowNs, inout action) catch (e) => {
+        failed = true
+        err = e
+        0
+    }
+    if failed {
+        state.deadline.leave(move dlTok, GuardOutcome.Failed)
+        throw err
+    }
+    state.deadline.leave(move dlTok, GuardOutcome.Succeeded)
+    return res
+}
+
+// Wait-free WatchRx live-tuned entrypoint (0 locks, 0 heap allocation).
+export func executeLiveTuned<Act: IRpcAction>(
+    inout state: RpcPolicyState,
+    inout liveTunables: WatchRx<RpcTunables, HeapAlloc>,
+    inout ctx: RpcContext,
+    nowNs: u64,
+    inout action: Act
+): i32 ! PolicyErr uses { Atomic } {
+    const _ = liveTunables.acquireLatest()
+    const snap = raw { liveTunables.borrowLatest().* }
+    return try executeRpcCall<Act>(inout state, snap, inout ctx, nowNs, inout action)
+}

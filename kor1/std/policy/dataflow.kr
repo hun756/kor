@@ -1,0 +1,149 @@
+module std.policy.dataflow
+
+import std.alloc.core { CACHE_LINE_BYTES }
+import std.policy.traits {
+    CAP_BLOCKING,
+    CAP_DETERMINISTIC,
+    CAP_HEAP_ALLOC,
+    CAP_LOCK_FREE,
+    CAP_NOOP,
+    CAP_STATELESS,
+    PolicyPhase,
+    PolicyPureRealm
+}
+import std.str { Str }
+
+// =============================================================================
+// 1. Two-Layer Execution Scope (`GuardScope`)
+//    - Call:    entered once per operation (Deadline, Gcra, Bulkhead).
+//    - Attempt: entered fresh on every retry/hedge attempt (Breaker, Trace).
+// =============================================================================
+
+export enum GuardScope: u8 {
+    Call    = 0,
+    Attempt = 1
+}
+
+// =============================================================================
+// 2. Canonical Certificate (`PolicyCertificate`)
+//    Order-independent FNV/SplitMix canonical hash + cache-line & budget facts.
+// =============================================================================
+
+export struct PolicyCertificate {
+    export callGuardCount: u8
+    export attemptGuardCount: u8
+    export eliminatedNoOps: u8
+    export eliminatedZstStates: u8
+    export stateBytes: usize
+    export contextBytes: usize
+    export tunablesBytes: usize
+    export worstStateCacheLines: usize
+    export providesMask: u64
+    export isDeterministic: bool
+    export isHardRealtime: bool
+    export canonicalHash: u64
+}
+
+export struct SlotInfo {
+    export nameHash: u64
+    export scope: GuardScope
+    export phase: PolicyPhase
+    export provides: u64
+    export stateBytes: usize
+}
+
+realm PolicyPureRealm
+export pure func mixCertHash(acc: u64, v: u64): u64 {
+    let h = acc ^ (v +% 0x9E3779B97F4A7C15 +% (acc << 6) +% (acc >> 2))
+    h = (h ^ (h >> 30)) *% 0xBF58476D1CE4E5B9
+    h = (h ^ (h >> 27)) *% 0x94D049BB133111EB
+    return h ^ (h >> 31)
+}
+
+realm PolicyPureRealm
+export pure func hashStr(acc: u64, s: Str): u64 {
+    let h = mixCertHash(acc, s.len.toU64())
+    for i in 0..s.len {
+        h = mixCertHash(h, s[i].toU64())
+    }
+    return h
+}
+
+realm PolicyPureRealm
+export pure func slotSortKey(in s: SlotInfo): u64 =>
+    (s.scope.toU8().toU64() << 56) | (s.phase.toU8().toU64() << 48) | (s.nameHash & 0x0000FFFFFFFFFFFF)
+
+// Computes a deterministic, input-order-independent PolicyCertificate over
+// up to N slot descriptors (sorts by `(scope, phase, nameHash)` before hashing).
+realm PolicyPureRealm
+export pure func buildCertificate(
+    domainId: u32,
+    driverProvides: u64,
+    slots: SlotInfo[],
+    contextBytes: usize,
+    tunablesBytes: usize
+): PolicyCertificate {
+    let allProvides: u64 = driverProvides
+    let callCount: u8 = 0
+    let attemptCount: u8 = 0
+    let noOpCount: u8 = 0
+    let zstCount: u8 = if (driverProvides & CAP_STATELESS) != 0 { 1 } else { 0 }
+    let totalStateBytes: usize = 0
+
+    // Accumulate order-independent XOR-sum of per-slot canonical hashes.
+    let callHashAcc: u64 = 0
+    let attemptHashAcc: u64 = 0
+
+    for i in 0..slots.len {
+        const s = slots[i]
+        allProvides = allProvides | s.provides
+
+        if (s.provides & CAP_NOOP) != 0 {
+            noOpCount += 1
+            zstCount += 1
+        } else {
+            let sh: u64 = mixCertHash(s.nameHash, s.scope.toU8().toU64())
+            sh = mixCertHash(sh, s.phase.toU8().toU64())
+            sh = mixCertHash(sh, s.provides)
+            if s.scope == GuardScope.Call {
+                callCount += 1
+                callHashAcc = callHashAcc ^ sh
+            } else {
+                attemptCount += 1
+                attemptHashAcc = attemptHashAcc ^ sh
+            }
+            if (s.provides & CAP_STATELESS) != 0 || s.stateBytes == 0 {
+                zstCount += 1
+            } else {
+                totalStateBytes += s.stateBytes
+            }
+        }
+    }
+
+    let certHash: u64 = 0x504F4C4943595F56
+    certHash = mixCertHash(certHash, domainId.toU64())
+    certHash = mixCertHash(certHash, allProvides)
+    certHash = mixCertHash(certHash, callHashAcc)
+    certHash = mixCertHash(certHash, attemptHashAcc)
+
+    const worstLines: usize = if totalStateBytes == 0 {
+        0
+    } else {
+        1 + (totalStateBytes - 1) / CACHE_LINE_BYTES
+    }
+
+    return PolicyCertificate {
+        callGuardCount: callCount,
+        attemptGuardCount: attemptCount,
+        eliminatedNoOps: noOpCount,
+        eliminatedZstStates: zstCount,
+        stateBytes: totalStateBytes,
+        contextBytes: contextBytes,
+        tunablesBytes: tunablesBytes,
+        worstStateCacheLines: worstLines,
+        providesMask: allProvides,
+        isDeterministic: (allProvides & CAP_DETERMINISTIC) != 0 && (allProvides & CAP_BLOCKING) == 0,
+        isHardRealtime: (allProvides & CAP_LOCK_FREE) != 0 && (allProvides & (CAP_BLOCKING | CAP_HEAP_ALLOC)) == 0,
+        canonicalHash: certHash
+    }
+}

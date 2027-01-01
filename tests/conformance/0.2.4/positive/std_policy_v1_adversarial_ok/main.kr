@@ -1,0 +1,221 @@
+// #expect_result(42)
+module conformance.std_policy_v1_adversarial_ok
+
+import std.channel.sync { watchPair }
+import std.policy.dataflow {
+    GuardScope,
+    SlotInfo,
+    buildCertificate,
+    hashStr
+}
+import std.policy.exec {
+    IRpcAction,
+    RpcContext,
+    RpcPolicyState,
+    RpcTunables,
+    executeLiveTuned,
+    executeRpcCall
+}
+import std.policy.guards { BreakerState, PolicyErr }
+import std.policy.traits {
+    CAP_BLOCKING,
+    CAP_BREAKER,
+    CAP_BULKHEAD,
+    CAP_DEADLINE,
+    CAP_DETERMINISTIC,
+    CAP_HEAP_ALLOC,
+    CAP_LOCK_FREE,
+    CAP_NOOP,
+    CAP_RATE_LIMIT,
+    CAP_RETRY,
+    CAP_STATELESS,
+    CAP_TRACE,
+    PackSeal,
+    PolicyPhase
+}
+
+class FlakyAction: IRpcAction {
+    export failFirst: u32
+    export calls: u32
+
+    export inout func run(inout ctx: RpcContext): i32 ! PolicyErr {
+        this.calls += 1
+        if this.calls <= this.failFirst {
+            throw PolicyErr.OpFailed
+        }
+        return 42 + ctx.attemptIdx.toI32()
+    }
+}
+
+class AlwaysOkAction: IRpcAction {
+    export inout func run(inout ctx: RpcContext): i32 ! PolicyErr => 7
+}
+
+class AlwaysFailAction: IRpcAction {
+    export inout func run(inout ctx: RpcContext): i32 ! PolicyErr {
+        throw PolicyErr.OpFailed
+    }
+}
+
+// 1. Call vs Attempt semantics: 3-attempt retry must enter Bulkhead ONCE and
+//    CircuitBreaker 3 times, leaving activeCount() == 0.
+func testCallVsAttemptSemantics(): i32 uses { Atomic } {
+    let st = RpcPolicyState.new(10000)
+    let tun = RpcTunables.defaults()
+    let ctx = RpcContext.new(1, 50000)
+    let act = FlakyAction { failFirst: 2, calls: 0 }
+
+    const res = executeRpcCall<FlakyAction>(inout st, tun, inout ctx, 1000, inout act) catch (e) => {
+        return 1
+    }
+    if res != 44 { return 2 }
+    if act.calls != 3 { return 3 }
+    if st.bulkhead.acquires() != 1 || st.bulkhead.activeCount() != 0 { return 4 }
+    if st.breaker.samples() != 3 || st.breaker.state() != BreakerState.Closed { return 5 }
+    return 0
+}
+
+// 2. Unwind & CircuitBreaker trip + HalfOpen probe recovery
+func testBreakerTripAndRecovery(): i32 uses { Atomic } {
+    let st = RpcPolicyState.new(10000)
+    let tun = RpcTunables.defaults()
+    tun.failureThreshold = 2
+    tun.maxAttempts = 1
+    tun.openDurationNs = 5000
+    tun.emissionIntervalNs = 0
+    let ctx = RpcContext.new(0, 100000)
+    let fail = AlwaysFailAction {}
+
+    let e1 = false
+    const _r1 = executeRpcCall<AlwaysFailAction>(inout st, tun, inout ctx, 1000, inout fail) catch (e) => {
+        e1 = e == PolicyErr.OpFailed
+        0
+    }
+    if !e1 || st.bulkhead.activeCount() != 0 { return 10 }
+
+    let e2 = false
+    const _r2 = executeRpcCall<AlwaysFailAction>(inout st, tun, inout ctx, 1100, inout fail) catch (e) => {
+        e2 = e == PolicyErr.OpFailed
+        0
+    }
+    if !e2 || st.breaker.state() != BreakerState.Open || st.bulkhead.activeCount() != 0 { return 11 }
+
+    // Call while open must fail immediately with CircuitOpen and unwind Bulkhead to 0.
+    let eOpen = false
+    let ok = AlwaysOkAction {}
+    const _r3 = executeRpcCall<AlwaysOkAction>(inout st, tun, inout ctx, 2000, inout ok) catch (e) => {
+        eOpen = e == PolicyErr.CircuitOpen
+        0
+    }
+    if !eOpen || st.bulkhead.activeCount() != 0 { return 12 }
+
+    // After openDurationNs elapses, HalfOpen probe succeeds and closes breaker.
+    const _r4 = executeRpcCall<AlwaysOkAction>(inout st, tun, inout ctx, 7000, inout ok) catch (e) => {
+        return 13
+    }
+    if st.breaker.state() != BreakerState.Closed || st.bulkhead.activeCount() != 0 { return 14 }
+    return 0
+}
+
+// 3. Wait-free WatchRx<RpcTunables> hot-swap: burst 1 -> 5 with zero locks
+func testLiveTunedHotSwap(): i32 uses { Alloc.Heap, Atomic, Reclaim.Memory } {
+    let initTun = RpcTunables.defaults()
+    initTun.burstCapacity = 1
+    initTun.emissionIntervalNs = 10000
+    initTun.maxAttempts = 1
+    let wp = watchPair<RpcTunables>(initTun) catch (e) => { return 20 }
+    let wTx = move wp.tx
+    let wRx = move wp.rx
+
+    let st = RpcPolicyState.new(10000)
+    let ctx = RpcContext.new(0, 100000)
+    let ok = AlwaysOkAction {}
+
+    // Burst=1 allows 1 request, rejects 2nd with RateLimited.
+    const _a = executeLiveTuned<AlwaysOkAction>(inout st, inout wRx, inout ctx, 1000, inout ok) catch (e) => {
+        return 21
+    }
+    let limited = false
+    const _b = executeLiveTuned<AlwaysOkAction>(inout st, inout wRx, inout ctx, 1001, inout ok) catch (e) => {
+        limited = e == PolicyErr.RateLimited
+        0
+    }
+    if !limited { return 22 }
+
+    // Hot-swap burstCapacity to 5 -> next calls succeed immediately with 0 locks.
+    let nextTun = initTun
+    nextTun.burstCapacity = 5
+    const _ver = wTx.publish(nextTun)
+    for k in 0..4 {
+        const _v = executeLiveTuned<AlwaysOkAction>(inout st, inout wRx, inout ctx, 1002 + k.toU64(), inout ok) catch (e) => {
+            return 23 + k.toI32()
+        }
+    }
+    return 0
+}
+
+// 4. Order-independent canonical PolicyCertificate, NoOp/ZST elimination, PackSeal
+func testCertificatesAndSeals(): i32 {
+    const sDeadline = SlotInfo {
+        nameHash: hashStr(0, "deadline"), scope: GuardScope.Call,
+        phase: PolicyPhase.Deadline, provides: CAP_DEADLINE | CAP_LOCK_FREE | CAP_DETERMINISTIC, stateBytes: 8
+    }
+    const sRate = SlotInfo {
+        nameHash: hashStr(0, "rate"), scope: GuardScope.Call,
+        phase: PolicyPhase.Rate, provides: CAP_RATE_LIMIT | CAP_LOCK_FREE | CAP_DETERMINISTIC, stateBytes: 24
+    }
+    const sBulk = SlotInfo {
+        nameHash: hashStr(0, "bulkhead"), scope: GuardScope.Call,
+        phase: PolicyPhase.Bulkhead, provides: CAP_BULKHEAD | CAP_LOCK_FREE | CAP_DETERMINISTIC, stateBytes: 24
+    }
+    const sBrk = SlotInfo {
+        nameHash: hashStr(0, "breaker"), scope: GuardScope.Attempt,
+        phase: PolicyPhase.Breaker, provides: CAP_BREAKER | CAP_LOCK_FREE | CAP_DETERMINISTIC, stateBytes: 32
+    }
+    const sNoOp = SlotInfo {
+        nameHash: hashStr(0, "trace"), scope: GuardScope.Attempt,
+        phase: PolicyPhase.Trace, provides: CAP_NOOP | CAP_STATELESS | CAP_LOCK_FREE | CAP_DETERMINISTIC, stateBytes: 0
+    }
+
+    const orderA: SlotInfo[5] = [sDeadline, sRate, sBulk, sBrk, sNoOp]
+    const orderB: SlotInfo[5] = [sNoOp, sBrk, sBulk, sRate, sDeadline]
+    const drvCaps = CAP_RETRY | CAP_LOCK_FREE | CAP_DETERMINISTIC | CAP_STATELESS
+
+    const cA = buildCertificate(0, drvCaps, orderA[0..5], 24, 48)
+    const cB = buildCertificate(0, drvCaps, orderB[0..5], 24, 48)
+
+    if cA.canonicalHash != cB.canonicalHash { return 30 }
+    if cA.eliminatedNoOps != 1 || cA.eliminatedZstStates < 2 { return 31 }
+    if cA.callGuardCount != 3 || cA.attemptGuardCount != 1 { return 32 }
+    if !cA.isDeterministic || !cA.isHardRealtime { return 33 }
+
+    const sTrace = SlotInfo {
+        nameHash: hashStr(0, "trace"), scope: GuardScope.Attempt,
+        phase: PolicyPhase.Trace, provides: CAP_TRACE | CAP_LOCK_FREE | CAP_DETERMINISTIC, stateBytes: 8
+    }
+    const orderC: SlotInfo[5] = [sDeadline, sRate, sBulk, sBrk, sTrace]
+    const cC = buildCertificate(0, drvCaps, orderC[0..5], 24, 48)
+    if cC.canonicalHash == cA.canonicalHash { return 34 }
+
+    const prod = PackSeal.productionService()
+    const sim = PackSeal.deterministicSim()
+    const rt = PackSeal.hardRealtime()
+    if !prod.allows(cA.providesMask, 4, cA.stateBytes) { return 35 }
+    if !sim.allows(cA.providesMask, 4, cA.stateBytes) { return 36 }
+    if !rt.allows(cA.providesMask, 4, cA.stateBytes) { return 37 }
+    if rt.allows(cA.providesMask | CAP_BLOCKING, 4, cA.stateBytes) { return 38 }
+    if rt.allows(cA.providesMask | CAP_HEAP_ALLOC, 4, cA.stateBytes) { return 39 }
+    return 0
+}
+
+export func main(): i32 uses { Alloc.Heap, Atomic, Reclaim.Memory } {
+    let r = testCallVsAttemptSemantics()
+    if r != 0 { return r }
+    r = testBreakerTripAndRecovery()
+    if r != 0 { return r }
+    r = testLiveTunedHotSwap()
+    if r != 0 { return r }
+    r = testCertificatesAndSeals()
+    if r != 0 { return r }
+    return 42
+}
