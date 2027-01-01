@@ -26,9 +26,11 @@ import kir.ctx_types {
     fieldDefaultLambdaOf,
     fieldIndexByName,
     fieldTypeAt,
+    findFuncItem,
     findTypeItem,
     i64Of,
     isAggregateKir,
+    lambdaOf,
     pointeeOf,
     structOwner,
     typeTagOf
@@ -59,6 +61,7 @@ import kir.emit_ops { coerce, elemPtr, memStore }
 import kir.emit_flow {
     fieldPtr,
     headerPtr,
+    funcAddr,
     gammaTy,
     loadSlotIdx,
     memStoreUnaligned,
@@ -104,7 +107,7 @@ import kir.pat {
 }
 import kir.tymap { applySubst, fieldTyKir, plainStructTyOf, simdAppKir, isSimdAppTy, isUninitAppTy, tupleStructTyOf, uninitAppKir }
 import kir.tymap_extra { typeKirFromToks }
-import kir.tymap_types { ensureMonoType }
+import kir.tymap_types { ensureMonoFreeFunc, ensureMonoType }
 import kir.tymap_generics {
     enumItemOfTy,
     ensureVTable,
@@ -776,6 +779,48 @@ export func lowerAggregateCtorNode(
     return outV
 }
 
+func fnFieldTargetLambda(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    fitem: u32,
+    fval: EVal, mv: ModView): u32 uses { Alloc.Heap } {
+    if fitem.toUsize() >= c.module.items.len {
+        return NO_VAL
+    }
+    if c.module.items[fitem.toUsize()].genericCount == 0 {
+        return lambdaOf(c, fitem)
+    }
+    let gargs = List<TyId>.withCapacity(4)
+    defer {
+        (move gargs).free()
+    }
+    if fval.hi > fval.lo {
+        parseTypeArgsFromToks(
+            inout m,
+            inout c,
+            fval.lo.toUsize(),
+            fval.hi.toUsize(),
+            inout interner,
+            inout gargs, mv)
+        if !fillGenericDefaults(inout c, fitem, inout gargs) {
+            return NO_VAL
+        }
+    } else if c.types.activeSubst.len() > 0 {
+        const active = c.types.activeSubst.asSlice()
+        for ai in 0..active.len {
+            gargs.push(active[ai])
+        }
+    } else {
+        return NO_VAL
+    }
+    const mono = ensureMonoFreeFunc(inout m, inout c, fitem, gargs.asSlice(), inout interner)
+    if mono == NONE_MONO {
+        return NO_VAL
+    }
+    return c.types.mono.methods.asSlice()[mono.toUsize()].kirFuncIdx
+}
+
 export func lowerStructLitNode(
     inout m: KirModule,
     inout c: LCtx,
@@ -901,12 +946,15 @@ export func lowerStructLitNode(
             }
             let fval = badE()
             const valId = firstChildOf(mv.nodes, initId)
+            let fsemaField: TyId = TY_NONE
+            if fIdx != 0xFFFFFFFF {
+                fsemaField = semaFieldTyOf(m, inout c, structTy, fIdx)
+            }
             if valId != NO_NODE {
                 const savedHint = c.flow.declHint
                 if fIdx != 0xFFFFFFFF {
-                    const fsema = semaFieldTyOf(m, inout c, structTy, fIdx)
-                    if enumItemOfTy(c, fsema) != NO_ITEM || isTupleTy(c, fsema) {
-                        c.flow.declHint = fsema
+                    if enumItemOfTy(c, fsemaField) != NO_ITEM || isTupleTy(c, fsemaField) {
+                        c.flow.declHint = fsemaField
                     }
                 }
                 fval = hook.expr(
@@ -917,6 +965,15 @@ export func lowerStructLitNode(
                     fTy,
                     true, mv, inout hook)
                 c.flow.declHint = savedHint
+                if fsemaField != TY_NONE && c.types.pool.get(fsemaField).kind == TyKind.FnType && fval.v == NO_VAL && fval.sym != 0 {
+                    const fitem = findFuncItem(inout c, fval.sym)
+                    if fitem != NO_ITEM {
+                        const flam = fnFieldTargetLambda(inout m, inout c, inout interner, fitem, fval, mv)
+                        if flam != NO_VAL {
+                            fval = valE(fTy, funcAddr(inout m, inout c, flam, fTy))
+                        }
+                    }
+                }
             } else {
                 const bslot = bindFind(c, fsym)
                 if bslot != NO_SLOT {
