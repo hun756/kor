@@ -1,0 +1,476 @@
+// #expect_result(42)
+module conformance.std_cli_core_and_bind_adversarial_ok
+
+import std.cli.bind {
+    CliShell,
+    bindLongOptions,
+    parseBoolCli,
+    parseU64Cli,
+    renderCompletions,
+    renderHelp
+}
+import std.cli.core {
+    CliDiag,
+    CliDiagKind,
+    CliPureRealm,
+    ExitCode,
+    IConfigSource,
+    ICliSink,
+    IEnvSource,
+    IResponseLoader,
+    NoConfig,
+    NoEnv,
+    NoResponseFiles,
+    OptionHash,
+    levenshteinDistance
+}
+import std.cli.lexer {
+    CliToken,
+    LineLexer,
+    TokenKind,
+    classifySingleArg,
+    tokenizeArgsInto,
+    tokenizeLineInto
+}
+import std.cli.schema {
+    ArgSpec,
+    AppSchema,
+    BoundOption,
+    CliPositional,
+    EarlyAction,
+    OptionSpec,
+    OPT_CUMULATIVE,
+    OPT_FLAG,
+    OPT_GLOBAL,
+    OPT_REQUIRED,
+    ParseOutput,
+    SubcommandSpec,
+    ValueOrigin,
+    parseTokens
+}
+import std.list { List }
+
+// --- Adversarial test doubles (0 OS effects) ---
+
+struct FakeEnv : IEnvSource {
+    export hostVal: str?
+    export tty: bool
+    export noColor: bool
+    export termDumb: bool
+
+    export pure in func getVar(name: str): str? {
+        if name == "APP_HOST" { return this.hostVal }
+        if name == "NO_COLOR" {
+            if this.noColor { return "1" }
+            return null
+        }
+        if name == "TERM" {
+            if this.termDumb { return "dumb" }
+            return "xterm"
+        }
+        return null
+    }
+
+    export pure in func isTty(): bool => this.tty
+}
+
+struct FakeConfig : IConfigSource {
+    export configVal: str?
+
+    export pure in func getOption(longName: str): str? {
+        if longName == "host" { return this.configVal }
+        return null
+    }
+}
+
+struct FakeLoader : IResponseLoader {
+    export inout func loadResponseFile(path: str): str? {
+        if path == "inner.rsp" { return "--b 2" }
+        if path == "loop.rsp" { return "@loop.rsp" }
+        if path == "quoted.rsp" { return "--a \"hello world\" --c 7" }
+        return null
+    }
+}
+
+struct NullSink : ICliSink {
+    export inout func writeStr(text: str) {}
+    export inout func writeByte(b: u8) {}
+}
+
+class CaptureSink : ICliSink {
+    private buf: u8[256]
+    export count: usize
+    export escSeen: bool
+
+    export inout func writeStr(text: str) {
+        for i in 0..text.len {
+            if this.count < 256 {
+                this.buf[this.count] = text.bytes[i]
+                if text.bytes[i] == 27 { this.escSeen = true }
+                this.count += 1
+            }
+        }
+    }
+
+    export inout func writeByte(b: u8) {
+        if this.count < 256 {
+            this.buf[this.count] = b
+            if b == 27 { this.escSeen = true }
+            this.count += 1
+        }
+    }
+}
+
+struct BuildArgs {
+    export jobs: u64
+    export release: bool
+    export target: str
+}
+
+func makeToks(args: str[], inout loader: FakeLoader): List<CliToken> ! CliDiag uses { Alloc.Heap, loader.loadResponseFile } {
+    let out = List<CliToken>.new()
+    try tokenizeArgsInto<FakeLoader>(args, inout loader, inout out)
+    return move out
+}
+
+func emptyTokens(): List<CliToken> uses { Alloc.Heap } => List<CliToken>.new()
+
+func emptyOutput(): ParseOutput uses { Alloc.Heap } {
+    return ParseOutput {
+        earlyAction: .None,
+        matchedSubcommand: null,
+        presentLocalMask: 0,
+        presentGlobalMask: 0,
+        options: List<BoundOption>.new(),
+        positionals: List<CliPositional>.new()
+    }
+}
+
+// --- Test 1: early --help / -h / --version before required checks ---
+
+func testEarlyHelp(in schema: AppSchema): i32 uses { Alloc.Heap } {
+    let loader = FakeLoader {}
+    const env = FakeEnv { hostVal: null, tty: false, noColor: true, termDumb: false }
+    const cfg = FakeConfig { configVal: null }
+    const toks = makeToks(["--help"], inout loader) catch (e) => { return 90 }
+    const out = parseTokens<FakeEnv, FakeConfig>(schema, toks.asSlice(), env, cfg) catch (e) => {
+        return 91
+    }
+    if out.earlyAction != EarlyAction.Help { return 92 }
+
+    const toks2 = makeToks(["strict", "-h"], inout loader) catch (e) => { return 93 }
+    const out2 = parseTokens<FakeEnv, FakeConfig>(schema, toks2.asSlice(), env, cfg) catch (e) => {
+        return 94
+    }
+    if out2.earlyAction != EarlyAction.Help { return 95 }
+
+    const toks3 = makeToks(["strict", "--version"], inout loader) catch (e) => { return 96 }
+    const out3 = parseTokens<FakeEnv, FakeConfig>(schema, toks3.asSlice(), env, cfg) catch (e) => {
+        return 97
+    }
+    if out3.earlyAction != EarlyAction.Version { return 98 }
+    return 42
+}
+
+// --- Test 2: nested @file.rsp protection and order + recursion limit ---
+
+func testResponseFiles(in schema: AppSchema): i32 uses { Alloc.Heap } {
+    let loader = FakeLoader {}
+    const env = FakeEnv { hostVal: null, tty: false, noColor: true, termDumb: false }
+    const cfg = FakeConfig { configVal: null }
+    const toks = makeToks(["--a", "1", "@inner.rsp", "--c", "3"], inout loader) catch (e) => { return 90 }
+    const out = parseTokens<FakeEnv, FakeConfig>(schema, toks.asSlice(), env, cfg) catch (e) => {
+        return 91
+    }
+    if (out.lastValue(8) ?? "") != "1" { return 92 }
+    if (out.lastValue(9) ?? "") != "2" { return 93 }
+    if (out.lastValue(10) ?? "") != "3" { return 94 }
+
+    const qToks = makeToks(["@quoted.rsp"], inout loader) catch (e) => { return 95 }
+    const qOut = parseTokens<FakeEnv, FakeConfig>(schema, qToks.asSlice(), env, cfg) catch (e) => {
+        return 96
+    }
+    if (qOut.lastValue(8) ?? "") != "hello world" { return 97 }
+    if (qOut.lastValue(10) ?? "") != "7" { return 98 }
+
+    let loopCaught = false
+    let loopKind = CliDiagKind.ResponseFileNotFound
+    const _loop = makeToks(["@loop.rsp"], inout loader) catch (e) => {
+        loopCaught = true
+        loopKind = e.kind
+        emptyTokens()
+    }
+    if loopCaught && loopKind == CliDiagKind.ResponseFileDepthLimit { return 42 }
+    return 99
+}
+
+// --- Test 3: global options before subcommand ---
+
+func testGlobalBeforeSubcommand(in schema: AppSchema): i32 uses { Alloc.Heap } {
+    let loader = FakeLoader {}
+    const env = FakeEnv { hostVal: null, tty: false, noColor: true, termDumb: false }
+    const cfg = FakeConfig { configVal: null }
+    const toks = makeToks(["-v", "build", "--release", "main.kr"], inout loader) catch (e) => { return 90 }
+    const out = parseTokens<FakeEnv, FakeConfig>(schema, toks.asSlice(), env, cfg) catch (e) => {
+        return 91
+    }
+    if const sid = out.matchedSubcommand {
+        if sid != 1 { return 92 }
+    } else {
+        return 93
+    }
+    if out.countOf(0, true) != 1 { return 94 }
+    if (out.lastValue(0, true) ?? "") != "true" { return 95 }
+    if out.countOf(5, false) != 1 { return 96 }
+    if (out.lastValue(5, false) ?? "") != "true" { return 97 }
+    if (out.positional(0) ?? "") != "main.kr" { return 98 }
+    return 42
+}
+
+// --- Test 4: clustering, cumulative, attached values, --, negative numbers ---
+
+func testTokenShape(in schema: AppSchema): i32 uses { Alloc.Heap } {
+    let loader = FakeLoader {}
+    const env = FakeEnv { hostVal: null, tty: false, noColor: true, termDumb: false }
+    const cfg = FakeConfig { configVal: null }
+    const toks = makeToks(["-vvv", "-oout.bin", "--", "-42", "--not-an-opt", "-"], inout loader) catch (e) => { return 90 }
+    const out = parseTokens<FakeEnv, FakeConfig>(schema, toks.asSlice(), env, cfg) catch (e) => {
+        return 91
+    }
+    if out.countOf(0, true) != 3 { return 92 }
+    if (out.lastValue(6, false) ?? "") != "out.bin" { return 93 }
+    if out.positionals.len() != 3 { return 94 }
+    if (out.positional(0) ?? "") != "-42" { return 95 }
+    if (out.positional(1) ?? "") != "--not-an-opt" { return 96 }
+    if (out.positional(2) ?? "") != "-" { return 97 }
+
+    const negToks = makeToks(["--offset", "-42"], inout loader) catch (e) => { return 98 }
+    const negOut = parseTokens<FakeEnv, FakeConfig>(schema, negToks.asSlice(), env, cfg) catch (e) => {
+        return 99
+    }
+    if (negOut.lastValue(7, false) ?? "") != "-42" { return 100 }
+    return 42
+}
+
+// --- Test 5: 64-bit SAT conflict and requirement masks ---
+
+func testSatMasks(in schema: AppSchema): i32 uses { Alloc.Heap } {
+    let loader = FakeLoader {}
+    const env = FakeEnv { hostVal: null, tty: false, noColor: true, termDumb: false }
+    const cfg = FakeConfig { configVal: null }
+
+    const cToks = makeToks(["--json", "--yaml"], inout loader) catch (e) => { return 90 }
+    let cCaught = false
+    let cKind = CliDiagKind.InvalidValueFormat
+    const _conflict = parseTokens<FakeEnv, FakeConfig>(schema, cToks.asSlice(), env, cfg) catch (e) => {
+        cCaught = true
+        cKind = e.kind
+        emptyOutput()
+    }
+    if !cCaught || cKind != CliDiagKind.OptionConflict { return 91 }
+
+    const rToks = makeToks(["--tls-key"], inout loader) catch (e) => { return 93 }
+    let rCaught = false
+    let rKind = CliDiagKind.InvalidValueFormat
+    const _missing = parseTokens<FakeEnv, FakeConfig>(schema, rToks.asSlice(), env, cfg) catch (e) => {
+        rCaught = true
+        rKind = e.kind
+        emptyOutput()
+    }
+    if !rCaught || rKind != CliDiagKind.OptionRequirementMissing { return 94 }
+    return 42
+}
+
+// --- Test 6: precedence chain CLI > Env > Config > Default + pure realm ---
+
+func testPrecedence(in schema: AppSchema): i32 uses { Alloc.Heap } {
+    let loader = FakeLoader {}
+    const envWith = FakeEnv { hostVal: "env", tty: false, noColor: true, termDumb: false }
+    const envNone = FakeEnv { hostVal: null, tty: false, noColor: true, termDumb: false }
+    const cfgWith = FakeConfig { configVal: "cfg" }
+    const cfgNone = FakeConfig { configVal: null }
+    const empty = List<CliToken>.new()
+
+    const cliToks = makeToks(["--host", "cli"], inout loader) catch (e) => { return 90 }
+    const o1 = parseTokens<FakeEnv, FakeConfig>(schema, cliToks.asSlice(), envWith, cfgWith) catch (e) => { return 91 }
+    if (o1.lastValue(11) ?? "") != "cli" { return 92 }
+
+    const o2 = parseTokens<FakeEnv, FakeConfig>(schema, empty.asSlice(), envWith, cfgWith) catch (e) => { return 93 }
+    if (o2.lastValue(11) ?? "") != "env" { return 94 }
+    if o2.options.asSlice()[0].origin != ValueOrigin.Env { return 95 }
+
+    const o3 = parseTokens<FakeEnv, FakeConfig>(schema, empty.asSlice(), envNone, cfgWith) catch (e) => { return 96 }
+    if (o3.lastValue(11) ?? "") != "cfg" { return 97 }
+
+    const o4 = parseTokens<FakeEnv, FakeConfig>(schema, empty.asSlice(), envNone, cfgNone) catch (e) => { return 98 }
+    if (o4.lastValue(11) ?? "") != "def" { return 99 }
+    return 42
+}
+
+realm CliPureRealm
+func testPureRealm(): i32 {
+    if levenshteinDistance("release", "relase") != 1 { return 1 }
+    const tok = classifySingleArg("-42", 0)
+    if tok.kind != TokenKind.Arg { return 2 }
+    const tok2 = classifySingleArg("-", 1)
+    if tok2.kind != TokenKind.Arg { return 3 }
+    const tok3 = classifySingleArg("-.5", 2)
+    if tok3.kind != TokenKind.Arg { return 8 }
+    const h = OptionHash.of("--verbose")
+    if h == OptionHash.empty() { return 4 }
+    const env = NoEnv {}
+    if (env.getVar("NO_COLOR") ?? "") != "" { return 5 }
+    const cfg = NoConfig {}
+    if cfg.getOption("host") != null { return 6 }
+    let noRsp = NoResponseFiles {}
+    if noRsp.loadResponseFile("missing.rsp") != null { return 7 }
+    let sink = NullSink {}
+    const schema = AppSchema {
+        name: "pure",
+        version: "1.0.0",
+        description: "pure",
+        globalOptions: [OptionSpec.create(0, "verbose", 118, OPT_FLAG | OPT_CUMULATIVE | OPT_GLOBAL, "", "Global", null, null, 0, 0)],
+        rootOptions: [OptionSpec.create(5, "release", 0, OPT_FLAG, "Release", "Options", null, null, 0, 0)],
+        rootArgs: [],
+        subcommands: []
+    }
+    renderHelp<NoEnv, NullSink>(schema, null, env, inout sink)
+    return 42
+}
+
+// --- Test 7: stack Levenshtein suggestions ---
+
+func testSuggestions(in schema: AppSchema): i32 uses { Alloc.Heap } {
+    let loader = FakeLoader {}
+    const env = FakeEnv { hostVal: null, tty: false, noColor: true, termDumb: false }
+    const cfg = FakeConfig { configVal: null }
+    const toks = makeToks(["--relase"], inout loader) catch (e) => { return 90 }
+    let missCaught = false
+    let missKind = CliDiagKind.InvalidValueFormat
+    let missSug: str = ""
+    const _miss = parseTokens<FakeEnv, FakeConfig>(schema, toks.asSlice(), env, cfg) catch (e) => {
+        missCaught = true
+        missKind = e.kind
+        missSug = e.suggestion ?? ""
+        emptyOutput()
+    }
+    if !missCaught || missKind != CliDiagKind.UnrecognizedOption || missSug != "release" { return 91 }
+
+    const gToks = makeToks(["--xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"], inout loader) catch (e) => { return 94 }
+    let gCaught = false
+    let gKind = CliDiagKind.InvalidValueFormat
+    let gSugLen: usize = 1
+    const _garbage = parseTokens<FakeEnv, FakeConfig>(schema, gToks.asSlice(), env, cfg) catch (e) => {
+        gCaught = true
+        gKind = e.kind
+        const gs = e.suggestion ?? ""
+        gSugLen = gs.len
+        emptyOutput()
+    }
+    if !gCaught || gKind != CliDiagKind.UnrecognizedOption || gSugLen != 0 { return 95 }
+    return 42
+}
+
+// --- Test 8: meta for + out.(f.name) bindLongOptions<T> ---
+
+func testBindLongOptions(): i32 uses { Alloc.Heap } {
+    let loader = FakeLoader {}
+    const toks = makeToks(["--jobs=16", "--release", "--target=x86_64"], inout loader) catch (e) => { return 90 }
+    let args = BuildArgs { jobs: 0, release: false, target: "" }
+    bindLongOptions<BuildArgs>(toks.asSlice(), inout args) catch (e) => { return 91 }
+    if args.jobs != 16 { return 92 }
+    if !args.release { return 93 }
+    if args.target != "x86_64" { return 94 }
+
+    const badToks = makeToks(["--relase"], inout loader) catch (e) => { return 95 }
+    let bCaught = false
+    let bKind = CliDiagKind.InvalidValueFormat
+    let bSug: str = ""
+    const _bad = bindLongOptions<BuildArgs>(badToks.asSlice(), inout args) catch (e) => {
+        bCaught = true
+        bKind = e.kind
+        bSug = e.suggestion ?? ""
+    }
+    if !bCaught || bKind != CliDiagKind.UnrecognizedOption || bSug != "release" { return 96 }
+    return 42
+}
+
+func testRendering(in schema: AppSchema): i32 uses { Alloc.Heap } {
+    let sink = CaptureSink { buf: [0; 256], count: 0, escSeen: false }
+    const plainEnv = FakeEnv { hostVal: null, tty: true, noColor: false, termDumb: false }
+    renderHelp<FakeEnv, CaptureSink>(schema, null, plainEnv, inout sink)
+    if !sink.escSeen || sink.count == 0 { return 90 }
+
+    let sink2 = CaptureSink { buf: [0; 256], count: 0, escSeen: false }
+    const noColorEnv = FakeEnv { hostVal: null, tty: true, noColor: true, termDumb: false }
+    renderHelp<FakeEnv, CaptureSink>(schema, null, noColorEnv, inout sink2)
+    if sink2.escSeen { return 91 }
+
+    let cSink = CaptureSink { buf: [0; 256], count: 0, escSeen: false }
+    renderCompletions<CaptureSink>(schema, CliShell.Bash, inout cSink)
+    if cSink.count == 0 { return 92 }
+    let fSink = CaptureSink { buf: [0; 256], count: 0, escSeen: false }
+    renderCompletions<CaptureSink>(schema, CliShell.Fish, inout fSink)
+    if fSink.count == 0 { return 93 }
+    let zSink = CaptureSink { buf: [0; 256], count: 0, escSeen: false }
+    renderCompletions<CaptureSink>(schema, CliShell.Zsh, inout zSink)
+    if zSink.count == 0 { return 94 }
+    let pSink = CaptureSink { buf: [0; 256], count: 0, escSeen: false }
+    renderCompletions<CaptureSink>(schema, CliShell.PowerShell, inout pSink)
+    if pSink.count == 0 { return 95 }
+    return 42
+}
+
+func main(): i32 uses { Alloc.Heap } {
+    if (parseU64Cli("16") ?? 0) != 16 { return 1 }
+    if parseU64Cli("999999999999999999999999") != null { return 2 }
+    if !(parseBoolCli("yes") ?? false) { return 3 }
+    if parseBoolCli("maybe") != null { return 4 }
+
+    const schema = AppSchema {
+        name: "korc",
+        version: "1.0.0",
+        description: "KOR compiler",
+        globalOptions: [
+            OptionSpec.create(0, "verbose", 118, OPT_FLAG | OPT_CUMULATIVE | OPT_GLOBAL, "Verbose output", "Global", null, null, 0, 0)
+        ],
+        rootOptions: [
+            OptionSpec.create(1, "json", 0, OPT_FLAG, "JSON output", "Output", null, null, ((1 as u64) << 2), 0),
+            OptionSpec.create(2, "yaml", 0, OPT_FLAG, "YAML output", "Output", null, null, ((1 as u64) << 1), 0),
+            OptionSpec.create(3, "tls-key", 0, OPT_FLAG, "TLS key", "Security", null, null, 0, ((1 as u64) << 4)),
+            OptionSpec.create(4, "tls-cert", 0, OPT_FLAG, "TLS cert", "Security", null, null, 0, 0),
+            OptionSpec.create(5, "release", 114, OPT_FLAG, "Release build", "Build", null, null, 0, 0),
+            OptionSpec.create(6, "out", 111, 0, "Output path", "Output", null, null, 0, 0),
+            OptionSpec.create(7, "offset", 0, 0, "Offset", "Options", null, null, 0, 0),
+            OptionSpec.create(8, "a", 0, 0, "Option a", "Options", null, null, 0, 0),
+            OptionSpec.create(9, "b", 0, 0, "Option b", "Options", null, null, 0, 0),
+            OptionSpec.create(10, "c", 0, 0, "Option c", "Options", null, null, 0, 0),
+            OptionSpec.create(11, "host", 0, 0, "Host", "Options", "def", "APP_HOST", 0, 0)
+        ],
+        rootArgs: [],
+        subcommands: [
+            SubcommandSpec.create(1, "build", "Build project", [
+                OptionSpec.create(5, "release", 114, OPT_FLAG, "Release build", "Build", null, null, 0, 0)
+            ], [
+                ArgSpec { name: "input", description: "Input file", required: true, variadic: false, defaultVal: null }
+            ]),
+            SubcommandSpec.create(2, "strict", "Strict command", [
+                OptionSpec.create(12, "token", 0, OPT_REQUIRED, "Auth token", "Auth", null, null, 0, 0)
+            ], [
+                ArgSpec { name: "target", description: "Target", required: true, variadic: false, defaultVal: null }
+            ])
+        ]
+    }
+
+    if testEarlyHelp(schema) != 42 { return 10 }
+    if testResponseFiles(schema) != 42 { return 11 }
+    if testGlobalBeforeSubcommand(schema) != 42 { return 12 }
+    if testTokenShape(schema) != 42 { return 13 }
+    if testSatMasks(schema) != 42 { return 14 }
+    if testPrecedence(schema) != 42 { return 15 }
+    if testPureRealm() != 42 { return 16 }
+    if testSuggestions(schema) != 42 { return 17 }
+    if testBindLongOptions() != 42 { return 18 }
+    if testRendering(schema) != 42 { return 19 }
+    return 42
+}

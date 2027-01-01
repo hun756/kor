@@ -1,0 +1,497 @@
+module std.cli.schema
+
+import std.cli.core {
+    CLI_MAX_OPTIONS,
+    CliDiag,
+    CliDiagKind,
+    CliPureRealm,
+    ExitCode,
+    IConfigSource,
+    IEnvSource,
+    OptionHash,
+    levenshteinDistance
+}
+import std.cli.lexer { CliToken, TokenKind }
+import std.list { List }
+import std.str { sliceBytes }
+
+export type OptIndex = u8 in 0..=63
+
+export meta const OPT_NONE: u16 = 0
+export meta const OPT_REQUIRED: u16 = 1 << 0
+export meta const OPT_HIDDEN: u16 = 1 << 1
+export meta const OPT_FLAG: u16 = 1 << 2
+export meta const OPT_CUMULATIVE: u16 = 1 << 3
+export meta const OPT_ALLOW_MULTIPLE: u16 = 1 << 4
+export meta const OPT_GLOBAL: u16 = 1 << 5
+
+export struct OptionSpec {
+    export id: OptIndex
+    export longName: str
+    export longHash: OptionHash
+    export shortChar: u8
+    export flags: u16
+    export category: str
+    export description: str
+    export defaultVal: str?
+    export envVar: str?
+    export conflictsMask: u64
+    export requiresMask: u64
+
+    realm CliPureRealm
+    export static pure func create(
+        id: OptIndex,
+        longName: str,
+        shortChar: u8 = 0,
+        flags: u16 = OPT_NONE,
+        description: str = "",
+        category: str = "Options",
+        defaultVal: str?= null,
+        envVar: str?= null,
+        conflictsMask: u64 = 0,
+        requiresMask: u64 = 0
+    ): OptionSpec =>
+    OptionSpec {
+        id: id, longName: longName, longHash: OptionHash.of(longName),
+        shortChar: shortChar, flags: flags, category: category,
+        description: description, defaultVal: defaultVal, envVar: envVar,
+        conflictsMask: conflictsMask, requiresMask: requiresMask
+    }
+
+    @inline(.always) export pure in func bit(): u64 => (1 as u64) << this.id.toU64()
+    @inline(.always) export pure in func isFlag(): bool => (this.flags & OPT_FLAG) != 0
+    @inline(.always) export pure in func isRequired(): bool => (this.flags & OPT_REQUIRED) != 0
+    @inline(.always) export pure in func isHidden(): bool => (this.flags & OPT_HIDDEN) != 0
+    @inline(.always) export pure in func isCumulative(): bool => (this.flags & OPT_CUMULATIVE) != 0
+    @inline(.always) export pure in func allowMultiple(): bool => (this.flags & OPT_ALLOW_MULTIPLE) != 0
+    @inline(.always) export pure in func isGlobal(): bool => (this.flags & OPT_GLOBAL) != 0
+}
+
+export struct ArgSpec {
+    export name: str
+    export description: str
+    export required: bool
+    export variadic: bool
+    export defaultVal: str?
+}
+
+export struct SubcommandSpec {
+    export id: u16
+    export name: str
+    export nameHash: OptionHash
+    export alias: str
+    export description: str
+    export options: OptionSpec[]
+    export args: ArgSpec[]
+
+    realm CliPureRealm
+    export static pure func create(
+        id: u16,
+        name: str,
+        description: str,
+        options: OptionSpec[],
+        args: ArgSpec[],
+        alias: str = ""
+    ): SubcommandSpec =>
+    SubcommandSpec {
+        id: id, name: name, nameHash: OptionHash.of(name), alias: alias,
+        description: description, options: options, args: args
+    }
+}
+
+export struct AppSchema {
+    export name: str
+    export version: str
+    export description: str
+    export globalOptions: OptionSpec[]
+    export rootOptions: OptionSpec[]
+    export rootArgs: ArgSpec[]
+    export subcommands: SubcommandSpec[]
+}
+
+export enum EarlyAction: u8 {
+    None = 0,
+    Help = 1,
+    Version = 2
+}
+
+export enum ValueOrigin: u8 {
+    Cli = 1,
+    Env = 2,
+    Config = 3,
+    Default = 4
+}
+
+export struct BoundOption {
+    export optId: OptIndex
+    export isGlobal: bool
+    export value: str
+    export origin: ValueOrigin
+    export rawIndex: u32
+}
+
+export struct CliPositional {
+    export text: str
+}
+
+export class ParseOutput {
+    export earlyAction: EarlyAction
+    export matchedSubcommand: u16?
+    export presentLocalMask: u64
+    export presentGlobalMask: u64
+    export options: List<BoundOption>
+    export positionals: List<CliPositional>
+
+    export in func countOf(optId: OptIndex, isGlobal: bool = false): u32 {
+        let hits: u32 = 0
+        const s = this.options.asSlice()
+        for i in 0..s.len {
+            if s[i].optId == optId && s[i].isGlobal == isGlobal { hits += 1 }
+        }
+        return hits
+    }
+
+    export in func lastValue(optId: OptIndex, isGlobal: bool = false): str? {
+        const s = this.options.asSlice()
+        let i = s.len
+        while i > 0 {
+            i -= 1
+            if s[i].optId == optId && s[i].isGlobal == isGlobal { return s[i].value }
+        }
+        return null
+    }
+
+    export in func positional(idx: usize): str? {
+        if idx < this.positionals.len() { return this.positionals.asSlice()[idx].text }
+        return null
+    }
+}
+
+pure func findOptLong(opts: OptionSpec[], name: str): usize? {
+    const h = OptionHash.of(name)
+    for i in 0..opts.len {
+        if opts[i].longHash == h && opts[i].longName == name { return i }
+    }
+    return null
+}
+
+pure func findOptShort(opts: OptionSpec[], ch: u8): usize? {
+    if ch == 0 { return null }
+    for i in 0..opts.len {
+        if opts[i].shortChar == ch { return i }
+    }
+    return null
+}
+
+pure func suggestOption(localOpts: OptionSpec[], globalOpts: OptionSpec[], typo: str): str? {
+    let bestStr: str = ""
+    let bestDist: u32 = 4
+    for pass in 0..2 {
+        const arr = if pass == 0 { localOpts } else { globalOpts }
+        for i in 0..arr.len {
+            if arr[i].isHidden() { continue }
+            const d = levenshteinDistance(typo, arr[i].longName)
+            if d < bestDist {
+                bestDist = d
+                bestStr = arr[i].longName
+            }
+        }
+    }
+    if bestDist < 4 { return bestStr }
+    return null
+}
+
+pure func findSubcommand(subs: SubcommandSpec[], name: str): usize? {
+    const h = OptionHash.of(name)
+    for i in 0..subs.len {
+        if subs[i].nameHash == h && subs[i].name == name { return i }
+        if subs[i].alias.len > 0 && subs[i].alias == name { return i }
+    }
+    return null
+}
+
+// =============================================================================
+// ANA AYRIŞTIRICI (`parseTokens`)
+// =============================================================================
+
+pure func optionSpecAt(isGlobal: bool, globals: OptionSpec[], locals: OptionSpec[], idx: usize): OptionSpec {
+    if isGlobal { return globals[idx] }
+    return locals[idx]
+}
+
+export func parseTokens<
+E: IEnvSource.{getVar},
+C: IConfigSource.{getOption}
+>(
+    in schema: AppSchema,
+    tokens: CliToken[],
+    in env: E,
+    in cfg: C
+): ParseOutput ! CliDiag uses { Alloc.Heap, env.getVar, cfg.getOption } {
+    let out = ParseOutput {
+        earlyAction: .None,
+        matchedSubcommand: null,
+        presentLocalMask: 0,
+        presentGlobalMask: 0,
+        options: List<BoundOption>.new(),
+        positionals: List<CliPositional>.new()
+    }
+
+    // 1) Alt komut keşfi: önceki global opsiyonları atlayıp ilk pozisyonelde subcommand ara!
+    let subIdx: usize?= null
+    let subTokPos: usize = tokens.len
+    if schema.subcommands.len > 0 {
+        let k: usize = 0
+        while k < tokens.len {
+            const t = tokens[k]
+            if t.kind == .EndOfOptions { break }
+            if t.kind == .Arg {
+                if const found = findSubcommand(schema.subcommands, t.name) {
+                    subIdx = found
+                    subTokPos = k
+                    out.matchedSubcommand = schema.subcommands[found].id
+                }
+                break
+            }
+            if t.kind == .LongOpt && !t.hasInlineVal {
+                if const gi = findOptLong(schema.globalOptions, t.name) {
+                    if !schema.globalOptions[gi].isFlag() { k += 2; continue }
+                }
+            }
+            k += 1
+        }
+    }
+
+    const activeOpts = if const si = subIdx { schema.subcommands[si].options } else { schema.rootOptions }
+    const activeArgs = if const si = subIdx { schema.subcommands[si].args } else { schema.rootArgs }
+
+    // 2) Token tüketimi (tek geçiş, kümeleme + bitişik kısa değer `-ofile` + `--` korumalı):
+    let idx: usize = 0
+    let afterEnd = false
+    while idx < tokens.len {
+        if idx == subTokPos { idx += 1; continue }
+        const tok = tokens[idx]
+
+        if afterEnd || tok.kind == .Arg {
+            out.positionals.push(CliPositional { text: tok.name })
+            idx += 1
+            continue
+        }
+        if tok.kind == .EndOfOptions {
+            afterEnd = true
+            idx += 1
+            continue
+        }
+
+        if tok.kind == .LongOpt {
+            if tok.name == "help" { out.earlyAction = .Help; return move out }
+            if tok.name == "version" { out.earlyAction = .Version; return move out }
+
+            let isGlobal = false
+            let specIdx = findOptLong(activeOpts, tok.name)
+            if specIdx == null {
+                specIdx = findOptLong(schema.globalOptions, tok.name)
+                isGlobal = specIdx != null
+            }
+            let si: usize = 0
+            if const found = specIdx {
+                si = found
+            } else {
+                throw CliDiag {
+                    kind: .UnrecognizedOption, exitCode: ExitCode.usageErr(),
+                    tokenIndex: tok.rawIndex, subject: tok.name, detail: "",
+                    suggestion: suggestOption(activeOpts, schema.globalOptions, tok.name)
+                }
+            }
+            const spec = optionSpecAt(isGlobal, schema.globalOptions, activeOpts, si)
+            const mask = if isGlobal { out.presentGlobalMask } else { out.presentLocalMask }
+            if !spec.allowMultiple() && !spec.isCumulative() && (mask & spec.bit()) != 0 {
+                throw CliDiag {
+                    kind: .DuplicateOption, exitCode: ExitCode.usageErr(),
+                    tokenIndex: tok.rawIndex, subject: spec.longName, detail: "", suggestion: null
+                }
+            }
+
+            let val: str = "true"
+            if spec.isFlag() {
+                if tok.hasInlineVal { val = tok.value }
+                idx += 1
+            } else if tok.hasInlineVal {
+                val = tok.value
+                idx += 1
+            } else {
+                if idx + 1 >= tokens.len || tokens[idx + 1].kind != .Arg {
+                    throw CliDiag {
+                        kind: .MissingOptionValue, exitCode: ExitCode.usageErr(),
+                        tokenIndex: tok.rawIndex, subject: spec.longName, detail: "", suggestion: null
+                    }
+                }
+                val = tokens[idx + 1].name
+                idx += 2
+            }
+
+            if isGlobal { out.presentGlobalMask = out.presentGlobalMask | spec.bit() } else {
+                out.presentLocalMask =
+                out.presentLocalMask |
+                spec.bit() }
+            out.options.push(BoundOption {
+                    optId: spec.id, isGlobal: isGlobal, value: val, origin: .Cli, rawIndex: tok.rawIndex
+                })
+            continue
+        }
+
+        // Kısa opsiyon & kümeleme (`-vvv`, `-abc`, `-o=val`, `-oval`):
+        const chars = tok.name
+        let c: usize = 0
+        let consumedNext = false
+        while c < chars.len {
+            const ch = chars.bytes[c]
+            if ch == 104 { out.earlyAction = .Help; return move out }
+            if ch == 86 { out.earlyAction = .Version; return move out }
+
+            let isGlobal = false
+            let specIdx = findOptShort(activeOpts, ch)
+            if specIdx == null {
+                specIdx = findOptShort(schema.globalOptions, ch)
+                isGlobal = specIdx != null
+            }
+            let si: usize = 0
+            if const found = specIdx {
+                si = found
+            } else {
+                throw CliDiag {
+                    kind: .UnrecognizedShort, exitCode: ExitCode.usageErr(),
+                    tokenIndex: tok.rawIndex, subject: sliceBytes(chars, c, c + 1),
+                    detail: "", suggestion: null
+                }
+            }
+            const spec = optionSpecAt(isGlobal, schema.globalOptions, activeOpts, si)
+            const mask = if isGlobal { out.presentGlobalMask } else { out.presentLocalMask }
+            if !spec.allowMultiple() && !spec.isCumulative() && (mask & spec.bit()) != 0 {
+                throw CliDiag {
+                    kind: .DuplicateOption, exitCode: ExitCode.usageErr(),
+                    tokenIndex: tok.rawIndex, subject: spec.longName, detail: "", suggestion: null
+                }
+            }
+
+            let val: str = "true"
+            if spec.isFlag() {
+                if c + 1 == chars.len && tok.hasInlineVal { val = tok.value }
+            } else if c + 1 < chars.len {
+                val = sliceBytes(chars, c + 1, chars.len)
+                c = chars.len
+            } else if tok.hasInlineVal {
+                val = tok.value
+            } else {
+                if idx + 1 >= tokens.len || tokens[idx + 1].kind != .Arg {
+                    throw CliDiag {
+                        kind: .MissingOptionValue, exitCode: ExitCode.usageErr(),
+                        tokenIndex: tok.rawIndex, subject: spec.longName, detail: "", suggestion: null
+                    }
+                }
+                val = tokens[idx + 1].name
+                consumedNext = true
+            }
+
+            if isGlobal { out.presentGlobalMask = out.presentGlobalMask | spec.bit() } else {
+                out.presentLocalMask =
+                out.presentLocalMask |
+                spec.bit() }
+            out.options.push(BoundOption {
+                    optId: spec.id, isGlobal: isGlobal, value: val, origin: .Cli, rawIndex: tok.rawIndex
+                })
+            c += 1
+        }
+        if consumedNext { idx += 2 } else { idx += 1 }
+    }
+
+    // 3) Öncelik katmanları: CLI > Env > Config > Default
+    for pass in 0..2 {
+        const isGlobal = pass == 1
+        const opts = if isGlobal { schema.globalOptions } else { activeOpts }
+        for i in 0..opts.len {
+            const spec = opts[i]
+            const mask = if isGlobal { out.presentGlobalMask } else { out.presentLocalMask }
+            if (mask & spec.bit()) != 0 { continue }
+
+            if const evName = spec.envVar {
+                if const evVal = env.getVar(evName) {
+                    if evVal.len > 0 {
+                        if isGlobal { out.presentGlobalMask = out.presentGlobalMask | spec.bit() } else {
+                            out.presentLocalMask =
+                            out.presentLocalMask |
+                            spec.bit() }
+                        out.options.push(BoundOption {
+                                optId: spec.id, isGlobal: isGlobal, value: evVal, origin: ValueOrigin.Env, rawIndex: 0
+                            })
+                        continue
+                    }
+                }
+            }
+            if const cv = cfg.getOption(spec.longName) {
+                if isGlobal { out.presentGlobalMask = out.presentGlobalMask | spec.bit() } else {
+                    out.presentLocalMask =
+                    out.presentLocalMask |
+                    spec.bit() }
+                out.options.push(BoundOption {
+                        optId: spec.id, isGlobal: isGlobal, value: cv, origin: ValueOrigin.Config, rawIndex: 0
+                    })
+                continue
+            }
+            if const dv = spec.defaultVal {
+                if isGlobal { out.presentGlobalMask = out.presentGlobalMask | spec.bit() } else {
+                    out.presentLocalMask =
+                    out.presentLocalMask |
+                    spec.bit() }
+                out.options.push(BoundOption {
+                        optId: spec.id, isGlobal: isGlobal, value: dv, origin: ValueOrigin.Default, rawIndex: 0
+                    })
+                continue
+            }
+        }
+    }
+
+    // 4) O(1) 64-Bit SAT Çakışma, Gereksinim & Zorunluluk Denetimi!
+    for i in 0..activeOpts.len {
+        const spec = activeOpts[i]
+        const present = (out.presentLocalMask & spec.bit()) != 0
+        if spec.isRequired() && !present {
+            throw CliDiag {
+                kind: .RequiredOptionMissing, exitCode: ExitCode.usageErr(),
+                tokenIndex: 0, subject: spec.longName, detail: "", suggestion: null
+            }
+        }
+        if present {
+            const hitConflict = out.presentLocalMask & spec.conflictsMask
+            if hitConflict != 0 {
+                const otherBit = hitConflict.trailingZeros().toU8()
+                const otherName = if otherBit.toUsize() < activeOpts.len { activeOpts[otherBit.toUsize()].longName } else { "" }
+                throw CliDiag {
+                    kind: .OptionConflict, exitCode: ExitCode.usageErr(),
+                    tokenIndex: 0, subject: spec.longName, detail: otherName, suggestion: null
+                }
+            }
+            const missingReq = spec.requiresMask & ~out.presentLocalMask
+            if missingReq != 0 {
+                const reqBit = missingReq.trailingZeros().toU8()
+                const reqName = if reqBit.toUsize() < activeOpts.len { activeOpts[reqBit.toUsize()].longName } else { "" }
+                throw CliDiag {
+                    kind: .OptionRequirementMissing, exitCode: ExitCode.usageErr(),
+                    tokenIndex: 0, subject: spec.longName, detail: reqName, suggestion: null
+                }
+            }
+        }
+    }
+
+    // 5) Zorunlu pozisyonel argüman denetimi:
+    for i in 0..activeArgs.len {
+        if activeArgs[i].required && i >= out.positionals.len() {
+            throw CliDiag {
+                kind: .RequiredArgMissing, exitCode: ExitCode.usageErr(),
+                tokenIndex: 0, subject: activeArgs[i].name, detail: "", suggestion: null
+            }
+        }
+    }
+
+    return move out
+}

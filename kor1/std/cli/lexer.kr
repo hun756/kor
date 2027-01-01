@@ -1,0 +1,177 @@
+module std.cli.lexer
+
+import std.cli.core {
+    CLI_MAX_RSP_DEPTH,
+    CliDiag,
+    CliDiagKind,
+    CliPureRealm,
+    ExitCode,
+    IResponseLoader
+}
+import std.list { List }
+import std.str { findByte, sliceBytes }
+
+export enum TokenKind: u8 {
+    Arg = 1,
+    LongOpt = 2,
+    ShortOpt = 3,
+    EndOfOptions = 4
+}
+
+export struct CliToken {
+    export kind: TokenKind
+    export hasInlineVal: bool
+    export name: str
+    export value: str
+    export rawIndex: u32
+}
+
+@inline(.always)
+pure func isDigit(b: u8): bool => b >= 48 && b <= 57
+
+@inline(.always)
+pure func isWs(b: u8): bool => b == 32 || b == 9 || b == 10 || b == 13
+
+// `-42` ve `-.5` sayılarını kısa opsiyon sanmaktan kurtarır; tek `-` (stdin) Arg kalır!
+realm CliPureRealm
+export pure func classifySingleArg(arg: str, rawIndex: u32): CliToken {
+    if arg.len == 2 && arg.bytes[0] == 45 && arg.bytes[1] == 45 {
+        return CliToken { kind: .EndOfOptions, hasInlineVal: false, name: arg, value: "", rawIndex: rawIndex }
+    }
+    if arg.len > 2 && arg.bytes[0] == 45 && arg.bytes[1] == 45 {
+        const body = sliceBytes(arg, 2, arg.len)
+        const eq = findByte(body, 61)
+        if eq >= 0 {
+            const ueq = eq.toUsize()
+            return CliToken {
+                kind: .LongOpt, hasInlineVal: true,
+                name: sliceBytes(body, 0, ueq),
+                value: sliceBytes(body, ueq + 1, body.len),
+                rawIndex: rawIndex
+            }
+        }
+        return CliToken { kind: .LongOpt, hasInlineVal: false, name: body, value: "", rawIndex: rawIndex }
+    }
+    if arg.len >= 2 && arg.bytes[0] == 45 {
+        const b1 = arg.bytes[1]
+        const isNegNum = isDigit(b1) || (b1 == 46 && arg.len >= 3 && isDigit(arg.bytes[2]))
+        if !isNegNum {
+            const body = sliceBytes(arg, 1, arg.len)
+            const eq = findByte(body, 61)
+            if eq >= 0 {
+                const ueq = eq.toUsize()
+                return CliToken {
+                    kind: .ShortOpt, hasInlineVal: true,
+                    name: sliceBytes(body, 0, ueq),
+                    value: sliceBytes(body, ueq + 1, body.len),
+                    rawIndex: rawIndex
+                }
+            }
+            return CliToken { kind: .ShortOpt, hasInlineVal: false, name: body, value: "", rawIndex: rawIndex }
+        }
+    }
+    return CliToken { kind: .Arg, hasInlineVal: false, name: arg, value: "", rawIndex: rawIndex }
+}
+
+// 0-Heap çekme-tabanlı (pull) satır sözcükleyici (response file & REPL için!):
+export struct LineLexer {
+    private src: str
+    private pos: usize
+
+    realm CliPureRealm
+    export static pure func over(src: str): LineLexer => LineLexer { src: src, pos: 0 }
+
+    realm CliPureRealm
+    export pure inout func nextWord(): str? {
+        const n = this.src.len
+        loop {
+            while this.pos < n && isWs(this.src.bytes[this.pos]) { this.pos += 1 }
+            if this.pos >= n { return null }
+            if this.src.bytes[this.pos] == 35 {
+                while this.pos < n && this.src.bytes[this.pos] != 10 { this.pos += 1 }
+                continue
+            }
+            break
+        }
+        const first = this.src.bytes[this.pos]
+        if first == 34 || first == 39 {
+            const quote = first
+            this.pos += 1
+            const start = this.pos
+            while this.pos < n && this.src.bytes[this.pos] != quote { this.pos += 1 }
+            const end = this.pos
+            if this.pos < n { this.pos += 1 }
+            return sliceBytes(this.src, start, end)
+        }
+        const start = this.pos
+        while this.pos < n && !isWs(this.src.bytes[this.pos]) { this.pos += 1 }
+        return sliceBytes(this.src, start, this.pos)
+    }
+}
+
+// DÜZELTİLMİŞ `@file.rsp` özyinelemeli genişletme: `out` sonuna ekler.
+export func tokenizeLineInto<L: IResponseLoader.{loadResponseFile}>(
+    line: str,
+    inout loader: L,
+    inout out: List<CliToken>,
+    depth: u8 = 0
+): void ! CliDiag uses { Alloc.Heap, loader.loadResponseFile } {
+    if depth > CLI_MAX_RSP_DEPTH {
+        throw CliDiag {
+            kind: .ResponseFileDepthLimit, exitCode: ExitCode.usageErr(),
+            tokenIndex: out.len().toU32(), subject: "", detail: "", suggestion: null
+        }
+    }
+    let lex = LineLexer.over(line)
+    loop {
+        const nextOpt = lex.nextWord()
+        if nextOpt == null { break }
+        const w = nextOpt ?? ""
+        if w.len > 1 && w.bytes[0] == 64 {
+            const path = sliceBytes(w, 1, w.len)
+            const bodyOpt = loader.loadResponseFile(path)
+            if bodyOpt == null {
+                throw CliDiag {
+                    kind: .ResponseFileNotFound, exitCode: ExitCode.noInput(),
+                    tokenIndex: out.len().toU32(), subject: path, detail: "", suggestion: null
+                }
+            }
+            const body = bodyOpt ?? ""
+            try tokenizeLineInto(body, inout loader, inout out, depth + 1)
+            continue
+        }
+        out.push(classifySingleArg(w, out.len().toU32()))
+    }
+}
+
+export func tokenizeArgsInto<L: IResponseLoader.{loadResponseFile}>(
+    args: str[],
+    inout loader: L,
+    inout out: List<CliToken>,
+    enableResponseFiles: bool = true
+): void ! CliDiag uses { Alloc.Heap, loader.loadResponseFile } {
+    let seenEnd = false
+    for i in 0..args.len {
+        const a = args[i]
+        if !seenEnd && enableResponseFiles && a.len > 1 && a.bytes[0] == 64 {
+            const path = sliceBytes(a, 1, a.len)
+            const bodyOpt = loader.loadResponseFile(path)
+            if bodyOpt == null {
+                throw CliDiag {
+                    kind: .ResponseFileNotFound, exitCode: ExitCode.noInput(),
+                    tokenIndex: i.toU32(), subject: path, detail: "", suggestion: null
+                }
+            }
+            const body = bodyOpt ?? ""
+            try tokenizeLineInto(body, inout loader, inout out, 1)
+            continue
+        }
+        if seenEnd {
+            out.push(CliToken { kind: .Arg, hasInlineVal: false, name: a, value: "", rawIndex: i.toU32() })
+        } else {
+            const tok = classifySingleArg(a, i.toU32())
+            if tok.kind == .EndOfOptions { seenEnd = true }
+            out.push(tok)
+        }
+    }
+}
