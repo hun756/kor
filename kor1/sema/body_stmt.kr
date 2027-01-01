@@ -456,6 +456,168 @@ export func walkGuardNode(
     return noDiv()
 }
 
+func parseBodyMetaInt(s: Str): i64 {
+    if s.len == 0 {
+        return 0
+    }
+    if s.len > 2 && s[0] == b'0' && (s[1] == b'x' || s[1] == b'X') {
+        let acc: i64 = 0
+        for i in 2..s.len {
+            const c = s[i]
+            if c == b'_' { continue }
+            if c >= b'0' && c <= b'9' {
+                acc = acc * 16 + (c - b'0').toI64()
+            } else if c >= b'a' && c <= b'f' {
+                acc = acc * 16 + (c - b'a').toI64() + 10
+            } else if c >= b'A' && c <= b'F' {
+                acc = acc * 16 + (c - b'A').toI64() + 10
+            }
+        }
+        return acc
+    }
+    let acc: i64 = 0
+    for i in 0..s.len {
+        const c = s[i]
+        if c == b'_' { continue }
+        if c >= b'0' && c <= b'9' {
+            acc = acc * 10 + (c - b'0').toI64()
+        }
+    }
+    return acc
+}
+
+func lookupMetaConstVal(prog: SemaProgram, sym: u32, inout found: bool): i64 {
+    found = false
+    if sym == 0 {
+        return 0
+    }
+    const syms = prog.metaSyms.asSlice()
+    const vals = prog.metaVals.asSlice()
+    let i = syms.len
+    while i > 0 {
+        i -= 1
+        if syms[i] == sym {
+            found = true
+            return vals[i]
+        }
+    }
+    return 0
+}
+
+func evalBodyMetaAtom(prog: SemaProgram, c: BCtx, inout pos: usize, stop: usize, inout ok: bool): i64 {
+    skipTrivia(c.toks, inout pos)
+    if pos >= stop {
+        ok = false
+        return 0
+    }
+    if tokIs(c.src, c.toks, pos, "(") {
+        pos += 1
+        const v = evalBodyMetaOr(prog, c, inout pos, stop, inout ok)
+        skipTrivia(c.toks, inout pos)
+        if pos < stop && tokIs(c.src, c.toks, pos, ")") {
+            pos += 1
+        } else {
+            ok = false
+        }
+        return v
+    }
+    if tokIs(c.src, c.toks, pos, "!") {
+        pos += 1
+        const v = evalBodyMetaAtom(prog, c, inout pos, stop, inout ok)
+        return if v == 0 { 1 } else { 0 }
+    }
+    if tokIs(c.src, c.toks, pos, "-") {
+        pos += 1
+        return 0 - evalBodyMetaAtom(prog, c, inout pos, stop, inout ok)
+    }
+    if tokIs(c.src, c.toks, pos, "true") {
+        pos += 1
+        return 1
+    }
+    if tokIs(c.src, c.toks, pos, "false") {
+        pos += 1
+        return 0
+    }
+    const tk = c.toks[pos]
+    if tk.kind == TokKind.IntLit {
+        pos += 1
+        return parseBodyMetaInt(c.src[tk.start..(tk.start + tk.len.toUsize())])
+    }
+    if tk.kind == TokKind.Ident {
+        pos += 1
+        let found = false
+        const v = lookupMetaConstVal(prog, tk.sym, inout found)
+        if !found {
+            ok = false
+        }
+        return v
+    }
+    ok = false
+    return 0
+}
+
+func evalBodyMetaCmp(prog: SemaProgram, c: BCtx, inout pos: usize, stop: usize, inout ok: bool): i64 {
+    let lhs = evalBodyMetaAtom(prog, c, inout pos, stop, inout ok)
+    skipTrivia(c.toks, inout pos)
+    if pos < stop {
+        if tokIs(c.src, c.toks, pos, "==") {
+            pos += 1
+            const rhs = evalBodyMetaAtom(prog, c, inout pos, stop, inout ok)
+            return if lhs == rhs { 1 } else { 0 }
+        }
+        if tokIs(c.src, c.toks, pos, "!=") {
+            pos += 1
+            const rhs = evalBodyMetaAtom(prog, c, inout pos, stop, inout ok)
+            return if lhs != rhs { 1 } else { 0 }
+        }
+        if tokIs(c.src, c.toks, pos, "<") {
+            pos += 1
+            const rhs = evalBodyMetaAtom(prog, c, inout pos, stop, inout ok)
+            return if lhs < rhs { 1 } else { 0 }
+        }
+        if tokIs(c.src, c.toks, pos, "<=") {
+            pos += 1
+            const rhs = evalBodyMetaAtom(prog, c, inout pos, stop, inout ok)
+            return if lhs <= rhs { 1 } else { 0 }
+        }
+        if tokIs(c.src, c.toks, pos, ">") {
+            pos += 1
+            const rhs = evalBodyMetaAtom(prog, c, inout pos, stop, inout ok)
+            return if lhs > rhs { 1 } else { 0 }
+        }
+        if tokIs(c.src, c.toks, pos, ">=") {
+            pos += 1
+            const rhs = evalBodyMetaAtom(prog, c, inout pos, stop, inout ok)
+            return if lhs >= rhs { 1 } else { 0 }
+        }
+    }
+    return lhs
+}
+
+func evalBodyMetaAnd(prog: SemaProgram, c: BCtx, inout pos: usize, stop: usize, inout ok: bool): i64 {
+    let v = evalBodyMetaCmp(prog, c, inout pos, stop, inout ok)
+    skipTrivia(c.toks, inout pos)
+    while pos < stop && tokIs(c.src, c.toks, pos, "&&") {
+        pos += 1
+        const r = evalBodyMetaCmp(prog, c, inout pos, stop, inout ok)
+        v = if v != 0 && r != 0 { 1 } else { 0 }
+        skipTrivia(c.toks, inout pos)
+    }
+    return v
+}
+
+func evalBodyMetaOr(prog: SemaProgram, c: BCtx, inout pos: usize, stop: usize, inout ok: bool): i64 {
+    let v = evalBodyMetaAnd(prog, c, inout pos, stop, inout ok)
+    skipTrivia(c.toks, inout pos)
+    while pos < stop && tokIs(c.src, c.toks, pos, "||") {
+        pos += 1
+        const r = evalBodyMetaAnd(prog, c, inout pos, stop, inout ok)
+        v = if v != 0 || r != 0 { 1 } else { 0 }
+        skipTrivia(c.toks, inout pos)
+    }
+    return v
+}
+
 export func walkIfNode(
     inout prog: SemaProgram,
     inout interner: Interner,
@@ -464,6 +626,42 @@ export func walkIfNode(
     inout hook: dyn ExprWalkHook.{walk}): SRes uses { Alloc.Heap } {
     const kwIdx = c.nodes[stmtId.toUsize()].firstTok
     const first = firstChildOf(c.nodes, stmtId)
+    // Compile-time dead-branch pruning for `if meta <cond> { ... } else { ... }`:
+    // only the taken branch is type-checked; the untaken branch is completely skipped.
+    let metaTok = kwIdx + 1
+    skipTrivia(c.toks, inout metaTok)
+    if metaTok < c.toks.len && tokIs(c.src, c.toks, metaTok, "meta") && first != NO_NODE {
+        let mPos = metaTok + 1
+        const mStop = c.nodes[first.toUsize()].firstTok + c.nodes[first.toUsize()].tokCount
+        let mOk = true
+        const mVal = evalBodyMetaOr(prog, c, inout mPos, mStop, inout mOk)
+        if !mOk {
+            emitTok(inout c, .NonConstantMetaExpr, 0, metaTok)
+            return noDiv()
+        }
+        const mThenId = nextSiblingOf(c.nodes, first)
+        const mElseId = if mThenId != NO_NODE {
+            nextSiblingOf(c.nodes, mThenId)
+        } else {
+            NO_NODE
+        }
+        if mVal != 0 {
+            if mThenId != NO_NODE && c.nodes[mThenId.toUsize()].kind == NodeKind.Block {
+                return walkBlockNode(inout prog, inout interner, inout c, mThenId, hook)
+            }
+            return noDiv()
+        }
+        if mElseId != NO_NODE && c.nodes[mElseId.toUsize()].kind == NodeKind.ElseBranch {
+            const mAltId = firstChildOf(c.nodes, mElseId)
+            if mAltId != NO_NODE && c.nodes[mAltId.toUsize()].kind == NodeKind.IfExpr {
+                return walkIfNode(inout prog, inout interner, inout c, mAltId, hook)
+            }
+            if mAltId != NO_NODE && c.nodes[mAltId.toUsize()].kind == NodeKind.Block {
+                return walkBlockNode(inout prog, inout interner, inout c, mAltId, hook)
+            }
+        }
+        return SRes { ty: TY_NONE, diverges: false }
+    }
     let boundName: u32 = 0
     let binding = false
     let condE = blankE()
