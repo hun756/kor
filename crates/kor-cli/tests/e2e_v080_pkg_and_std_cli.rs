@@ -276,7 +276,10 @@ fn std_env_and_std_cli_end_to_end_native_binary() {
         r#"module main
 
 import std.env { argAt, argCount, getVar }
-import std.cli { ArgParser }
+import std.cli.core { NoConfig, NoEnv }
+import std.cli.lexer { CliToken, classifySingleArg }
+import std.cli.schema { AppSchema, OptionSpec, parseTokens, OPT_FLAG }
+import std.list { List }
 import std.io { println }
 
 func main(): i32 uses { Alloc.Heap, Io.Console, Env } {
@@ -287,10 +290,30 @@ func main(): i32 uses { Alloc.Heap, Io.Console, Env } {
     guard const a2 = argAt(2) else { return 4 }
     guard const a3 = argAt(3) else { return 5 }
     let argv = [a1.asStr(), a2.asStr(), a3.asStr()]
-    let p = ArgParser.fromSlice(argv)
-    if !p.hasFlag("--verbose") { return 6 }
+    let toks = List<CliToken>.new()
+    for i in 0..argv.len {
+        toks.push(classifySingleArg(argv[i], i.toU32()))
+    }
+    const schema = AppSchema {
+        name: "demo",
+        version: "0.1.0",
+        description: "native cli demo",
+        globalOptions: [],
+        rootOptions: [
+            OptionSpec.create(0, "verbose", 0, OPT_FLAG, "Verbose", "Options", null, null, 0, 0),
+            OptionSpec.create(1, "boost", 0, 0, "Boost", "Options", null, null, 0, 0)
+        ],
+        rootArgs: [],
+        subcommands: []
+    }
+    const env = NoEnv {}
+    const cfg = NoConfig {}
+    const out = parseTokens<NoEnv, NoConfig>(schema, toks.asSlice(), env, cfg) catch (e) => {
+        return 6
+    }
+    if out.countOf(0, false) != 1 { return 6 }
     let sum: i32 = 40
-    if const boost = p.optionValue("--boost") {
+    if const boost = out.lastValue(1, false) {
         if boost != "2" { return 7 }
         sum = 42
     } else {
