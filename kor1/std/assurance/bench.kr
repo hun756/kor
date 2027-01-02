@@ -1,0 +1,282 @@
+module std.assurance.bench
+
+import core.intrinsics.float { sqrtF64 }
+import core.intrinsics.mem { blackBox }
+import core.time { SimClock }
+import std.assurance.rng { AssurancePureRealm }
+import std.list { List }
+import std.policy.traits { CAP_DETERMINISTIC, CAP_STATELESS, PolicyPhase, PolicyTraits }
+
+export enum BenchErr: u8 {
+    EmptySamples   = 1,
+    ZeroIterations = 2,
+    Overflow       = 3
+}
+
+@layout(.c)
+export struct BenchStats {
+    export iterations: u64
+    export totalNs: u64
+    export minNs: u64
+    export maxNs: u64
+    export meanNs: f64
+    export stdDevNs: f64
+    export madNs: u64
+    export p50Ns: u64
+    export p90Ns: u64
+    export p95Ns: u64
+    export p99Ns: u64
+    export p999Ns: u64
+    export opsPerSec: u64
+    export allocsPerOp: u64
+    export bytesPerOp: u64
+}
+
+// =============================================================================
+// 1. O(N log N) In-Place Heapsort (Zero Recursion, Guaranteed Worst Case)
+// =============================================================================
+
+realm AssurancePureRealm
+pure func siftDownU64(inout a: u64[], start: usize, end: usize) {
+    let root = start
+    while true {
+        const left = (root << 1.toUsize()) + 1
+        if left >= end { break }
+        let swapIdx = root
+        if a[swapIdx] < a[left] { swapIdx = left }
+        const right = left + 1
+        if right < end && a[swapIdx] < a[right] { swapIdx = right }
+        if swapIdx == root { break }
+        const tmp = a[root]
+        a[root] = a[swapIdx]
+        a[swapIdx] = tmp
+        root = swapIdx
+    }
+}
+
+realm AssurancePureRealm
+export pure func heapSortU64(inout a: u64[]) {
+    if a.len <= 1 { return }
+    let start = a.len >> 1.toUsize()
+    while start > 0 {
+        start -= 1
+        siftDownU64(inout a, start, a.len)
+    }
+    let end = a.len
+    while end > 1 {
+        end -= 1
+        const tmp = a[end]
+        a[end] = a[0]
+        a[0] = tmp
+        siftDownU64(inout a, 0, end)
+    }
+}
+
+@inline(.always)
+pure func percentileRank(sorted: u64[], permille: u64): u64 {
+    const idx = (((sorted.len - 1) as u128) * (permille as u128) / 1000).toUsize()
+    return sorted[idx]
+}
+
+// =============================================================================
+// 2. Full Statistics Engine (Welford Variance + MAD + Overflow-Free u128 ops/s)
+// =============================================================================
+
+export func computeBenchStats(
+    samplesNs: u64[],
+    totalAllocs: u64 = 0,
+    totalBytes: u64 = 0
+): BenchStats ! BenchErr uses { Alloc.Heap } {
+    const n = samplesNs.len.toU64()
+    if n == 0 { throw BenchErr.EmptySamples }
+
+    let sorted = List<u64>.withCapacity(samplesNs.len)
+    defer { (move sorted).free() }
+    let total: u128 = 0
+    let mean: f64 = 0.0
+    let m2: f64 = 0.0
+
+    for i in 0..samplesNs.len {
+        const x = samplesNs[i]
+        sorted.push(x)
+        total += (x as u128)
+        const k = (i + 1) as f64
+        const xf = x as f64
+        const delta = xf - mean
+        mean = mean + delta / k
+        const delta2 = xf - mean
+        m2 = m2 + delta * delta2
+    }
+
+    let sl = sorted.asMutSlice()
+    heapSortU64(inout sl)
+
+    const p50  = percentileRank(sl, 500)
+    const p90  = percentileRank(sl, 900)
+    const p95  = percentileRank(sl, 950)
+    const p99  = percentileRank(sl, 990)
+    const p999 = percentileRank(sl, 999)
+
+    let devs = List<u64>.withCapacity(samplesNs.len)
+    defer { (move devs).free() }
+    for i in 0..sl.len {
+        const v = sl[i]
+        devs.push(if v >= p50 { v - p50 } else { p50 - v })
+    }
+    let devSl = devs.asMutSlice()
+    heapSortU64(inout devSl)
+    const mad = percentileRank(devSl, 500)
+
+    const stdDev = if n > 1 { sqrtF64(m2 / ((n - 1) as f64)) } else { 0.0 }
+    if total > 0xFFFFFFFFFFFFFFFF { throw BenchErr.Overflow }
+    const totalU64 = total.toU64()
+    const opsPerSec: u64 = if total == 0 {
+        0
+    } else {
+        (((n as u128) * 1_000_000_000) / total).toU64()
+    }
+
+    return BenchStats {
+        iterations: n,
+        totalNs: totalU64,
+        minNs: sl[0],
+        maxNs: sl[sl.len - 1],
+        meanNs: mean,
+        stdDevNs: stdDev,
+        madNs: mad,
+        p50Ns: p50,
+        p90Ns: p90,
+        p95Ns: p95,
+        p99Ns: p99,
+        p999Ns: p999,
+        opsPerSec,
+        allocsPerOp: totalAllocs / n,
+        bytesPerOp: totalBytes / n
+    }
+}
+
+// =============================================================================
+// 3. Monomorphic `E0276` Benchmark Runner (`IBenchClock` + `IBenchWork`)
+// =============================================================================
+
+export interface IBenchClock {
+    export in func nowNs(): u64
+}
+
+export interface IBenchWork {
+    export inout func step(): u64
+}
+
+export class SimBenchClock : IBenchClock {
+    export clock: SimClock
+    export pure in func nowNs(): u64 => this.clock.simNowNs()
+}
+
+export func runBench<
+    C: IBenchClock.{nowNs},
+    W: IBenchWork.{step}
+>(
+    warmup: u32,
+    iters: u32,
+    batchSize: u32,
+    in clock: C,
+    inout work: W
+): BenchStats ! BenchErr uses { Alloc.Heap, clock.nowNs, work.step } {
+    if iters == 0 || batchSize == 0 { throw BenchErr.ZeroIterations }
+
+    for _ in 0..warmup {
+        const _ = blackBox<u64>(work.step())
+    }
+
+    let samples = List<u64>.withCapacity(iters.toUsize())
+    defer { (move samples).free() }
+
+    for _ in 0..iters {
+        const t0 = clock.nowNs()
+        for _ in 0..batchSize {
+            const _ = blackBox<u64>(work.step())
+        }
+        const t1 = clock.nowNs()
+        const elapsed = if t1 >= t0 { (t1 - t0) / batchSize.toU64() } else { 0 }
+        samples.push(elapsed)
+    }
+    return try computeBenchStats(samples.asSlice(), 0, 0)
+}
+
+// =============================================================================
+// 4. `std.policy` Integration: CI Regression Gate (`BenchBudget`)
+// =============================================================================
+
+export meta const ASSURANCE_DOMAIN_ID: u32 = 0x41535352 // "ASSR"
+
+export enum RegressionStatus: u8 {
+    Improved    = 0,
+    WithinNoise = 1,
+    Regressed   = 2
+}
+
+realm AssurancePureRealm
+export pure func benchBudgetTraits(): PolicyTraits =>
+    PolicyTraits {
+        phase: PolicyPhase.Admission,
+        domainId: ASSURANCE_DOMAIN_ID,
+        provides: CAP_DETERMINISTIC | CAP_STATELESS,
+        requires: 0,
+        conflicts: 0
+    }
+
+export struct BenchBudget {
+    export maxP50RegressionBps: u16
+    export maxP99RegressionBps: u16
+    export maxAllocsPerOp: u64
+    export maxBytesPerOp: u64
+
+    realm AssurancePureRealm
+    export static pure func strictZeroAlloc(maxP50Bps: u16 = 500, maxP99Bps: u16 = 1000): BenchBudget =>
+        BenchBudget {
+            maxP50RegressionBps: maxP50Bps,
+            maxP99RegressionBps: maxP99Bps,
+            maxAllocsPerOp: 0,
+            maxBytesPerOp: 0
+        }
+}
+
+export struct RegressionVerdict {
+    export status: RegressionStatus
+    export p50DeltaBps: i64
+    export p99DeltaBps: i64
+    export allocBudgetViolated: bool
+}
+
+realm AssurancePureRealm
+export pure func compareBench(
+    in baseline: BenchStats,
+    in candidate: BenchStats,
+    in budget: BenchBudget
+): RegressionVerdict {
+    const p50Delta: i64 = if baseline.p50Ns == 0 {
+        0
+    } else {
+        (((candidate.p50Ns.toI64() - baseline.p50Ns.toI64()) * 10000) / baseline.p50Ns.toI64())
+    }
+    const p99Delta: i64 = if baseline.p99Ns == 0 {
+        0
+    } else {
+        (((candidate.p99Ns.toI64() - baseline.p99Ns.toI64()) * 10000) / baseline.p99Ns.toI64())
+    }
+    const allocBad = (budget.maxAllocsPerOp == 0 && candidate.allocsPerOp > 0)
+        || (budget.maxAllocsPerOp > 0 && candidate.allocsPerOp > budget.maxAllocsPerOp)
+        || (budget.maxBytesPerOp > 0 && candidate.bytesPerOp > budget.maxBytesPerOp)
+
+    const regressed = allocBad
+        || p50Delta > budget.maxP50RegressionBps.toI64()
+        || p99Delta > budget.maxP99RegressionBps.toI64()
+    const improved = !regressed && p50Delta < -(budget.maxP50RegressionBps.toI64())
+
+    return RegressionVerdict {
+        status: if regressed { .Regressed } else if improved { .Improved } else { .WithinNoise },
+        p50DeltaBps: p50Delta,
+        p99DeltaBps: p99Delta,
+        allocBudgetViolated: allocBad
+    }
+}
