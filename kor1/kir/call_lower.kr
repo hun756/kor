@@ -116,7 +116,7 @@ import kir.emit_mem {
     emitCallIndirect
 }
 import kir.emit_str { slotEVal, stackSlot }
-import kir.mono { NONE_MONO }
+import kir.mono { NONE_MONO, substTy }
 import kir.tymap { applySubst, errKirTyOf, isSimdAppTy, isUninitAppTy, structTyOf, valueTyKir }
 import kir.tymap_types { ensureMonoForTyId, ensureMonoMethod, ensureMonoType, returnShape }
 import kir.tymap_generics { fillGenericDefaults }
@@ -1119,10 +1119,12 @@ export func lowerCallNode(
         let ownerMono = NONE_MONO
         if callee.v == NO_VAL && callee.sym != 0 {
             owner = findTypeItem(c, callee.sym)
-            if owner != NO_ITEM && c.module.items[owner.toUsize()].genericCount > 0 {
+            if owner != NO_ITEM {
+                const ownerItem = c.module.items[owner.toUsize()]
+                let gargs = List<TyId>.withCapacity(4)
+                defer (move gargs).free()
+                let hadExplicit = false
                 if callee.lit == LIT_NONE && callee.hi > callee.lo {
-                    let gargs = List<TyId>.withCapacity(4)
-                    defer (move gargs).free()
                     parseTypeArgsFromToks(
                         inout m,
                         inout c,
@@ -1130,26 +1132,37 @@ export func lowerCallNode(
                         callee.hi.toUsize(),
                         inout interner,
                         inout gargs, mv)
-                    ownerMono = ensureMonoType(
-                        inout m,
-                        inout c,
-                        owner,
-                        gargs.asSlice(),
-                        inout interner
-                    )
-                } else if c.types.activeSubst.len() > 0 {
+                    hadExplicit = true
+                } else if c.types.activeSubst.len() > 0 && ownerItem.genericCount > 0 {
                     const active = c.types.activeSubst.asSlice()
-                    ownerMono = ensureMonoType(
-                        inout m,
-                        inout c,
-                        owner,
-                        active,
-                        inout interner
-                    )
-                } else {
-                    let gargs = List<TyId>.withCapacity(4)
-                    defer (move gargs).free()
-                    if fillGenericDefaults(inout c, owner, inout gargs) {
+                    for giA in 0..active.len {
+                        gargs.push(active[giA])
+                    }
+                }
+                if ownerItem.genericCount > 0 {
+                    const _aliasFilled = fillGenericDefaults(inout c, owner, inout gargs)
+                }
+                if ownerItem.kind == HirItemKind.TypeAlias && ownerItem.aliasTy != TY_NONE && ownerItem.aliasTy != TY_UNKNOWN {
+                    let targetTy = ownerItem.aliasTy
+                    if gargs.len() > 0 {
+                        targetTy = substTy(ownerItem.aliasTy, gargs.asSlice(), inout c.types.pool)
+                    }
+                    const tn = c.types.pool.get(targetTy)
+                    if tn.kind == .GenericApp {
+                        owner = tn.data
+                        gargs.clear()
+                        const tcnt = c.types.pool.genericArgCount(targetTy)
+                        for giT in 0..tcnt {
+                            gargs.push(c.types.pool.genericArgAt(targetTy, giT))
+                        }
+                    } else if tn.kind == .Aggregate {
+                        owner = tn.data
+                        gargs.clear()
+                    }
+                }
+                if owner != NO_ITEM && c.module.items[owner.toUsize()].genericCount > 0 {
+                    const _ownerFilled = fillGenericDefaults(inout c, owner, inout gargs)
+                    if gargs.len() > 0 || hadExplicit || c.types.activeSubst.len() > 0 {
                         ownerMono = ensureMonoType(
                             inout m,
                             inout c,

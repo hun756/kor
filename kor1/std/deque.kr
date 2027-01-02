@@ -1,427 +1,1139 @@
 module std.deque
 
+import core.intrinsics.mem { memCopy, memMove }
 import std.alloc.core {
     AllocErr,
     HeapAlloc,
-    IAllocator,
     ISIZE_MAX,
-    MemLayout,
-    checkedBytes,
-    trapAllocErr,
-    trapBounds
+    IAllocator,
+    trapAllocErr
 }
 import std.alloc.bump { FixedBufAlloc }
 import std.alloc.compose { AnyAlloc, AnyFrameAlloc }
-import std.list { dropRange }
-import core.intrinsics.mem { memMove }
-
-// Power-of-two ring buffer with a 32-byte HeapAlloc layout
-// (ptr/head/count/cap plus the zero-sized allocator handle). The
-// front element is at `(head + idx) & (cap - 1)`, growth is
-// wrap-safe via two contiguous copies, and dropping walks both
-// wrapped segments through std.list's `dropRange`.
-
-meta const DEQUE_MIN_CAP: usize = 4
-
-func roundDequeCap(want: usize): usize ! AllocErr {
-    if want == 0 {
-        return 0
-    }
-    if want > ISIZE_MAX / 2 {
-        throw AllocErr.CapacityOverflow
-    }
-    let c: usize = DEQUE_MIN_CAP
-    while c < want {
-        if c > ISIZE_MAX / 2 {
-            throw AllocErr.CapacityOverflow
-        }
-        c = c * 2
-    }
-    return c
+import std.deque.raw {
+    DequePureRealm,
+    ringCopyBackwardRaw,
+    ringCopyForwardRaw,
+    ringFlattenIntoRaw,
+    ringLinearizeRaw
+}
+import std.deque.core {
+    BackSlotPermit,
+    DEQUE_HEAD_MASK,
+    DEQUE_LOCK_BIT,
+    DEQUE_MIN_CAP,
+    DequeErr,
+    DequeReadChunk,
+    DequeWriteChunk,
+    DrainCursor,
+    FrontSlotPermit,
+    HysteresisShrink,
+    IComparator,
+    IDequeObserver,
+    IMutVisitor,
+    IPredicate,
+    IShrinkPolicy,
+    IVisitor,
+    MetricsObserver,
+    NeverShrink,
+    NoOpObserver,
+    OverflowMode,
+    RingMutSlices,
+    RingSlices,
+    SearchResult,
+    roundDequeCap
+}
+import std.deque.storage {
+    AllocStorage,
+    BorrowedStorage,
+    IRingStorage,
+    InlineStorage,
+    SmallStorage
 }
 
-export class Deque<T, A: IAllocator = HeapAlloc> {
-    private ptr: T*
+
+// Module-level cores keep method calls on scalar state only: generic
+// class self-method dispatch is avoided across every read/write path.
+func dropAllSlots<T>(base: T*, cap: usize, head: usize, count: usize) {
+    if !needsDrop<T>() || count == 0 || cap == 0 {
+        return
+    }
+    let i: usize = 0
+    while i < count {
+        const slot = (head + i) & (cap - 1)
+        raw {
+            base.wrappingAdd(slot).dropInPlace()
+        }
+        i += 1
+    }
+}
+
+func linearizeHeadRaw<T>(base: T*, cap: usize, headRaw: usize, count: usize): usize {
+    const lock = headRaw & DEQUE_LOCK_BIT
+    if count == 0 || cap == 0 {
+        return lock
+    }
+    const h = headRaw & DEQUE_HEAD_MASK
+    const nh = ringLinearizeRaw(
+        raw { base.cast<u8>() },
+        cap,
+        h,
+        count,
+        sizeOf<T>()
+    )
+    return nh | lock
+}
+
+func tryReserveCore<T, S: IRingStorage<T>, Obs: IDequeObserver>(
+    inout storage: S,
+    inout head: usize,
+    inout count: usize,
+    inout obs: Obs,
+    additional: usize
+): void ! AllocErr uses storage.tryGrowTo {
+    if additional > ISIZE_MAX - count {
+        throw AllocErr.CapacityOverflow
+    }
+    const need = count + additional
+    if need <= storage.capacity() {
+        return
+    }
+    const cap0 = storage.capacity()
+    head = linearizeHeadRaw<T>(
+        raw { storage.basePtr() },
+        cap0,
+        head,
+        count
+    )
+    const oldCap = storage.capacity()
+    const newCap = roundDequeCap(need) catch (e) => { throw e }
+    const beforeSpill = storage.spillCount()
+    storage.tryGrowTo(newCap, head & DEQUE_HEAD_MASK, count) catch (e) => { throw e }
+    head = 0
+    obs.onGrow(oldCap, newCap)
+    const afterSpill = storage.spillCount()
+    let k: u64 = 0
+    const delta = afterSpill - beforeSpill
+    while k < delta {
+        obs.onSpillToHeap()
+        k += 1
+    }
+}
+
+func tryPushBackCore<T, S: IRingStorage<T>, Obs: IDequeObserver>(
+    inout storage: S,
+    inout head: usize,
+    inout count: usize,
+    inout obs: Obs,
+    val: T
+): void ! AllocErr uses storage.tryGrowTo {
+    if count == storage.capacity() {
+        tryReserveCore<T, S, Obs>(inout storage, inout head, inout count, inout obs, 1) catch (e) => { throw e }
+    }
+    const cap = storage.capacity()
+    const slot = ((head & DEQUE_HEAD_MASK) + count) & (cap - 1)
+    if sizeOf<T>() > 0 {
+        raw {
+            storage.basePtr().wrappingAdd(slot).writeInit(move val)
+        }
+    }
+    count += 1
+    obs.onHighWater(count)
+}
+
+func tryPushFrontCore<T, S: IRingStorage<T>, Obs: IDequeObserver>(
+    inout storage: S,
+    inout head: usize,
+    inout count: usize,
+    inout obs: Obs,
+    val: T
+): void ! AllocErr uses storage.tryGrowTo {
+    if count == storage.capacity() {
+        tryReserveCore<T, S, Obs>(inout storage, inout head, inout count, inout obs, 1) catch (e) => { throw e }
+    }
+    const cap = storage.capacity()
+    const h = head & DEQUE_HEAD_MASK
+    const newHead = (h + cap - 1) & (cap - 1)
+    if sizeOf<T>() > 0 {
+        raw {
+            storage.basePtr().wrappingAdd(newHead).writeInit(move val)
+        }
+    }
+    head = newHead | (head & DEQUE_LOCK_BIT)
+    count += 1
+    obs.onHighWater(count)
+}
+
+// Unified ring deque over 4 pluggable storage backends. The hoisted raw core
+// in std.deque.raw does all wrap/shift/linearize work in O(1) memMoves per
+// operation; RingDeque owns head/count/policies and never duplicates ring
+// arithmetic per element type.
+export class RingDeque<T, S: IRingStorage<T>, Sh: IShrinkPolicy = NeverShrink, Obs: IDequeObserver = NoOpObserver> {
     private head: usize
     private count: usize
-    private cap: usize
-    private alloc: A
+    private storage: S
+    private shrink: Sh
+    private obs: Obs
 
-    static func sentinel(): T* => raw { ptrFromAddr<T>(alignOf<T>()) }
+    // ------------------------------------------------------------ constructors
 
-    @inline(.always)
-    func slotOf(idx: usize): usize => (this.head + idx) & (this.cap - 1)
-
-    func layoutOf(cap: usize): MemLayout => MemLayout.checkedBytes(cap, sizeOf<T>(), alignOf<T>()) catch (e) => trapAllocErr(e)
-
-    export static func new(): Deque<T, A> {
-        staticAssert(!isPinned<T>(), "Deque requires movable (non-pinned) elements")
-        staticAssert(!isLinear<T>(), "Deque requires copyable or owning (non-linear) elements")
-        return Deque<T, A> {
-            ptr: Deque<T, A>.sentinel(),
+    export static func withStorage(storage: S): RingDeque<T, S, Sh, Obs> {
+        staticAssert(!isPinned<T>(), "RingDeque requires movable (non-pinned) elements")
+        staticAssert(!isLinear<T>(), "RingDeque requires copyable or owning (non-linear) elements")
+        return RingDeque<T, S, Sh, Obs> {
             head: 0,
             count: 0,
-            cap: 0,
-            alloc: HeapAlloc {}
+            storage: storage,
+            shrink: Sh {},
+            obs: Obs {}
         }
     }
 
-    export static func newWithAlloc(alloc: A): Deque<T, A> {
-        staticAssert(!isPinned<T>(), "Deque requires movable (non-pinned) elements")
-        staticAssert(!isLinear<T>(), "Deque requires copyable or owning (non-linear) elements")
-        return Deque<T, A> {
-            ptr: Deque<T, A>.sentinel(),
+    export static func withStorageAndPolicies(
+        storage: S,
+        shrink: Sh,
+        obs: Obs
+    ): RingDeque<T, S, Sh, Obs> {
+        staticAssert(!isPinned<T>(), "RingDeque requires movable (non-pinned) elements")
+        staticAssert(!isLinear<T>(), "RingDeque requires copyable or owning (non-linear) elements")
+        return RingDeque<T, S, Sh, Obs> {
             head: 0,
             count: 0,
-            cap: 0,
-            alloc: alloc
+            storage: storage,
+            shrink: shrink,
+            obs: obs
         }
     }
 
-    export static func tryWithCapacityUsing(cap: usize, alloc: A): Deque<T, A> ! AllocErr {
-        staticAssert(!isPinned<T>(), "Deque requires movable (non-pinned) elements")
-        staticAssert(!isLinear<T>(), "Deque requires copyable or owning (non-linear) elements")
-        if cap == 0 {
-            return Deque<T, A>.newWithAlloc(alloc)
-        }
-        const rounded = try roundDequeCap(cap)
-        const layout = try checkedBytes(rounded, sizeOf<T>(), alignOf<T>())
-        let a = alloc
-        const span = a.allocate(layout) catch (e) => throw e
-        const rawPtr = span.ptr
-        const p = raw { ptrCast<T>(rawPtr) }
-        return Deque<T, A> {
-            ptr: p,
-            head: 0,
-            count: 0,
-            cap: rounded,
-            alloc: alloc
-        }
-    }
-
-    export static func withCapacityUsing(cap: usize, alloc: A): Deque<T, A> {
-        return Deque<T, A>.tryWithCapacityUsing(cap, alloc) catch (e) => trapAllocErr(e)
-    }
-
-    export static func tryWithCapacity(cap: usize): Deque<T, A> ! AllocErr {
-        return try Deque<T, A>.tryWithCapacityUsing(cap, HeapAlloc {})
-    }
-
-    export static func withCapacity(cap: usize): Deque<T, A> {
-        return Deque<T, A>.tryWithCapacity(cap) catch (e) => trapAllocErr(e)
-    }
+    // ---------------------------------------------------------------- queries
 
     @inline(.always)
     export func len(): usize => this.count
 
     @inline(.always)
-    export func capacity(): usize => this.cap
+    export func capacity(): usize => this.storage.capacity()
 
     @inline(.always)
     export func isEmpty(): bool => this.count == 0
 
-    export inout func tryGrowSlow() ! AllocErr {
-        let newCap: usize = DEQUE_MIN_CAP
-        if this.cap != 0 {
-            if this.cap > ISIZE_MAX / 2 {
-                throw AllocErr.CapacityOverflow
-            }
-            newCap = this.cap * 2
-        }
-        const layout = try checkedBytes(newCap, sizeOf<T>(), alignOf<T>())
-        const span = this.alloc.allocate(layout) catch (e) => throw e
-        const rawPtr = span.ptr
-        const newPtr = raw { ptrCast<T>(rawPtr) }
-        const elemBytes = sizeOf<T>()
-        if this.count > 0 && this.cap > 0 {
-            let firstLen: usize = this.cap - this.head
-            if firstLen > this.count {
-                firstLen = this.count
-            }
-            if firstLen > 0 {
-                raw {
-                    memMove(ptrCast<u8>(newPtr), ptrCast<u8>(ptrAdd(this.ptr, this.head)), firstLen * elemBytes)
-                }
-            }
-            if this.count > firstLen {
-                raw {
-                    memMove(ptrCast<u8>(ptrAdd(newPtr, firstLen)), ptrCast<u8>(this.ptr), (this.count - firstLen) * elemBytes)
-                }
-            }
-        }
-        if this.cap > 0 {
-            const oldLayout = this.layoutOf(this.cap)
-            this.alloc.deallocate(raw { ptrCast<u8>(this.ptr) }, oldLayout)
-        }
-        this.ptr = newPtr
-        this.cap = newCap
-        this.head = 0
-    }
-
-    @cold @inline(.never)
-    export inout func growSlow() {
-        this.tryGrowSlow() catch (e) => trapAllocErr(e)
-    }
+    @inline(.always)
+    export func isFull(): bool => this.count == this.storage.capacity()
 
     @inline(.always)
-    export inout func tryPushBack(val: T) ! AllocErr {
-        if this.count == this.cap {
-            try this.tryGrowSlow()
-        }
-        const idx = this.slotOf(this.count)
-        raw {
-            ptrWrite(ptrAdd(this.ptr, idx), val)
-        }
-        this.count += 1
-    }
+    export func spareCapacity(): usize => this.storage.capacity() - this.count
 
     @inline(.always)
-    export inout func pushBack(val: T) {
-        if this.count == this.cap {
-            this.growSlow()
-        }
-        const idx = this.slotOf(this.count)
-        raw {
-            ptrWrite(ptrAdd(this.ptr, idx), val)
-        }
-        this.count += 1
-    }
+    export func isChunkLocked(): bool => (this.head & DEQUE_LOCK_BIT) != 0
 
-    @inline(.always)
-    export inout func tryPushFront(val: T) ! AllocErr {
-        if this.count == this.cap {
-            try this.tryGrowSlow()
-        }
-        this.head = (this.head + this.cap - 1) & (this.cap - 1)
-        raw {
-            ptrWrite(ptrAdd(this.ptr, this.head), val)
-        }
-        this.count += 1
-    }
+    export func observer(): Obs => this.obs
 
-    @inline(.always)
-    export inout func pushFront(val: T) {
-        if this.count == this.cap {
-            this.growSlow()
-        }
-        this.head = (this.head + this.cap - 1) & (this.cap - 1)
-        raw {
-            ptrWrite(ptrAdd(this.ptr, this.head), val)
-        }
-        this.count += 1
-    }
+    // ------------------------------------------------------------- projections
 
-    export inout func popBack(): T? {
+    export func front(): T ro* {
         if this.count == 0 {
-            return null
+            raw { trap() }
         }
-        const idx = this.slotOf(this.count - 1)
-        const v: T = raw { ptrRead(ptrAdd(this.ptr, idx)) }
-        this.count -= 1
-        return v
-    }
-
-    export inout func popFront(): T? {
-        if this.count == 0 {
-            return null
-        }
-        const v: T = raw { ptrRead(ptrAdd(this.ptr, this.head)) }
-        this.head = (this.head + 1) & (this.cap - 1)
-        this.count -= 1
-        return v
-    }
-
-    export func get(idx: usize): T? {
-        if idx >= this.count {
-            return null
-        }
-        const slot = this.slotOf(idx)
-        const v: T = raw { ptrRead(ptrAdd(this.ptr, slot)) }
-        return v
-    }
-
-    export func withFront<R>(f: fn(T): R): R {
-        staticAssert(!needsDrop<T>(), "withFront requires copyable elements")
-        if this.count == 0 {
-            trapBounds()
-        }
-        return f(raw { ptrRead(ptrAdd(this.ptr, this.head)) })
-    }
-
-    export func withBack<R>(f: fn(T): R): R {
-        staticAssert(!needsDrop<T>(), "withBack requires copyable elements")
-        if this.count == 0 {
-            trapBounds()
-        }
-        const slot = this.slotOf(this.count - 1)
-        return f(raw { ptrRead(ptrAdd(this.ptr, slot)) })
-    }
-
-    export func withAt<R>(idx: usize, f: fn(T): R): R {
-        staticAssert(!needsDrop<T>(), "withAt requires copyable elements")
-        if idx >= this.count {
-            trapBounds()
-        }
-        const slot = this.slotOf(idx)
-        return f(raw { ptrRead(ptrAdd(this.ptr, slot)) })
-    }
-
-    export func withAtMut(idx: usize, f: fn(T*): void) {
-        if idx >= this.count {
-            trapBounds()
-        }
-        const slot = this.slotOf(idx)
-        const p: T* = raw { ptrAdd(this.ptr, slot) }
-        f(p)
-    }
-
-    export func ptrAtMut(idx: usize): T* {
-        if idx >= this.count {
-            trapBounds()
-        }
-        const slot = this.slotOf(idx)
-        return raw { ptrAdd(this.ptr, slot) }
+        const slot = this.head & DEQUE_HEAD_MASK
+        return raw { this.storage.baseRoPtr().wrappingAdd(slot) }
     }
 
     export inout func frontMut(): yield inout T {
         if this.count == 0 {
-            trapBounds()
+            raw { trap() }
         }
+        const slot = this.head & DEQUE_HEAD_MASK
         yield inout raw {
-            ptrAdd(this.ptr, this.head)
+            this.storage.basePtr().wrappingAdd(slot)
         }
+    }
+
+    export func back(): T ro* {
+        if this.count == 0 {
+            raw { trap() }
+        }
+        const cap = this.storage.capacity()
+        const slot = (((this.head & DEQUE_HEAD_MASK) + this.count - 1) & (cap - 1))
+        return raw { this.storage.baseRoPtr().wrappingAdd(slot) }
     }
 
     export inout func backMut(): yield inout T {
         if this.count == 0 {
-            trapBounds()
+            raw { trap() }
         }
-        const slot = this.slotOf(this.count - 1)
+        const cap = this.storage.capacity()
+        const slot = (((this.head & DEQUE_HEAD_MASK) + this.count - 1) & (cap - 1))
         yield inout raw {
-            ptrAdd(this.ptr, slot)
+            this.storage.basePtr().wrappingAdd(slot)
         }
+    }
+
+    export func at(idx: usize): T ro* {
+        if idx >= this.count {
+            raw { trap() }
+        }
+        const cap = this.storage.capacity()
+        const slot = (((this.head & DEQUE_HEAD_MASK) + idx) & (cap - 1))
+        return raw { this.storage.baseRoPtr().wrappingAdd(slot) }
     }
 
     export inout func atMut(idx: usize): yield inout T {
         if idx >= this.count {
-            trapBounds()
+            raw { trap() }
         }
-        const slot = this.slotOf(idx)
+        const cap = this.storage.capacity()
+        const slot = (((this.head & DEQUE_HEAD_MASK) + idx) & (cap - 1))
         yield inout raw {
-            ptrAdd(this.ptr, slot)
+            this.storage.basePtr().wrappingAdd(slot)
         }
     }
 
-    export func withFrontMut(f: fn(T*): void) {
-        if this.count == 0 {
-            trapBounds()
+    export func getCopy(idx: usize): T? {
+        if idx >= this.count {
+            return null
         }
-        const p: T* = raw { ptrAdd(this.ptr, this.head) }
-        f(p)
+        const cap = this.storage.capacity()
+        const slot = (((this.head & DEQUE_HEAD_MASK) + idx) & (cap - 1))
+        return raw { this.storage.baseRoPtr().wrappingAdd(slot).* }
     }
 
-    export func withBackMut(f: fn(T*): void) {
-        if this.count == 0 {
-            trapBounds()
-        }
-        const slot = this.slotOf(this.count - 1)
-        const p: T* = raw { ptrAdd(this.ptr, slot) }
-        f(p)
-    }
-
-    export inout func clear() {
-        if needsDrop<T>() && this.count > 0 {
-            if this.head + this.count <= this.cap {
-                dropRange<T>(raw { ptrAdd(this.ptr, this.head) }, this.count)
-            } else {
-                const firstLen = this.cap - this.head
-                const tailLen = this.count - firstLen
-                dropRange<T>(this.ptr, tailLen)
-                dropRange<T>(raw { ptrAdd(this.ptr, this.head) }, firstLen)
-            }
-        }
-        this.count = 0
-        this.head = 0
-    }
-
-    export inout func drainWith(start0: usize, end0: usize, f: fn(T): void) {
-        let start: usize = start0
+    export func rangeSlices(start0: usize, end0: usize): RingSlices<T> {
+        let start = start0
         if start > this.count {
             start = this.count
         }
-        let end: usize = end0
+        let end = end0
         if end > this.count {
             end = this.count
         }
         if end < start {
             end = start
         }
-        let i: usize = start
-        while i < end {
-            const slot = this.slotOf(i)
-            f(raw { ptrRead(ptrAdd(this.ptr, slot)) })
-            i += 1
+        const cap = this.storage.capacity()
+        const n = end - start
+        if n == 0 || cap == 0 {
+            const base = this.storage.baseRoPtr()
+            return RingSlices<T> { p0: base, l0: 0, p1: base, l1: 0 }
+        }
+        const h = ((this.head & DEQUE_HEAD_MASK) + start) & (cap - 1)
+        const toEnd = cap - h
+        let l0 = n
+        if l0 > toEnd {
+            l0 = toEnd
+        }
+        const l1 = n - l0
+        const base = this.storage.baseRoPtr()
+        const p0: T ro* = raw { base.wrappingAdd(h) }
+        return RingSlices<T> { p0: p0, l0: l0, p1: base, l1: l1 }
+    }
+
+    export func asSlices(): RingSlices<T> {
+        const cap = this.storage.capacity()
+        const h = this.head & DEQUE_HEAD_MASK
+        if this.count == 0 || cap == 0 {
+            const base = this.storage.baseRoPtr()
+            return RingSlices<T> { p0: base, l0: 0, p1: base, l1: 0 }
+        }
+        const toEnd = cap - h
+        let l0 = this.count
+        if l0 > toEnd {
+            l0 = toEnd
+        }
+        const l1 = this.count - l0
+        const base = this.storage.baseRoPtr()
+        const p0: T ro* = raw { base.wrappingAdd(h) }
+        return RingSlices<T> { p0: p0, l0: l0, p1: base, l1: l1 }
+    }
+
+    export inout func asMutSlices(): RingMutSlices<T> {
+        const cap = this.storage.capacity()
+        const h = this.head & DEQUE_HEAD_MASK
+        if this.count == 0 || cap == 0 {
+            const base = this.storage.basePtr()
+            return RingMutSlices<T> { p0: base, l0: 0, p1: base, l1: 0 }
+        }
+        const toEnd = cap - h
+        let l0 = this.count
+        if l0 > toEnd {
+            l0 = toEnd
+        }
+        const l1 = this.count - l0
+        const base = this.storage.basePtr()
+        const p0: T* = raw { base.wrappingAdd(h) }
+        return RingMutSlices<T> { p0: p0, l0: l0, p1: base, l1: l1 }
+    }
+
+    // --------------------------------------------------------- reserve / shrink
+
+    export inout func makeContiguous() {
+        const cap = this.storage.capacity()
+        this.head = linearizeHeadRaw<T>(
+            raw { this.storage.basePtr() },
+            cap,
+            this.head,
+            this.count
+        )
+    }
+
+    export inout func tryReserve(additional: usize): void ! AllocErr uses this.storage.tryGrowTo {
+        tryReserveCore<T, S, Obs>(
+            inout this.storage,
+            inout this.head,
+            inout this.count,
+            inout this.obs,
+            additional
+        ) catch (e) => { throw e }
+    }
+
+    export inout func maybeAutoShrink(): void ! AllocErr uses this.storage.tryShrinkTo {
+        const cap = this.storage.capacity()
+        const target = this.shrink.targetCap(this.count, cap, DEQUE_MIN_CAP)
+        if target >= cap {
+            return
+        }
+        this.head = linearizeHeadRaw<T>(
+            raw { this.storage.basePtr() },
+            cap,
+            this.head,
+            this.count
+        )
+        const h = this.head & DEQUE_HEAD_MASK
+        const shrank = this.storage.tryShrinkTo(target, h, this.count) catch (e) => { throw e }
+        if shrank {
+            this.head = 0
+        }
+    }
+
+    // ------------------------------------------------------------------ pushes
+
+    export inout func tryPushBack(val: T): void ! AllocErr uses this.storage.tryGrowTo {
+        tryPushBackCore<T, S, Obs>(
+            inout this.storage,
+            inout this.head,
+            inout this.count,
+            inout this.obs,
+            move val
+        ) catch (e) => { throw e }
+    }
+
+    export inout func pushBack(val: T) uses this.storage.tryGrowTo {
+        tryPushBackCore<T, S, Obs>(
+            inout this.storage,
+            inout this.head,
+            inout this.count,
+            inout this.obs,
+            move val
+        ) catch (e) => trapAllocErr(e)
+    }
+
+    export inout func tryPushFront(val: T): void ! AllocErr uses this.storage.tryGrowTo {
+        tryPushFrontCore<T, S, Obs>(
+            inout this.storage,
+            inout this.head,
+            inout this.count,
+            inout this.obs,
+            move val
+        ) catch (e) => { throw e }
+    }
+
+    export inout func pushFront(val: T) uses this.storage.tryGrowTo {
+        tryPushFrontCore<T, S, Obs>(
+            inout this.storage,
+            inout this.head,
+            inout this.count,
+            inout this.obs,
+            move val
+        ) catch (e) => trapAllocErr(e)
+    }
+
+    export inout func tryPushBackPolicy(val: T, mode: OverflowMode): bool ! AllocErr uses this.storage.tryGrowTo {
+        if mode == OverflowMode.Grow {
+            tryPushBackCore<T, S, Obs>(
+                inout this.storage,
+                inout this.head,
+                inout this.count,
+                inout this.obs,
+                move val
+            ) catch (e) => { throw e }
+            return true
+        }
+        const cap = this.storage.capacity()
+        if this.count < cap {
+            tryPushBackCore<T, S, Obs>(
+                inout this.storage,
+                inout this.head,
+                inout this.count,
+                inout this.obs,
+                move val
+            ) catch (e) => { throw e }
+            return true
+        }
+        if mode == OverflowMode.Reject || mode == OverflowMode.DropNewest {
+            return false
+        }
+        // OverwriteOldest
+        if cap == 0 {
+            tryReserveCore<T, S, Obs>(
+                inout this.storage,
+                inout this.head,
+                inout this.count,
+                inout this.obs,
+                1
+            ) catch (e) => { throw e }
+            tryPushBackCore<T, S, Obs>(
+                inout this.storage,
+                inout this.head,
+                inout this.count,
+                inout this.obs,
+                move val
+            ) catch (e) => { throw e }
+            return true
+        }
+        const h = this.head & DEQUE_HEAD_MASK
+        if needsDrop<T>() {
+            raw {
+                this.storage.basePtr().wrappingAdd(h).dropInPlace()
+            }
+        }
+        this.head = (h + 1) & (cap - 1)
+        this.count -= 1
+        const slot = (((this.head & DEQUE_HEAD_MASK) + this.count) & (cap - 1))
+        if sizeOf<T>() > 0 {
+            raw {
+                this.storage.basePtr().wrappingAdd(slot).writeInit(move val)
+            }
+        }
+        this.count += 1
+        this.obs.onOverwrite()
+        this.obs.onHighWater(this.count)
+        return true
+    }
+
+    // -------------------------------------------------------------------- pops
+
+    export inout func popFront(): T? {
+        if this.count == 0 {
+            return null
+        }
+        const cap = this.storage.capacity()
+        const h = this.head & DEQUE_HEAD_MASK
+        const v = raw {
+            this.storage.basePtr().wrappingAdd(h).readMove()
+        }
+        this.head = (h + 1) & (cap - 1)
+        this.count -= 1
+        return move v
+    }
+
+    export inout func popBack(): T? {
+        if this.count == 0 {
+            return null
+        }
+        const cap = this.storage.capacity()
+        const slot = (((this.head & DEQUE_HEAD_MASK) + this.count - 1) & (cap - 1))
+        const v = raw {
+            this.storage.basePtr().wrappingAdd(slot).readMove()
+        }
+        this.count -= 1
+        return move v
+    }
+
+    // -------------------------------------------------------------------- bulk
+
+    export inout func tryPushBackSlice(src: T[]): void ! AllocErr uses this.storage.tryGrowTo {
+        if src.len == 0 {
+            return
+        }
+        tryReserveCore<T, S, Obs>(
+            inout this.storage,
+            inout this.head,
+            inout this.count,
+            inout this.obs,
+            src.len
+        ) catch (e) => { throw e }
+        const cap = this.storage.capacity()
+        const tail = (((this.head & DEQUE_HEAD_MASK) + this.count) & (cap - 1))
+        const elemSize = sizeOf<T>()
+        if elemSize > 0 {
+            const base: u8* = raw { this.storage.basePtr().cast<u8>() }
+            const sp: u8 ro* = raw { src.ptr.cast<u8>() }
+            let first = cap - tail
+            if first > src.len {
+                first = src.len
+            }
+            raw {
+                memCopy(
+                    base.wrappingAdd(tail * elemSize),
+                    sp,
+                    first * elemSize
+                )
+            }
+            const rest = src.len - first
+            if rest > 0 {
+                raw {
+                    memCopy(
+                        base,
+                        sp.wrappingAdd(first * elemSize),
+                        rest * elemSize
+                    )
+                }
+            }
+        }
+        this.count += src.len
+        this.obs.onHighWater(this.count)
+    }
+
+    export inout func popFrontInto(inout dst: T[]): usize {
+        if this.count == 0 || dst.len == 0 {
+            return 0
+        }
+        let n = this.count
+        if dst.len < n {
+            n = dst.len
+        }
+        const cap = this.storage.capacity()
+        const h = this.head & DEQUE_HEAD_MASK
+        const elemSize = sizeOf<T>()
+        if elemSize > 0 {
+            const base: u8* = raw { this.storage.basePtr().cast<u8>() }
+            const dp: u8* = raw { ptrAddrOf(inout dst[0]).cast<u8>() }
+            let first = cap - h
+            if first > n {
+                first = n
+            }
+            raw {
+                memCopy(dp, base.wrappingAdd(h * elemSize), first * elemSize)
+            }
+            const rest = n - first
+            if rest > 0 {
+                raw {
+                    memCopy(
+                        dp.wrappingAdd(first * elemSize),
+                        base,
+                        rest * elemSize
+                    )
+                }
+            }
+        }
+        this.head = (h + n) & (cap - 1)
+        this.count -= n
+        return n
+    }
+
+    // ------------------------------------------------------- linear write chunk
+
+    export inout func tryReserveBackChunk(maxCount: usize): DequeWriteChunk<T> ! DequeErr {
+        if ((this.head & DEQUE_LOCK_BIT) != 0) {
+            throw DequeErr.Locked
+        }
+        if maxCount == 0 {
+            throw DequeErr.InvalidCapacity
+        }
+        const cap = this.storage.capacity()
+        if this.count >= cap {
+            throw DequeErr.Full
+        }
+        let avail = cap - this.count
+        let n = maxCount
+        if n > avail {
+            n = avail
+        }
+        const h = (this.head & DEQUE_HEAD_MASK)
+        const startIdx = (h + this.count) & (cap - 1)
+        const toEnd = cap - startIdx
+        let l0 = n
+        if l0 > toEnd {
+            l0 = toEnd
+        }
+        const l1 = n - l0
+        const base = raw { this.storage.basePtr() }
+        const p0: T* = raw { base.wrappingAdd(startIdx) }
+        const p1: T* = base
+        const owner = (raw { ptrAddrOf(inout this).addr() })
+        this.head = this.head | DEQUE_LOCK_BIT
+        return DequeWriteChunk<T>.open(p0, l0, p1, l1, h, this.count, owner)
+    }
+
+    export inout func commitBackChunk(move chunk: DequeWriteChunk<T>, writtenCount: usize) {
+        const total = chunk.totalSlots()
+        const startHead = chunk.startHeadVal
+        const startCount = chunk.startCountVal
+        const owner = chunk.ownerToken
+        consume(move chunk)
+        if owner != (raw { ptrAddrOf(inout this).addr() }) || !((this.head & DEQUE_LOCK_BIT) != 0) || writtenCount > total || (this.head & DEQUE_HEAD_MASK) != startHead || this.count != startCount {
+            raw { trap() }
+        }
+        this.head = startHead
+        this.count = startCount + writtenCount
+        this.obs.onHighWater(this.count)
+    }
+
+    // -------------------------------------------------------- linear read chunk
+
+    export inout func tryPopFrontChunk(maxCount: usize): DequeReadChunk<T> ! DequeErr {
+        if ((this.head & DEQUE_LOCK_BIT) != 0) {
+            throw DequeErr.Locked
+        }
+        if maxCount == 0 {
+            throw DequeErr.InvalidCapacity
+        }
+        const cap = this.storage.capacity()
+        if this.count == 0 {
+            throw DequeErr.Empty
+        }
+        let n = maxCount
+        if n > this.count {
+            n = this.count
+        }
+        const h = (this.head & DEQUE_HEAD_MASK)
+        const toEnd = cap - h
+        let l0 = n
+        if l0 > toEnd {
+            l0 = toEnd
+        }
+        const l1 = n - l0
+        const base: T ro* = this.storage.baseRoPtr()
+        const p0: T ro* = raw { base.wrappingAdd(h) }
+        const p1: T ro* = base
+        const owner = (raw { ptrAddrOf(inout this).addr() })
+        this.head = this.head | DEQUE_LOCK_BIT
+        return DequeReadChunk<T>.open(p0, l0, p1, l1, h, this.count, owner)
+    }
+
+    export inout func releaseFrontChunk(move chunk: DequeReadChunk<T>, consumedCount: usize) {
+        const total = chunk.totalItems()
+        const startHead = chunk.startHeadVal
+        const owner = chunk.ownerToken
+        consume(move chunk)
+        if owner != (raw { ptrAddrOf(inout this).addr() }) || !((this.head & DEQUE_LOCK_BIT) != 0) || consumedCount > total {
+            raw { trap() }
+        }
+        const cap = this.storage.capacity()
+        if needsDrop<T>() {
+            let i: usize = 0
+            while i < consumedCount {
+                const slot = (startHead + i) & (cap - 1)
+                raw {
+                    this.storage.basePtr().wrappingAdd(slot).dropInPlace()
+                }
+                i += 1
+            }
+        }
+        this.head = (startHead + consumedCount) & (cap - 1)
+        this.count -= consumedCount
+    }
+
+    // -------------------------------------------------------- single-slot permits
+
+    export inout func tryReserveBackSlot(): BackSlotPermit<T> ! DequeErr {
+        if ((this.head & DEQUE_LOCK_BIT) != 0) {
+            throw DequeErr.Locked
+        }
+        const cap = this.storage.capacity()
+        if this.count >= cap {
+            throw DequeErr.Full
+        }
+        const h = (this.head & DEQUE_HEAD_MASK)
+        const slot = (h + this.count) & (cap - 1)
+        const p: T* = raw { this.storage.basePtr().wrappingAdd(slot) }
+        const owner = (raw { ptrAddrOf(inout this).addr() })
+        this.head = this.head | DEQUE_LOCK_BIT
+        return BackSlotPermit<T>.open(p, h, this.count, owner)
+    }
+
+    export inout func commitBackSlot(move permit: BackSlotPermit<T>) {
+        const owner = permit.ownerToken
+        const expHead = permit.expectedHeadVal
+        const expCount = permit.expectedCountVal
+        consume(move permit)
+        if owner != (raw { ptrAddrOf(inout this).addr() }) || !((this.head & DEQUE_LOCK_BIT) != 0) || (this.head & DEQUE_HEAD_MASK) != expHead || this.count != expCount {
+            raw { trap() }
+        }
+        this.head = expHead
+        this.count = expCount + 1
+        this.obs.onHighWater(this.count)
+    }
+
+    export inout func abortBackSlot(move permit: BackSlotPermit<T>) {
+        const owner = permit.ownerToken
+        consume(move permit)
+        if owner != (raw { ptrAddrOf(inout this).addr() }) || !((this.head & DEQUE_LOCK_BIT) != 0) {
+            raw { trap() }
+        }
+        this.head = this.head & DEQUE_HEAD_MASK
+    }
+
+    export inout func tryReserveFrontSlot(): FrontSlotPermit<T> ! DequeErr {
+        if ((this.head & DEQUE_LOCK_BIT) != 0) {
+            throw DequeErr.Locked
+        }
+        const cap = this.storage.capacity()
+        if cap == 0 || this.count >= cap {
+            throw DequeErr.Full
+        }
+        const h = (this.head & DEQUE_HEAD_MASK)
+        const nextHead = (h + cap - 1) & (cap - 1)
+        const p: T* = raw { this.storage.basePtr().wrappingAdd(nextHead) }
+        const owner = (raw { ptrAddrOf(inout this).addr() })
+        this.head = this.head | DEQUE_LOCK_BIT
+        return FrontSlotPermit<T>.open(p, nextHead, this.count, owner)
+    }
+
+    export inout func commitFrontSlot(move permit: FrontSlotPermit<T>) {
+        const owner = permit.ownerToken
+        const nextHead = permit.nextHeadVal
+        const expCount = permit.expectedCountVal
+        consume(move permit)
+        if owner != (raw { ptrAddrOf(inout this).addr() }) || !((this.head & DEQUE_LOCK_BIT) != 0) || this.count != expCount {
+            raw { trap() }
+        }
+        this.head = nextHead
+        this.count = expCount + 1
+        this.obs.onHighWater(this.count)
+    }
+
+    export inout func abortFrontSlot(move permit: FrontSlotPermit<T>) {
+        const owner = permit.ownerToken
+        consume(move permit)
+        if owner != (raw { ptrAddrOf(inout this).addr() }) || !((this.head & DEQUE_LOCK_BIT) != 0) {
+            raw { trap() }
+        }
+        this.head = this.head & DEQUE_HEAD_MASK
+    }
+
+    // ---------------------------------------------------------- insert / remove
+
+    export inout func tryInsert(idx: usize, val: T): void ! AllocErr uses this.storage.tryGrowTo {
+        if idx > this.count {
+            raw { trap() }
+        }
+        if this.count == this.storage.capacity() {
+            tryReserveCore<T, S, Obs>(
+                inout this.storage,
+                inout this.head,
+                inout this.count,
+                inout this.obs,
+                1
+            ) catch (e) => { throw e }
+        }
+        const cap = this.storage.capacity()
+        const h = (this.head & DEQUE_HEAD_MASK)
+        const elemSize = sizeOf<T>()
+        if idx < this.count && elemSize > 0 {
+            const srcIdx = (h + idx) & (cap - 1)
+            const dstIdx = (h + idx + 1) & (cap - 1)
+            raw {
+                ringCopyBackwardRaw(
+                    this.storage.basePtr().cast<u8>(),
+                    cap,
+                    elemSize,
+                    srcIdx,
+                    dstIdx,
+                    this.count - idx
+                )
+            }
+        }
+        const slot = (h + idx) & (cap - 1)
+        if elemSize > 0 {
+            raw {
+                this.storage.basePtr().wrappingAdd(slot).writeInit(move val)
+            }
+        }
+        this.count += 1
+        this.obs.onHighWater(this.count)
+    }
+
+    export inout func remove(idx: usize): T? {
+        if idx >= this.count {
+            return null
+        }
+        const cap = this.storage.capacity()
+        const h = (this.head & DEQUE_HEAD_MASK)
+        const elemSize = sizeOf<T>()
+        const slot = (h + idx) & (cap - 1)
+        const v = raw {
+            this.storage.basePtr().wrappingAdd(slot).readMove()
+        }
+        const tail = this.count - idx - 1
+        if tail > 0 && elemSize > 0 {
+            const srcIdx = (h + idx + 1) & (cap - 1)
+            const dstIdx = (h + idx) & (cap - 1)
+            raw {
+                ringCopyForwardRaw(
+                    this.storage.basePtr().cast<u8>(),
+                    cap,
+                    elemSize,
+                    srcIdx,
+                    dstIdx,
+                    tail
+                )
+            }
+        }
+        this.count -= 1
+        return move v
+    }
+
+    // ------------------------------------------------------------- drain cursor
+
+    export inout func beginDrain(start0: usize, end0: usize): DrainCursor<T> ! DequeErr {
+        if ((this.head & DEQUE_LOCK_BIT) != 0) {
+            throw DequeErr.Locked
+        }
+        if start0 > end0 || end0 > this.count {
+            throw DequeErr.InvalidCapacity
+        }
+        const cap = this.storage.capacity()
+        let mask: usize = 0
+        if cap > 0 {
+            mask = cap - 1
+        }
+        const h = (this.head & DEQUE_HEAD_MASK)
+        const base = raw { this.storage.basePtr() }
+        const owner = (raw { ptrAddrOf(inout this).addr() })
+        this.head = this.head | DEQUE_LOCK_BIT
+        return DrainCursor<T>.open(base, mask, h, start0, end0, owner)
+    }
+
+    export inout func finishDrain(move cursor: DrainCursor<T>) {
+        const owner = cursor.ownerToken
+        const start = cursor.startVal
+        const end = cursor.endVal
+        const startHead = cursor.startHeadVal
+        consume(move cursor)
+        if owner != (raw { ptrAddrOf(inout this).addr() }) || !((this.head & DEQUE_LOCK_BIT) != 0) {
+            raw { trap() }
+        }
+        const cap = this.storage.capacity()
+        const elemSize = sizeOf<T>()
+        if needsDrop<T>() {
+            let i: usize = start
+            while i < end {
+                const slot = (startHead + i) & (cap - 1)
+                raw {
+                    this.storage.basePtr().wrappingAdd(slot).dropInPlace()
+                }
+                i += 1
+            }
         }
         const removed = end - start
-        if removed > 0 {
-            let j: usize = end
-            while j < this.count {
-                const srcSlot = this.slotOf(j)
-                const dstSlot = this.slotOf(j - removed)
-                if sizeOf<T>() > 0 {
+        const tail = this.count - end
+        if removed > 0 && tail > 0 && elemSize > 0 {
+            const srcIdx = (startHead + end) & (cap - 1)
+            const dstIdx = (startHead + start) & (cap - 1)
+            raw {
+                ringCopyForwardRaw(
+                    this.storage.basePtr().cast<u8>(),
+                    cap,
+                    elemSize,
+                    srcIdx,
+                    dstIdx,
+                    tail
+                )
+            }
+        }
+        this.count -= removed
+        this.head = startHead
+    }
+
+    // ---------------------------------------------------------- binary search
+
+    export func binarySearch(in key: T, in cmp: dyn IComparator<T>.{compare}): SearchResult {
+        let lo: usize = 0
+        let hi: usize = this.count
+        while lo < hi {
+            const mid = lo + (hi - lo) / 2
+            const capS = this.storage.capacity()
+            const slot = (((this.head & DEQUE_HEAD_MASK) + mid) & (capS - 1))
+            const ep: T ro* = raw { this.storage.baseRoPtr().wrappingAdd(slot) }
+            const ord = cmp.compare(raw { ep.* }, key)
+            if ord == 0 {
+                return SearchResult { found: true, index: mid }
+            }
+            if ord < 0 {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return SearchResult { found: false, index: lo }
+    }
+
+    // ------------------------------------------------------------- iteration
+
+    export func forEach(inout vis: dyn IVisitor<T>.{visit}) {
+        if this.count == 0 {
+            return
+        }
+        const cap = this.storage.capacity()
+        const h = (this.head & DEQUE_HEAD_MASK)
+        const toEnd = cap - h
+        let l0 = this.count
+        if l0 > toEnd {
+            l0 = toEnd
+        }
+        const base: T ro* = this.storage.baseRoPtr()
+        let i: usize = 0
+        while i < l0 {
+            const p: T ro* = raw { base.wrappingAdd(h + i) }
+            vis.visit(raw { p.* })
+            i += 1
+        }
+        let j: usize = 0
+        const l1 = this.count - l0
+        while j < l1 {
+            const p: T ro* = raw { base.wrappingAdd(j) }
+            vis.visit(raw { p.* })
+            j += 1
+        }
+    }
+
+    export inout func forEachMut(inout vis: dyn IMutVisitor<T>.{visitMut}) {
+        if this.count == 0 {
+            return
+        }
+        const cap = this.storage.capacity()
+        const h = (this.head & DEQUE_HEAD_MASK)
+        const toEnd = cap - h
+        let l0 = this.count
+        if l0 > toEnd {
+            l0 = toEnd
+        }
+        const base: T* = this.storage.basePtr()
+        let i: usize = 0
+        while i < l0 {
+            const p: T* = raw { base.wrappingAdd(h + i) }
+            let v = raw { p.readMove() }
+            vis.visitMut(inout v)
+            raw { p.writeInit(move v) }
+            i += 1
+        }
+        let j: usize = 0
+        const l1 = this.count - l0
+        while j < l1 {
+            const p: T* = raw { base.wrappingAdd(j) }
+            let v = raw { p.readMove() }
+            vis.visitMut(inout v)
+            raw { p.writeInit(move v) }
+            j += 1
+        }
+    }
+
+    // ---------------------------------------------------------------- retain
+
+    export inout func retain(inout pred: dyn IPredicate<T>.{test}) {
+        if this.count == 0 {
+            return
+        }
+        const cap = this.storage.capacity()
+        const h = (this.head & DEQUE_HEAD_MASK)
+        const elemSize = sizeOf<T>()
+        const base: T* = this.storage.basePtr()
+        let read: usize = 0
+        let write: usize = 0
+        while read < this.count {
+            const rSlot = (h + read) & (cap - 1)
+            const rp: T* = raw { base.wrappingAdd(rSlot) }
+            if pred.test(raw { rp.* }) {
+                if write != read && elemSize > 0 {
+                    const wSlot = (h + write) & (cap - 1)
                     raw {
-                        memMove(ptrCast<u8>(ptrAdd(this.ptr, dstSlot)), ptrCast<u8>(ptrAdd(this.ptr, srcSlot)), sizeOf<T>())
+                        memMove(
+                            base.cast<u8>().wrappingAdd(wSlot * elemSize),
+                            base.cast<u8>().wrappingAdd(rSlot * elemSize),
+                            elemSize
+                        )
                     }
                 }
-                j += 1
+                write += 1
+            } else {
+                if needsDrop<T>() {
+                    raw { rp.dropInPlace() }
+                }
             }
-            this.count -= removed
+            read += 1
         }
+        this.count = write
     }
 
-    destroy {
-        if needsDrop<T>() && this.count > 0 {
-            if this.head + this.count <= this.cap {
-                dropRange<T>(raw { ptrAdd(this.ptr, this.head) }, this.count)
-            } else {
-                const firstLen = this.cap - this.head
-                const tailLen = this.count - firstLen
-                dropRange<T>(this.ptr, tailLen)
-                dropRange<T>(raw { ptrAdd(this.ptr, this.head) }, firstLen)
-            }
-        }
+    // ----------------------------------------------------------- clear/destroy
+
+    export inout func clear() {
+        dropAllSlots<T>(
+            raw { this.storage.basePtr() },
+            this.storage.capacity(),
+            this.head & DEQUE_HEAD_MASK,
+            this.count
+        )
         this.count = 0
         this.head = 0
-        if this.cap > 0 {
-            this.alloc.deallocate(raw { ptrCast<u8>(this.ptr) }, this.layoutOf(this.cap))
-            this.ptr = Deque<T, A>.sentinel()
-            this.cap = 0
-        }
     }
 
-    export move func free() {
-        if needsDrop<T>() && this.count > 0 {
-            if this.head + this.count <= this.cap {
-                dropRange<T>(raw { ptrAdd(this.ptr, this.head) }, this.count)
-            } else {
-                const firstLen = this.cap - this.head
-                const tailLen = this.count - firstLen
-                dropRange<T>(this.ptr, tailLen)
-                dropRange<T>(raw { ptrAdd(this.ptr, this.head) }, firstLen)
-            }
-        }
+    export move func free() uses this.storage.release {
+        dropAllSlots<T>(
+            raw { this.storage.basePtr() },
+            this.storage.capacity(),
+            this.head & DEQUE_HEAD_MASK,
+            this.count
+        )
         this.count = 0
         this.head = 0
-        if this.cap > 0 {
-            this.alloc.deallocate(raw { ptrCast<u8>(this.ptr) }, this.layoutOf(this.cap))
-            this.ptr = Deque<T, A>.sentinel()
-            this.cap = 0
-        }
+        this.storage.release()
         consume(move this)
+    }
+
+    destroy uses this.storage.release {
+        dropAllSlots<T>(
+            raw { this.storage.basePtr() },
+            this.storage.capacity(),
+            this.head & DEQUE_HEAD_MASK,
+            this.count
+        )
+        this.count = 0
+        this.head = 0
+        this.storage.release()
     }
 }
 
+// --------------------------------------------------------------- aliases
+
+export type Deque<T, A: IAllocator = HeapAlloc> = RingDeque<T, AllocStorage<T, A>, NeverShrink, NoOpObserver>
 export type HeapDeque<T> = Deque<T, HeapAlloc>
 export type ArenaDeque<T> = Deque<T, FixedBufAlloc>
 export type AnyDeque<T> = Deque<T, AnyAlloc>
 export type AnyFrameDeque<T> = Deque<T, AnyFrameAlloc>
+export type InlineDeque<T, meta CAP: usize> = RingDeque<T, InlineStorage<T, CAP>, NeverShrink, NoOpObserver> where CAP >= 4 && (CAP & (CAP - 1)) == 0
+export type SmallDeque<T, meta N: usize, A: IAllocator = HeapAlloc> = RingDeque<T, SmallStorage<T, N, A>, HysteresisShrink, NoOpObserver>
+export type BorrowedDeque<T> = RingDeque<T, BorrowedStorage<T>, NeverShrink, NoOpObserver>
+
+// --------------------------------------------------------- ergonomic factories
+
+export func dequeWithAlloc<T, A: IAllocator>(alloc: A): Deque<T, A> {
+    return Deque<T, A>.withStorage(AllocStorage<T, A>.newWithAlloc(alloc))
+}
+
+export func dequeWithCapacityUsing<T, A: IAllocator>(cap: usize, alloc: A): Deque<T, A> ! AllocErr uses { A.allocate, A.deallocate } {
+    let d = dequeWithAlloc<T, A>(alloc)
+    if cap > 0 {
+        d.tryReserve(cap) catch (e) => { throw e }
+    }
+    return move d
+}
+
+export func heapDeque<T>(): Deque<T> {
+    return dequeWithAlloc<T, HeapAlloc>(HeapAlloc {})
+}
+
+export func heapDequeWithCapacity<T>(cap: usize): Deque<T> ! AllocErr uses { Alloc.Heap } {
+    return try dequeWithCapacityUsing<T, HeapAlloc>(cap, HeapAlloc {})
+}
+
+export func inlineDeque<T, meta CAP: usize>(): RingDeque<T, InlineStorage<T, CAP>, NeverShrink, NoOpObserver> {
+    return RingDeque<T, InlineStorage<T, CAP>, NeverShrink, NoOpObserver>.withStorage(InlineStorage<T, CAP>.new())
+}
+
+export func smallDequeWithAlloc<T, meta N: usize, A: IAllocator>(alloc: A): SmallDeque<T, N, A> {
+    return SmallDeque<T, N, A>.withStorage(SmallStorage<T, N, A>.newWithAlloc(alloc))
+}
+
+export func borrowedDeque<T>(inout buf: T[]): BorrowedDeque<T> {
+    return BorrowedDeque<T>.withStorage(BorrowedStorage<T>.over(inout buf))
+}

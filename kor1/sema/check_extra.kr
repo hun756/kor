@@ -636,10 +636,13 @@ func resolveTypeRefSpecCtx(
                     itemGenericCount,
                     ctxItem, inout interner
                 )
+                const flatMeta = targetIt.genericStart + ai
+                if val == TY_NONE && (flatMeta >= prog.genKind.len() || prog.genKind.asSlice()[flatMeta] != GENK_EFFECTS) {
+                    return TY_NONE
+                }
                 // Wave 3B (WP4): an enum-typed meta parameter argument folds
                 // to its tag (`S<Ord.B>` -> ConstIntArg(B.tag)); numeric and
                 // `.Variant` arguments already arrive as const args.
-                const flatMeta = targetIt.genericStart + ai
                 if !childSpec.isConstArg && flatMeta < prog.genKind.len() && prog.genKind.asSlice()[flatMeta] == GENK_META && childSpec.baseSym != 0 && childSpec.argCount == 0 && !childSpec.hasSlice && !childSpec.hasArray && !childSpec.hasPtr && !childSpec.hasOption && !childSpec.isFn && !childSpec.isPoly && !childSpec.isThin && !childSpec.isPolyList && !childSpec.isFxArg && !childSpec.isAssocArg && !childSpec.isNeverArg {
                     const dv = metaVariantOf(interner.resolve(childSpec.baseSym))
                     if dv.found {
@@ -710,16 +713,24 @@ func resolveTypeRefSpecCtx(
                 posArgs.push(assocVals.asSlice()[2])
             }
             base = prog.pool.internGenericApp(itemIdx, posArgs.asSlice())
-            // Wave 3B (WP4): a `meta type` alias resolves through its target
-            // with the actual arguments substituted; conditional (type-valued)
-            // variants stay L2B/L3 work.
-            if targetIt.kind == .TypeAlias && (targetIt.metaFlags & META_ITEM_META_TYPE) != 0 && targetIt.aliasTy != TY_NONE && targetIt.aliasTy != TY_UNKNOWN {
-                base = substGenDefaultTy(inout prog, targetIt.aliasTy, posArgs.asSlice(), 0)
+            // Type aliases resolve through their target with the actual
+            // arguments substituted. `meta type` aliases keep the same
+            // expansion path; ordinary generic aliases (`HeapList<T>`) now
+            // land on the target type instead of a method-less alias item.
+            // A target alias whose own target is not resolved yet stays
+            // pending (TY_NONE) so the alias fixed-point retries the chain.
+            if targetIt.kind == .TypeAlias {
+                if targetIt.aliasTy == TY_NONE {
+                    base = TY_NONE
+                } else if targetIt.aliasTy != TY_UNKNOWN {
+                    base = substGenDefaultTy(inout prog, targetIt.aliasTy, posArgs.asSlice(), 0)
+                }
             }
-            // Wave 3B (WP5): remember concrete instantiations of items that
-            // carry a where clause; checkWhereInstantiations evaluates them
-            // once every signature is resolved. Symbolic arguments (own
-            // generic params) defer to monomorphization.
+            // Wave 3B (WP5): evaluate concrete instantiations of items that
+            // carry a where clause immediately; symbolic arguments (own
+            // generic params) defer to monomorphization. Evaluating here
+            // covers body-level type applications in the same pass instead
+            // of waiting for a later signature-only sweep.
             if targetIt.whereTokEnd > targetIt.whereTokStart {
                 let allConcrete = true
                 for giW in 0..posArgs.len() {
@@ -729,12 +740,12 @@ func resolveTypeRefSpecCtx(
                     }
                 }
                 if allConcrete {
-                    prog.whereInstItem.push(itemIdx)
-                    prog.whereInstArgStart.push(prog.whereInstArgs.len())
-                    prog.whereInstArgCount.push(posArgs.len())
-                    for giW in 0..posArgs.len() {
-                        prog.whereInstArgs.push(posArgs.asSlice()[giW])
-                    }
+                    evalWhereInstantiation(
+                        inout prog,
+                        inout interner,
+                        targetIt,
+                        posArgs.asSlice()
+                    )
                 }
             }
             if posArgs.len() >= 1 && isSyncOwnerItem(prog, interner, itemIdx, "Atomic", "core.atomic") && !atomicElemSupported(prog, posArgs.asSlice()[0]) {
@@ -1637,6 +1648,60 @@ export func evalStoredExpr(
         inout st,
         inout hook
     )
+}
+
+// Evaluate one concrete type/meta instantiation against an item's stored
+// where clause. Mirrors the signature-pass diagnostic contract:
+// failure -> E0623, non-constant -> E0260, non-bool -> E0402.
+func evalWhereInstantiation(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    it: SemaItem,
+    args: TyId[]
+) uses { Alloc.Heap } {
+    if it.whereTokEnd <= it.whereTokStart {
+        return
+    }
+    const savedMod = prog.evalModIdx
+    prog.evalModIdx = it.modIdx
+    const scBase = prog.evalScopeSyms.len()
+    for gi in 0..it.genericCount {
+        const flat = it.genericStart + gi
+        if flat >= prog.genericParams.len() {
+            break
+        }
+        const sym = prog.genericParams.asSlice()[flat]
+        let arg: TyId = TY_NONE
+        if gi < args.len() {
+            arg = args[gi]
+        }
+        let v: i64 = 0
+        if arg != TY_NONE && arg != TY_UNKNOWN {
+            const nd = prog.pool.get(arg)
+            if nd.kind == .ConstIntArg {
+                v = nd.data.toI64()
+            }
+        }
+        prog.evalScopeSyms.push(sym)
+        prog.evalScopeVals.push(v)
+        prog.evalScopeKinds.push(0)
+        prog.evalScopeTys.push(arg)
+    }
+    let st = newMetaEval()
+    const v = evalStoredExpr(inout prog, inout interner, it.whereTokStart, it.whereTokEnd, inout st)
+    prog.evalScopeSyms.truncate(scBase)
+    prog.evalScopeVals.truncate(scBase)
+    prog.evalScopeKinds.truncate(scBase)
+    prog.evalScopeTys.truncate(scBase)
+    prog.evalModIdx = savedMod
+    const modSym = modSymOfItem(prog, it)
+    if !st.ok || st.divZero || st.evalErr {
+        pushDeferredDiag(inout prog, .NonConstantMetaExpr, modSym, it.nameSym, it.tokStart)
+    } else if st.nonBool || !st.boolResult {
+        pushDeferredDiag(inout prog, .CondNotBool, modSym, it.nameSym, it.tokStart)
+    } else if v == 0 {
+        pushDeferredDiag(inout prog, .UnsatisfiedWhereConstraint, modSym, it.nameSym, it.tokStart)
+    }
 }
 
 // Wave 3B (WP5): evaluate every recorded where-clause instantiation against

@@ -1,0 +1,220 @@
+module std.deque.raw
+
+import core.intrinsics.mem { memMove }
+
+// Fail-closed pure realm for stack/borrowed ring operations (0 ambient
+// effects, 0 allocator traffic).
+export realm DequePureRealm = allow {}
+
+// Hoisted non-generic ring core. Every helper is compiled once per binary
+// regardless of element type; `elemSize` carries the type width.
+
+@cold @inline(.never)
+export func ringCopyForwardRaw(
+    base: u8*,
+    cap: usize,
+    elemSize: usize,
+    srcIdx: usize,
+    dstIdx: usize,
+    count: usize
+) {
+    if count == 0 || cap == 0 || elemSize == 0 {
+        return
+    }
+    let i: usize = 0
+    while i < count {
+        let sPhys = srcIdx + i
+        if sPhys >= cap { sPhys -= cap }
+        let dPhys = dstIdx + i
+        if dPhys >= cap { dPhys -= cap }
+        const sRem = cap - sPhys
+        const dRem = cap - dPhys
+        let seg = count - i
+        if sRem < seg { seg = sRem }
+        if dRem < seg { seg = dRem }
+        if seg > 0 {
+            raw {
+                memMove(
+                    base.wrappingAdd(dPhys * elemSize),
+                    base.wrappingAdd(sPhys * elemSize),
+                    seg * elemSize
+                )
+            }
+            i += seg
+        } else {
+            i += 1
+        }
+    }
+}
+
+@cold @inline(.never)
+export func ringCopyBackwardRaw(
+    base: u8*,
+    cap: usize,
+    elemSize: usize,
+    srcIdx: usize,
+    dstIdx: usize,
+    count: usize
+) {
+    if count == 0 || cap == 0 || elemSize == 0 {
+        return
+    }
+    let end: usize = count
+    while end > 0 {
+        const i = end - 1
+        let sPhys = srcIdx + i
+        if sPhys >= cap { sPhys -= cap }
+        let dPhys = dstIdx + i
+        if dPhys >= cap { dPhys -= cap }
+        const sBack = sPhys + 1
+        const dBack = dPhys + 1
+        let seg = end
+        if sBack < seg { seg = sBack }
+        if dBack < seg { seg = dBack }
+        if seg > 0 {
+            raw {
+                memMove(
+                    base.wrappingAdd((dPhys + 1 - seg) * elemSize),
+                    base.wrappingAdd((sPhys + 1 - seg) * elemSize),
+                    seg * elemSize
+                )
+            }
+            end -= seg
+        } else {
+            end -= 1
+        }
+    }
+}
+
+@cold @inline(.never)
+export func swapBytesRaw(a: u8*, b: u8*, byteLen: usize) {
+    if byteLen == 0 || a.addr() == b.addr() {
+        return
+    }
+    let tmp: u8[64] = [0; 64]
+    const tmpPtr: u8* = raw { ptrAddrOf(inout tmp[0]) }
+    let off: usize = 0
+    while off < byteLen {
+        let chunk = byteLen - off
+        if chunk > 64 { chunk = 64 }
+        raw {
+            memMove(tmpPtr, a.wrappingAdd(off), chunk)
+            memMove(a.wrappingAdd(off), b.wrappingAdd(off), chunk)
+            memMove(b.wrappingAdd(off), tmpPtr, chunk)
+        }
+        off += chunk
+    }
+}
+
+@cold @inline(.never)
+export func reverseSliceRaw(base: u8*, lo0: usize, hi0: usize, elemSize: usize) {
+    if elemSize == 0 || hi0 <= lo0 + 1 {
+        return
+    }
+    let lo: usize = lo0
+    let hi: usize = hi0
+    while lo + 1 < hi {
+        raw {
+            swapBytesRaw(
+                base.wrappingAdd(lo * elemSize),
+                base.wrappingAdd((hi - 1) * elemSize),
+                elemSize
+            )
+        }
+        lo += 1
+        hi -= 1
+    }
+}
+
+// 0-heap in-place linearizer. Returns the new logical head index; the
+// logical sequence [head..head+count) is contiguous (no wrap) afterwards.
+// Cases: already contiguous, free >= frontLen (move front after back),
+// free >= backLen (shift block right), otherwise 3-reverse rotation.
+@cold @inline(.never)
+export func ringLinearizeRaw(
+    base: u8*,
+    cap: usize,
+    head: usize,
+    count: usize,
+    elemSize: usize
+): usize {
+    if cap == 0 || count == 0 || elemSize == 0 {
+        return 0
+    }
+    if head + count <= cap {
+        return head
+    }
+    const frontLen = cap - head
+    const backLen = count - frontLen
+    const free = cap - count
+    if free >= frontLen {
+        raw {
+            memMove(
+                base.wrappingAdd(frontLen * elemSize),
+                base,
+                backLen * elemSize
+            )
+            memMove(
+                base,
+                base.wrappingAdd(head * elemSize),
+                frontLen * elemSize
+            )
+        }
+        return 0
+    }
+    if free >= backLen {
+        const newHead = head - backLen
+        raw {
+            memMove(
+                base.wrappingAdd(newHead * elemSize),
+                base.wrappingAdd(head * elemSize),
+                frontLen * elemSize
+            )
+            memMove(
+                base.wrappingAdd((cap - backLen) * elemSize),
+                base,
+                backLen * elemSize
+            )
+        }
+        return newHead
+    }
+    raw {
+        reverseSliceRaw(base, 0, cap, elemSize)
+        reverseSliceRaw(base, 0, frontLen, elemSize)
+        reverseSliceRaw(base, frontLen, cap, elemSize)
+    }
+    return 0
+}
+
+@cold @inline(.never)
+export func ringFlattenIntoRaw(
+    dst: u8*,
+    srcBase: u8*,
+    srcCap: usize,
+    srcHead: usize,
+    count: usize,
+    elemSize: usize
+) {
+    if count == 0 || srcCap == 0 || elemSize == 0 {
+        return
+    }
+    let firstLen = srcCap - srcHead
+    if firstLen > count { firstLen = count }
+    raw {
+        memMove(
+            dst,
+            srcBase.wrappingAdd(srcHead * elemSize),
+            firstLen * elemSize
+        )
+    }
+    const tailLen = count - firstLen
+    if tailLen > 0 {
+        raw {
+            memMove(
+                dst.wrappingAdd(firstLen * elemSize),
+                srcBase,
+                tailLen * elemSize
+            )
+        }
+    }
+}
