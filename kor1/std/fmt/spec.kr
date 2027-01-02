@@ -1,0 +1,248 @@
+module std.fmt.spec
+
+import std.str { Str }
+
+// =============================================================================
+// 1. Fail-Closed Formatting Realm & Error Algebra
+//    The entire numeric, float, escape, and spec engine is 100% pure:
+//    0 Heap, 0 Io, 0 Atomic.
+// =============================================================================
+
+export realm FmtPureRealm = allow {}
+
+export meta const FMT_MAX_NESTING: u8 = 32
+
+export enum FmtErr: u8 {
+    Overflow      = 1, // `StackWriter` / `SliceWriter` / `BudgetedWriter` full
+    IoFailure     = 2, // Underlying file/socket writer failed
+    AllocFailed   = 3, // `StrBuf<A>` growth failed
+    InvalidSpec   = 4, // Invalid format specification
+    InvalidUtf8   = 5,
+    DepthExceeded = 6  // `FMT_MAX_NESTING` exceeded
+}
+
+// =============================================================================
+// 2. Full Format Specification (`FmtSpec` — 16 bytes, flat `Pod`)
+//    Syntax: `[[fill]align][sign][#][0][width][grouping][.precision][type]`
+//    Examples: `":*>+#012_.4f"`, `":#018_x"`, `":^20"`, `":.3e"`, `":#?"`, `":a"`
+// =============================================================================
+
+export enum FmtAlign: u8 {
+    Default   = 0, // Text left, numbers right
+    Left      = 1, // '<'
+    Right     = 2, // '>'
+    Center    = 3, // '^'
+    SignAware = 4  // '=' (pad after sign/prefix: `-00042`, `0x00FF`)
+}
+
+export enum FmtSign: u8 {
+    MinusOnly = 0, // '-' (default)
+    Plus      = 1, // '+' on non-negative
+    Space     = 2  // ' ' on non-negative
+}
+
+export enum FmtType: u8 {
+    Default    = 0,  // General (`d` / `g` / `s`)
+    Debug      = 1,  // '?'
+    LowerHex   = 2,  // 'x'
+    UpperHex   = 3,  // 'X'
+    Binary     = 4,  // 'b'
+    Octal      = 5,  // 'o'
+    LowerExp   = 6,  // 'e'
+    UpperExp   = 7,  // 'E'
+    Fixed      = 8,  // 'f'
+    General    = 9,  // 'g'
+    HexFloat   = 10, // 'a' (lossless IEEE-754 hex-float)
+    HexFloatUp = 11, // 'A'
+    Pointer    = 12  // 'p'
+}
+
+export meta const FMT_FLAG_ALTERNATE: u8 = 1 << 0 // '#' (`0x`, `0b`, `0o`, pretty-debug)
+export meta const FMT_FLAG_ZERO_PAD: u8  = 1 << 1 // '0' (sign-aware zero fill)
+export meta const FMT_FLAG_HAS_PREC: u8  = 1 << 2 // `.precision` explicitly specified
+
+export struct FmtSpec {
+    export width: u32
+    export precision: u16
+    export fill: u8        // Default ' ' (32)
+    export grouping: u8    // 0 => none, ',' (44), or '_' (95)
+    export align: FmtAlign
+    export sign: FmtSign
+    export kind: FmtType
+    export flags: u8
+
+    realm FmtPureRealm
+    @inline(.always)
+    export static pure func defaultSpec(): FmtSpec =>
+        FmtSpec {
+            width: 0,
+            precision: 0,
+            fill: 32,
+            grouping: 0,
+            align: .Default,
+            sign: .MinusOnly,
+            kind: .Default,
+            flags: 0
+        }
+
+    @inline(.always) export pure in func isAlternate(): bool => (this.flags & FMT_FLAG_ALTERNATE) != 0
+    @inline(.always) export pure in func isZeroPad(): bool   => (this.flags & FMT_FLAG_ZERO_PAD) != 0
+    @inline(.always) export pure in func hasPrecision(): bool => (this.flags & FMT_FLAG_HAS_PREC) != 0
+}
+
+@inline(.always)
+pure func decodeAlign(b: u8): FmtAlign? {
+    if b == 60 { return FmtAlign.Left }      // '<'
+    if b == 62 { return FmtAlign.Right }     // '>'
+    if b == 94 { return FmtAlign.Center }    // '^'
+    if b == 61 { return FmtAlign.SignAware } // '='
+    return null
+}
+
+// =============================================================================
+// 3. Runtime (`FmtPureRealm`, 0 Heap) & Compile-Time (`meta func`, E0261)
+//    Format Mini-Language Parser
+// =============================================================================
+
+realm FmtPureRealm
+export pure func parseFmtSpec(src: Str): FmtSpec ! FmtErr {
+    let sp = FmtSpec.defaultSpec()
+    const n = src.len
+    let i: usize = 0
+
+    // 1) Optional `[fill]align`:
+    if i + 1 < n {
+        if const al = decodeAlign(src[i + 1]) {
+            sp.fill = src[i]
+            sp.align = al
+            i += 2
+        } else if const al0 = decodeAlign(src[i]) {
+            sp.align = al0
+            i += 1
+        }
+    } else if i < n {
+        if const al0 = decodeAlign(src[i]) {
+            sp.align = al0
+            i += 1
+        }
+    }
+
+    // 2) Sign (`+`, `-`, ` `):
+    if i < n {
+        const b = src[i]
+        if b == 43      { sp.sign = .Plus; i += 1 }
+        else if b == 45 { sp.sign = .MinusOnly; i += 1 }
+        else if b == 32 { sp.sign = .Space; i += 1 }
+    }
+
+    // 3) Alternate form `#`:
+    if i < n && src[i] == 35 {
+        sp.flags = sp.flags | FMT_FLAG_ALTERNATE
+        i += 1
+    }
+
+    // 4) Zero pad `0` (sign-aware when align is Default):
+    if i < n && src[i] == 48 {
+        sp.flags = sp.flags | FMT_FLAG_ZERO_PAD
+        if sp.align == .Default {
+            sp.fill = 48
+            sp.align = .SignAware
+        }
+        i += 1
+    }
+
+    // 5) Width:
+    let w: u32 = 0
+    while i < n && src[i] >= 48 && src[i] <= 57 {
+        const d = (src[i] - 48).toU32()
+        if w > 100000 { throw FmtErr.InvalidSpec }
+        w = w * 10 + d
+        i += 1
+    }
+    sp.width = w
+
+    // 6) Grouping (`,` or `_`):
+    if i < n && (src[i] == 44 || src[i] == 95) {
+        sp.grouping = src[i]
+        i += 1
+    }
+
+    // 7) Precision (`.N`):
+    if i < n && src[i] == 46 {
+        i += 1
+        sp.flags = sp.flags | FMT_FLAG_HAS_PREC
+        let p: u16 = 0
+        if i >= n || src[i] < 48 || src[i] > 57 { throw FmtErr.InvalidSpec }
+        while i < n && src[i] >= 48 && src[i] <= 57 {
+            const d = (src[i] - 48).toU16()
+            if p > 1000 { throw FmtErr.InvalidSpec }
+            p = p * 10 + d
+            i += 1
+        }
+        sp.precision = p
+    }
+
+    // 8) Type specifier (`x`, `X`, `b`, `o`, `e`, `E`, `f`, `g`, `a`, `A`, `p`, `?`, `d`, `s`):
+    if i < n {
+        const t = src[i]
+        i += 1
+        if t == 120      { sp.kind = .LowerHex }
+        else if t == 88  { sp.kind = .UpperHex }
+        else if t == 98  { sp.kind = .Binary }
+        else if t == 111 { sp.kind = .Octal }
+        else if t == 101 { sp.kind = .LowerExp }
+        else if t == 69  { sp.kind = .UpperExp }
+        else if t == 102 { sp.kind = .Fixed }
+        else if t == 103 { sp.kind = .General }
+        else if t == 97  { sp.kind = .HexFloat }
+        else if t == 65  { sp.kind = .HexFloatUp }
+        else if t == 112 { sp.kind = .Pointer }
+        else if t == 63  { sp.kind = .Debug }
+        else if t == 100 || t == 115 { sp.kind = .Default }
+        else { throw FmtErr.InvalidSpec }
+    }
+
+    if i != n { throw FmtErr.InvalidSpec }
+    return sp
+}
+
+// RFC-0008 compile-time spec validator (invalid spec -> E0261):
+// Usage: `meta const _OK = verifyFmtSpecMeta("#018_x")`
+export meta func verifyFmtSpecMeta(specText: str): i64 {
+    let i: usize = 0
+    const n = specText.len
+    if i + 1 < n {
+        const b1 = specText[i + 1]
+        if b1 == 60 || b1 == 62 || b1 == 94 || b1 == 61 {
+            i += 2
+        } else {
+            const b0 = specText[i]
+            if b0 == 60 || b0 == 62 || b0 == 94 || b0 == 61 { i += 1 }
+        }
+    } else if i < n {
+        const b0 = specText[i]
+        if b0 == 60 || b0 == 62 || b0 == 94 || b0 == 61 { i += 1 }
+    }
+    if i < n && (specText[i] == 43 || specText[i] == 45 || specText[i] == 32) { i += 1 }
+    if i < n && specText[i] == 35 { i += 1 }
+    if i < n && specText[i] == 48 { i += 1 }
+    while i < n && specText[i] >= 48 && specText[i] <= 57 { i += 1 }
+    if i < n && (specText[i] == 44 || specText[i] == 95) { i += 1 }
+    if i < n && specText[i] == 46 {
+        i += 1
+        if i >= n || specText[i] < 48 || specText[i] > 57 { return 1 / 0 }
+        while i < n && specText[i] >= 48 && specText[i] <= 57 { i += 1 }
+    }
+    if i < n {
+        const t = specText[i]
+        if t == 120 || t == 88 || t == 98 || t == 111 || t == 101 || t == 69
+            || t == 102 || t == 103 || t == 97 || t == 65 || t == 112 || t == 63
+            || t == 100 || t == 115 {
+            i += 1
+        } else {
+            return 1 / 0 // E0261: unknown format type specifier
+        }
+    }
+    if i != n { return 1 / 0 } // E0261: trailing garbage in format spec
+    return 1
+}
