@@ -1,0 +1,379 @@
+module std.env.dotenv
+
+import core.intrinsics.mem { memCopy }
+import std.env.core {
+    EnvErr,
+    EnvPureRealm,
+    IEnvProvider,
+    PlatformConventions,
+    envKeyEquals,
+    validateEnvKey,
+    validateEnvValue
+}
+import std.list { List }
+import std.str { startsWith }
+import std.string { String }
+
+export meta const MAX_EXPAND_DEPTH: u8 = 8
+
+export enum DotEnvQuote: u8 {
+    Unquoted = 0,
+    Single   = 1, // Raw (no escapes, no expansion)
+    Double   = 2  // Escapes and `${VAR}` expansion enabled
+}
+
+export struct DotEnvEntry {
+    export key: str
+    export rawVal: str
+    export quote: DotEnvQuote
+    export line: u32
+}
+
+@inline(.always)
+pure func isHws(b: u8): bool => b == 32 || b == 9
+
+// 0-Heap pull-based `.env` parser (`EnvPureRealm`).
+export struct DotEnvParser {
+    private src: str
+    private pos: usize
+    private lineNum: u32
+
+    realm EnvPureRealm
+    export static pure func over(src: str): DotEnvParser {
+        let start: usize = 0
+        // Skip UTF-8 BOM if present:
+        if src.len >= 3 && src.bytes[0] == 0xEF && src.bytes[1] == 0xBB && src.bytes[2] == 0xBF {
+            start = 3
+        }
+        return DotEnvParser { src: src, pos: start, lineNum: 1 }
+    }
+
+    realm EnvPureRealm
+    export pure inout func nextEntry(): DotEnvEntry? ! EnvErr {
+        const n = this.src.len
+        while this.pos < n {
+            while this.pos < n && isHws(this.src.bytes[this.pos]) {
+                this.pos = this.pos + 1
+            }
+            if this.pos >= n { return null }
+            const c = this.src.bytes[this.pos]
+            if c == 10 {
+                this.pos = this.pos + 1
+                this.lineNum = this.lineNum + 1
+                continue
+            }
+            if c == 13 {
+                this.pos = this.pos + 1
+                continue
+            }
+            if c == 35 { // '#'
+                while this.pos < n && this.src.bytes[this.pos] != 10 {
+                    this.pos = this.pos + 1
+                }
+                continue
+            }
+
+            const entryLine = this.lineNum
+
+            // Optional `export ` prefix:
+            const rest = this.src[this.pos..n]
+            if startsWith(rest, "export") && rest.len > 6 && isHws(rest.bytes[6]) {
+                this.pos = this.pos + 7
+                while this.pos < n && isHws(this.src.bytes[this.pos]) {
+                    this.pos = this.pos + 1
+                }
+            }
+
+            // Key up to '=':
+            const keyStart = this.pos
+            while this.pos < n {
+                const b = this.src.bytes[this.pos]
+                if b == 61 || b == 10 || b == 13 { break }
+                this.pos = this.pos + 1
+            }
+            if this.pos >= n || this.src.bytes[this.pos] != 61 {
+                throw EnvErr.DotEnvSyntax
+            }
+            let keyEnd = this.pos
+            while keyEnd > keyStart && isHws(this.src.bytes[keyEnd - 1]) {
+                keyEnd = keyEnd - 1
+            }
+            const key = this.src[keyStart..keyEnd]
+            try validateEnvKey(key)
+
+            this.pos = this.pos + 1 // skip '='
+            while this.pos < n && isHws(this.src.bytes[this.pos]) {
+                this.pos = this.pos + 1
+            }
+
+            if this.pos >= n || this.src.bytes[this.pos] == 10 || this.src.bytes[this.pos] == 13 {
+                return DotEnvEntry { key: key, rawVal: "", quote: .Unquoted, line: entryLine }
+            }
+
+            const q = this.src.bytes[this.pos]
+            if q == 39 || q == 34 { // '\'' or '"'
+                const quoteKind = if q == 39 { DotEnvQuote.Single } else { DotEnvQuote.Double }
+                this.pos = this.pos + 1
+                const valStart = this.pos
+                let closed = false
+                while this.pos < n {
+                    const b = this.src.bytes[this.pos]
+                    if quoteKind == .Double && b == 92 && this.pos + 1 < n {
+                        if this.src.bytes[this.pos + 1] == 10 {
+                            this.lineNum = this.lineNum + 1
+                        }
+                        this.pos = this.pos + 2
+                        continue
+                    }
+                    if b == q {
+                        closed = true
+                        break
+                    }
+                    if b == 10 {
+                        this.lineNum = this.lineNum + 1
+                    }
+                    this.pos = this.pos + 1
+                }
+                if !closed { throw EnvErr.DotEnvSyntax }
+                const valEnd = this.pos
+                this.pos = this.pos + 1
+                while this.pos < n && this.src.bytes[this.pos] != 10 {
+                    this.pos = this.pos + 1
+                }
+                return DotEnvEntry {
+                    key: key,
+                    rawVal: this.src[valStart..valEnd],
+                    quote: quoteKind,
+                    line: entryLine
+                }
+            }
+
+            // Unquoted value (` #` starts an inline comment; trailing hws trimmed):
+            const valStart = this.pos
+            while this.pos < n {
+                const b = this.src.bytes[this.pos]
+                if b == 10 || b == 13 { break }
+                if b == 35 && this.pos > valStart && isHws(this.src.bytes[this.pos - 1]) {
+                    break
+                }
+                this.pos = this.pos + 1
+            }
+            let valEnd = this.pos
+            while valEnd > valStart && isHws(this.src.bytes[valEnd - 1]) {
+                valEnd = valEnd - 1
+            }
+            while this.pos < n && this.src.bytes[this.pos] != 10 {
+                this.pos = this.pos + 1
+            }
+            return DotEnvEntry {
+                key: key,
+                rawVal: this.src[valStart..valEnd],
+                quote: .Unquoted,
+                line: entryLine
+            }
+        }
+        return null
+    }
+}
+
+// Expands double-quote escapes and `${VAR}`, `${VAR:-default}`, `${VAR:?err}`.
+export func expandDotEnvValue<P: IEnvProvider.{valueLen, readInto}>(
+    rawVal: str,
+    quote: DotEnvQuote,
+    in lookup: P,
+    inout out: List<u8>,
+    depth: u8 = 0
+): void ! EnvErr uses { Alloc.Heap, lookup.valueLen, lookup.readInto } {
+    if depth > MAX_EXPAND_DEPTH { throw EnvErr.ExpansionDepth }
+    if quote == .Single {
+        for i in 0..rawVal.len {
+            out.push(rawVal.bytes[i])
+        }
+        return
+    }
+    let i: usize = 0
+    while i < rawVal.len {
+        const b = rawVal.bytes[i]
+        if quote == .Double && b == 92 && i + 1 < rawVal.len {
+            const nxt = rawVal.bytes[i + 1]
+            i = i + 2
+            if nxt == 110 {
+                out.push(10)
+            } else if nxt == 114 {
+                out.push(13)
+            } else if nxt == 116 {
+                out.push(9)
+            } else {
+                out.push(nxt)
+            }
+            continue
+        }
+        if b == 36 && i + 1 < rawVal.len && rawVal.bytes[i + 1] == 123 { // "${"
+            let close = i + 2
+            while close < rawVal.len && rawVal.bytes[close] != 125 {
+                close = close + 1
+            }
+            if close >= rawVal.len { throw EnvErr.DotEnvSyntax }
+            const expr = rawVal[(i + 2)..close]
+            i = close + 1
+
+            let varName = expr
+            let hasDefault = false
+            let requireSet = false
+            let fallback: str = ""
+            for k in 0..expr.len {
+                if expr.bytes[k] == 58 && k + 1 < expr.len {
+                    const op = expr.bytes[k + 1]
+                    if op == 45 { // ":-"
+                        varName = expr[0..k]
+                        fallback = expr[(k + 2)..expr.len]
+                        hasDefault = true
+                        break
+                    } else if op == 63 { // ":?"
+                        varName = expr[0..k]
+                        requireSet = true
+                        break
+                    }
+                }
+            }
+            try validateEnvKey(varName)
+            const foundLen = try lookup.valueLen(varName)
+            if const sz = foundLen {
+                if sz > 0 {
+                    let tmp = List<u8>.withCapacity(sz)
+                    for _ in 0..sz { tmp.push(0) }
+                    let sl = tmp.asMutSlice()
+                    const got = try lookup.readInto(varName, inout sl)
+                    for m in 0..got { out.push(sl[m]) }
+                    (move tmp).free()
+                    continue
+                }
+            }
+            if requireSet { throw EnvErr.NotFound }
+            if hasDefault {
+                try expandDotEnvValue(fallback, quote, lookup, inout out, depth + 1)
+            }
+            continue
+        }
+        out.push(b)
+        i = i + 1
+    }
+}
+
+// =============================================================================
+// 2. Pure In-Memory Environment (`MemoryEnv`) & Layered Precedence (`LayeredEnv`)
+// =============================================================================
+
+struct EnvPair {
+    key: String
+    val: String
+}
+
+export class MemoryEnv : IEnvProvider {
+    private entries: List<EnvPair>
+    private conv: PlatformConventions
+
+    export static func new(conv: PlatformConventions = PlatformConventions.posix()): MemoryEnv =>
+        MemoryEnv { entries: List<EnvPair>.new(), conv: conv }
+
+    export inout func set(key: str, val: str): void ! EnvErr uses { Alloc.Heap } {
+        try validateEnvKey(key)
+        try validateEnvValue(val)
+        const s = this.entries.asMutSlice()
+        for i in 0..s.len {
+            if envKeyEquals(s[i].key.asStr(), key, this.conv.caseInsensitiveKeys) {
+                s[i].val = String.fromStr(val)
+                return
+            }
+        }
+        this.entries.push(EnvPair { key: String.fromStr(key), val: String.fromStr(val) })
+    }
+
+    export inout func remove(key: str): bool ! EnvErr {
+        try validateEnvKey(key)
+        const s = this.entries.asSlice()
+        for i in 0..s.len {
+            if envKeyEquals(s[i].key.asStr(), key, this.conv.caseInsensitiveKeys) {
+                const _ = this.entries.swapRemove(i)
+                return true
+            }
+        }
+        return false
+    }
+
+    export inout func loadDotEnv<P: IEnvProvider.{valueLen, readInto}>(
+        src: str,
+        in fallbackLookup: P,
+        overwriteExisting: bool = false
+    ): usize ! EnvErr uses { Alloc.Heap, fallbackLookup.valueLen, fallbackLookup.readInto } {
+        let p = DotEnvParser.over(src)
+        let loaded: usize = 0
+        while true {
+            const entry = (try p.nextEntry()) ?? break
+            if !overwriteExisting && (try this.valueLen(entry.key)) != null {
+                continue
+            }
+            let buf = List<u8>.new()
+            defer { (move buf).free() }
+            try expandDotEnvValue(entry.rawVal, entry.quote, fallbackLookup, inout buf, 0)
+            try this.set(entry.key, buf.asSlice())
+            loaded = loaded + 1
+        }
+        return loaded
+    }
+
+    export pure in func count(): usize => this.entries.len()
+    export pure in func conventions(): PlatformConventions => this.conv
+
+    export in func valueLen(key: str): usize? ! EnvErr {
+        try validateEnvKey(key)
+        const s = this.entries.asSlice()
+        for i in 0..s.len {
+            if envKeyEquals(s[i].key.asStr(), key, this.conv.caseInsensitiveKeys) {
+                return s[i].val.len()
+            }
+        }
+        return null
+    }
+
+    export in func readInto(key: str, inout dst: u8[]): usize ! EnvErr {
+        try validateEnvKey(key)
+        const s = this.entries.asSlice()
+        for i in 0..s.len {
+            if envKeyEquals(s[i].key.asStr(), key, this.conv.caseInsensitiveKeys) {
+                const v = s[i].val.asStr()
+                if v.len > dst.len { throw EnvErr.BufferTooSmall }
+                if v.len > 0 {
+                    raw { memCopy(dst.ptr, v.bytes.ptr, v.len) }
+                }
+                return v.len
+            }
+        }
+        throw EnvErr.NotFound
+    }
+}
+
+// Precedence composition (`Override > ProcessEnv > DotEnv > Defaults`).
+export struct LayeredEnv<Top: IEnvProvider, Base: IEnvProvider> : IEnvProvider {
+    export top: Top
+    export base: Base
+
+    export in func valueLen(key: str): usize? ! EnvErr uses { this.top.valueLen, this.base.valueLen } {
+        if const sz = try this.top.valueLen(key) {
+            return sz
+        }
+        return try this.base.valueLen(key)
+    }
+
+    export in func readInto(key: str, inout dst: u8[]): usize ! EnvErr uses { this.top.readInto, this.base.readInto } {
+        return this.top.readInto(key, inout dst) catch (e) => {
+            if e == EnvErr.NotFound {
+                return try this.base.readInto(key, inout dst)
+            }
+            throw e
+        }
+    }
+
+    realm EnvPureRealm
+    export pure in func conventions(): PlatformConventions => this.top.conventions()
+}

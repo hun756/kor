@@ -1,0 +1,503 @@
+// #expect_result(42)
+module conformance.std_compute_v2_adversarial_ok
+
+import std.compute.types {
+    ComputeErr,
+    ComputeRealm,
+    DeviceLimits,
+    Dim3,
+    DispatchIndirectArgs,
+    LaunchId,
+    ValidatedGrid,
+    gridFor1D,
+    gridFor2D,
+    gridFor3D
+}
+import std.compute.buffer {
+    ReadView,
+    SplitView,
+    UniformView,
+    WorkgroupScratch,
+    WriteView,
+    sharedTile
+}
+import std.compute.kernel {
+    ExecOrder,
+    IKernel,
+    IPhasedKernel,
+    WorkgroupOps,
+    dispatch,
+    dispatch1D,
+    dispatch2D,
+    dispatchIndirect,
+    dispatchPhased
+}
+import std.compute.graph {
+    AccessMode,
+    BarrierFlags,
+    CommandList,
+    CompiledGraph,
+    ComputePass
+}
+
+func errIsAlignment(e: ComputeErr): bool => switch e {
+    ComputeErr.AlignmentError => true
+    _ => false
+}
+
+func errIsOutOfBounds(e: ComputeErr): bool => switch e {
+    ComputeErr.OutOfBounds => true
+    _ => false
+}
+
+func errIsInvalidWorkgroup(e: ComputeErr): bool => switch e {
+    ComputeErr.InvalidWorkgroup => true
+    _ => false
+}
+
+func errIsAliasing(e: ComputeErr): bool => switch e {
+    ComputeErr.AliasingHazard => true
+    _ => false
+}
+
+func errIsInvalidPhase(e: ComputeErr): bool => switch e {
+    ComputeErr.InvalidPhaseCount => true
+    _ => false
+}
+
+struct AccumKernel: IKernel {
+    export acc: u64
+
+    export inout func run(id: LaunchId) {
+        this.acc = this.acc +% id.globalIndex
+    }
+}
+
+struct RealmPhaseKernel: IPhasedKernel {
+    export hits: u32
+
+    export pure in func phaseCount(): u32 => 1
+    export inout func initShared(inout shared: WorkgroupScratch): void ! ComputeErr {
+    }
+    export inout func runPhase(phase: u32, id: LaunchId, inout shared: WorkgroupScratch) {
+        this.hits += 1
+    }
+}
+
+realm ComputeRealm
+func testRealmEffectLock(): u64 ! ComputeErr {
+    let ak = AccumKernel { acc: 0 }
+    const n = try dispatch1D(4, 2, inout ak)
+    let backArr: u8[32] = [0; 32]
+    let back: u8[] = backArr
+    let pk = RealmPhaseKernel { hits: 0 }
+    const vg = try gridFor1D(2, 2)
+    const m = try dispatchPhased(vg, inout back, inout pk)
+    if ak.acc == 6 && n == 4 && pk.hits == 2 && m == 2 {
+        return 1
+    }
+    return 0
+}
+
+struct PhasedSumKernel: IPhasedKernel {
+    export out: WriteView<u64>
+    export tile: WriteView<u64>
+
+    export pure in func phaseCount(): u32 => 2
+    export inout func initShared(inout shared: WorkgroupScratch): void ! ComputeErr {
+        this.tile = try sharedTile<u64>(inout shared, 4)
+    }
+    export inout func runPhase(phase: u32, id: LaunchId, inout shared: WorkgroupScratch) {
+        let t = this.tile
+        if phase == 0 {
+            const base = id.groupId.x * 4 + id.localIndex + 1
+            t.store(id.localIndex.toUsize(), base.toU64()) catch (_) => return
+        } else {
+            if id.localIndex == 0 {
+                const total = WorkgroupOps.reduceSumU64(inout t, 4) catch (_) => 9999
+                this.out.store(id.groupId.x.toUsize(), total) catch (_) => return
+            }
+        }
+    }
+}
+
+struct PoisonProbeKernel: IPhasedKernel {
+    export out: WriteView<u64>
+    export tile: WriteView<u64>
+
+    export pure in func phaseCount(): u32 => 2
+    export inout func initShared(inout shared: WorkgroupScratch): void ! ComputeErr {
+        this.tile = try sharedTile<u64>(inout shared, 2)
+    }
+    export inout func runPhase(phase: u32, id: LaunchId, inout shared: WorkgroupScratch) {
+        let t = this.tile
+        if phase == 0 {
+            if id.groupId.x == 0 && id.localIndex == 0 {
+                t.store(1, 0x1111) catch (_) => return
+            }
+        } else {
+            if id.localIndex == 0 {
+                const v = t.load(1) catch (_) => 0
+                this.out.store(id.groupId.x.toUsize(), v) catch (_) => return
+            }
+        }
+    }
+}
+
+func runPhasedOrder(order: ExecOrder): i32 ! ComputeErr {
+    const vg = try gridFor1D(8, 4)
+    let outArr: u64[2] = [0; 2]
+    let outSlice: u64[] = outArr
+    let k = PhasedSumKernel {
+        out: WriteView<u64>.fromSlice(inout outSlice),
+        tile: WriteView<u64>.empty()
+    }
+    let backArr: u8[64] = [0; 64]
+    let back: u8[] = backArr
+    const ran = try dispatchPhased(vg, inout back, inout k, order)
+    if ran != 8 || outArr[0] != 10 || outArr[1] != 26 {
+        return 1
+    }
+    return 0
+}
+
+func testPhasedAndPoison(): i32 ! ComputeErr {
+    const a = try runPhasedOrder(.Canonical)
+    if a != 0 { return 1 }
+    const b = try runPhasedOrder(.ReverseLocal)
+    if b != 0 { return 2 }
+    const c = try runPhasedOrder(.AdversarialStride)
+    if c != 0 { return 3 }
+
+    // Odd workgroup size: permutation must be a bijection.
+    let oddK = AccumKernel { acc: 0 }
+    const oddRan = try dispatch1D(5, 5, inout oddK, .AdversarialStride)
+    if oddRan != 5 || oddK.acc != 10 { return 4 }
+
+    // Poison probe: group 0 writes shared slot 1, group 1 must see 0xCD not stale.
+    const vgP = try gridFor1D(2, 1)
+    let outP: u64[2] = [0; 2]
+    let outPS: u64[] = outP
+    let pk = PoisonProbeKernel {
+        out: WriteView<u64>.fromSlice(inout outPS),
+        tile: WriteView<u64>.empty()
+    }
+    let backP: u8[32] = [0; 32]
+    let backPS: u8[] = backP
+    const _ = try dispatchPhased(vgP, inout backPS, inout pk, .Canonical, true)
+    if outP[0] != 0x1111 || outP[1] != 0xCDCDCDCDCDCDCDCD { return 5 }
+
+    // Without poisoning the previous workgroup's value is visible (control).
+    let outN: u64[2] = [0; 2]
+    let outNS: u64[] = outN
+    let nk = PoisonProbeKernel {
+        out: WriteView<u64>.fromSlice(inout outNS),
+        tile: WriteView<u64>.empty()
+    }
+    let backN: u8[32] = [0; 32]
+    let backNS: u8[] = backN
+    const _ = try dispatchPhased(vgP, inout backNS, inout nk, .Canonical, false)
+    if outN[0] != 0x1111 || outN[1] != 0x1111 { return 6 }
+
+    // Direct scratch poison + alignment + typed shared tile.
+    let rawBack: u8[64] = [7; 64]
+    let rawSlice: u8[] = rawBack
+    let scratch = try WorkgroupScratch.over(inout rawSlice, 64)
+    scratch.resetForWorkgroup(true)
+    for i in 0..64 {
+        if rawBack[i] != 0xCD { return 7 }
+    }
+    const aligned = try scratch.allocAlignedRaw(8, 8)
+    if (aligned.addr() & 7) != 0 { return 8 }
+    let tile = try sharedTile<u64>(inout scratch, 2)
+    const magic: u64 = 0x1122334455667788
+    tile.store(0, magic) catch (_) => return 9
+    const got = tile.load(0) catch (_) => return 10
+    if got != magic || tile.len() != 2 { return 11 }
+    const fan = try sharedTile<u32>(inout scratch, 4)
+    let f = fan
+    f.store(0, 7) catch (_) => return 12
+    f.store(1, 9) catch (_) => return 13
+    f.store(2, 11) catch (_) => return 14
+    f.store(3, 13) catch (_) => return 15
+    const scanTotal = WorkgroupOps.scanExclusiveU32(inout f, 4) catch (_) => return 16
+    if scanTotal != 40 { return 17 }
+    const f0 = f.load(0) catch (_) => return 106
+    const f1 = f.load(1) catch (_) => return 107
+    const f2 = f.load(2) catch (_) => return 108
+    const f3 = f.load(3) catch (_) => return 109
+    if f0 != 0 || f1 != 7 || f2 != 16 || f3 != 27 { return 18 }
+    return 0
+}
+
+func testViews(): i32 {
+    let arr: i32[6] = [10, 20, 30, 40, 50, 60]
+    let sl: i32[] = arr
+    const rv = ReadView<i32>.fromSlice(sl)
+    if rv.len() != 6 { return 1 }
+    const rv0 = rv.load(0) catch (_) => return 101
+    const rv5 = rv.load(5) catch (_) => return 102
+    if rv0 != 10 || rv5 != 60 { return 1 }
+    if rv.loadOr(99, -1) != -1 { return 2 }
+    const sub = rv.subview(2, 3) catch (_) => return 3
+    const s0 = sub.load(0) catch (_) => return 103
+    const s2 = sub.load(2) catch (_) => return 104
+    if sub.len() != 3 || s0 != 30 || s2 != 50 { return 4 }
+
+    let alignErr = false
+    const _ = rv.subview(1, 2, 8) catch (e) => {
+        alignErr = errIsAlignment(e)
+        ReadView<i32>.empty()
+    }
+    if !alignErr { return 5 }
+    let badAlign = false
+    const _ = rv.subview(0, 2, 3) catch (e) => {
+        badAlign = errIsAlignment(e)
+        ReadView<i32>.empty()
+    }
+    if !badAlign { return 6 }
+
+    let w1 = WriteView<i32>.fromSlice(inout sl)
+    let parts = (move w1).splitAt(3) catch (_) => return 7
+    if parts.left.len() != 3 || parts.right.len() != 3 { return 8 }
+    parts.left.store(2, 77) catch (_) => return 9
+    parts.right.store(0, 88) catch (_) => return 10
+    if arr[2] != 77 || arr[3] != 88 || arr[0] != 10 { return 11 }
+    parts.left.store(1, 21) catch (_) => return 12
+    if arr[1] != 21 || arr[2] != 77 { return 13 }
+    const ro = parts.right.asReadOnly()
+    const ro0 = ro.load(0) catch (_) => return 105
+    if ro0 != 88 || ro.len() != 3 { return 14 }
+
+    let w2 = WriteView<i32>.fromSlice(inout sl)
+    let mv = w2.subviewMut(1, 4, 4) catch (_) => return 15
+    if mv.len() != 4 { return 16 }
+    mv.store(0, 33) catch (_) => return 17
+    if arr[1] != 33 { return 18 }
+
+    let w3 = WriteView<i32>.fromSlice(inout sl)
+    let oob = false
+    const _ = (move w3).splitAt(7) catch (e) => {
+        oob = errIsOutOfBounds(e)
+        SplitView<i32> { left: WriteView<i32>.empty(), right: WriteView<i32>.empty() }
+    }
+    if !oob { return 19 }
+    const u = UniformView<i32>.bind(1234) catch (_) => return 20
+    if u.read() != 1234 { return 20 }
+    return 0
+}
+
+func testBarrierSynthesis(): i32 ! ComputeErr {
+    const vg = try gridFor1D(4, 2)
+    let cl = CommandList.begin()
+    let p0 = try cl.beginPass(0, vg)
+    try p0.bind(0, .Read)
+    try p0.bind(1, .Write)
+    cl.endPass(move p0)
+    let p1 = try cl.beginPass(1, vg)
+    try p1.bind(2, .Read)
+    try p1.bind(3, .Write)
+    cl.endPass(move p1)
+    let p2 = try cl.beginPass(2, vg)
+    try p2.bind(1, .Read)
+    try p2.bind(4, .Write)
+    cl.endPass(move p2)
+    let p3 = try cl.beginPass(3, vg)
+    try p3.bind(2, .Write)
+    cl.endPass(move p3)
+    const g = (move cl).finish()
+    if g.passCount != 4 { return 1 }
+    if g.barrierCount != 2 { return 2 }
+    if g.passes[0].preBarrier.needsBarrier() { return 3 }
+    if g.passes[1].preBarrier.needsBarrier() { return 4 }
+    if g.passes[2].preBarrier.rawMask != ((1 as u64) << 1) { return 5 }
+    if g.passes[3].preBarrier.warMask != ((1 as u64) << 2) { return 6 }
+    if !g.passes[3].preBarrier.needsBarrier() { return 7 }
+
+    // WAR: read B2 then write B2.
+    let clW = CommandList.begin()
+    let wp0 = try clW.beginPass(10, vg)
+    try wp0.bind(2, .Read)
+    clW.endPass(move wp0)
+    let wp1 = try clW.beginPass(11, vg)
+    try wp1.bind(2, .Write)
+    clW.endPass(move wp1)
+    const gw = (move clW).finish()
+    if gw.barrierCount != 1 { return 7 }
+    if gw.passes[1].preBarrier.warMask != ((1 as u64) << 2) { return 8 }
+
+    // WAW: write B4 then write B4.
+    let clA = CommandList.begin()
+    let ap0 = try clA.beginPass(20, vg)
+    try ap0.bind(4, .Write)
+    clA.endPass(move ap0)
+    let ap1 = try clA.beginPass(21, vg)
+    try ap1.bind(4, .Write)
+    clA.endPass(move ap1)
+    const ga = (move clA).finish()
+    if ga.barrierCount != 1 { return 9 }
+    if ga.passes[1].preBarrier.wawMask != ((1 as u64) << 4) { return 10 }
+    return 0
+}
+
+func testAliasingAndLimits(): i32 ! ComputeErr {
+    const vg = try gridFor1D(2, 2)
+    let cl = CommandList.begin()
+    let pass = try cl.beginPass(1, vg)
+    let readOk = true
+    pass.bind(0, .Read) catch (_) => { readOk = false }
+    let aliasErr = false
+    pass.bind(0, .Write) catch (e) => { aliasErr = errIsAliasing(e) }
+    let wawErr = false
+    pass.bind(1, .Write) catch (_) => {}
+    pass.bind(1, .Write) catch (e) => { wawErr = errIsAliasing(e) }
+    (move pass).discard()
+    (move cl).discard()
+    if !readOk || !aliasErr || !wawErr { return 1 }
+
+    // Invalid phase count through phased dispatch.
+    let vg2 = try gridFor1D(2, 2)
+    let backArr: u8[16] = [0; 16]
+    let back: u8[] = backArr
+    let zk = ZeroPhaseKernel {}
+    let phaseErr = false
+    const _ = dispatchPhased(vg2, inout back, inout zk) catch (e) => {
+        phaseErr = errIsInvalidPhase(e)
+        0 u64
+    }
+    if !phaseErr { return 4 }
+    return 0
+}
+
+struct ZeroPhaseKernel: IPhasedKernel {
+    export pure in func phaseCount(): u32 => 0
+    export inout func initShared(inout shared: WorkgroupScratch): void ! ComputeErr {
+    }
+    export inout func runPhase(phase: u32, id: LaunchId, inout shared: WorkgroupScratch) {
+    }
+}
+
+func gridLimitRejected(): bool {
+    const _ = ValidatedGrid.checked(Dim3.d1(65536), Dim3.d1(1), DeviceLimits.webgpuBase()) catch (e) => {
+        return errIsInvalidWorkgroup(e)
+    }
+    return false
+}
+
+func bigBlockRejected(): bool {
+    const _ = ValidatedGrid.checked(Dim3.d1(1), Dim3.of(32, 32, 2), DeviceLimits.desktopGpu()) catch (e) => {
+        return errIsInvalidWorkgroup(e)
+    }
+    return false
+}
+
+func hugeLimits(): DeviceLimits => DeviceLimits {
+    maxWorkgroupSizeX: 1024,
+    maxWorkgroupSizeY: 1024,
+    maxWorkgroupSizeZ: 64,
+    maxWorkgroupInvocations: 1024,
+    maxGridDim: 0xFFFFFFFF,
+    maxSharedBytes: 32768,
+    storageOffsetAlign: 256,
+    subgroupSize: 32
+}
+
+func overflowRejected(): bool {
+    const _ = ValidatedGrid.checked(Dim3.of(0xFFFFFFFF, 0xFFFFFFFF, 2), Dim3.d1(1), hugeLimits()) catch (e) => {
+        return e == ComputeErr.Overflow
+    }
+    return false
+}
+
+func zeroDimRejected(): bool {
+    const _ = ValidatedGrid.checked(Dim3.d1(0), Dim3.d1(1), DeviceLimits.desktopGpu()) catch (e) => {
+        return e == ComputeErr.ZeroDim
+    }
+    return false
+}
+
+func testValidatedGrid(): i32 {
+    if !gridLimitRejected() { return 1 }
+    if !bigBlockRejected() { return 2 }
+    if !overflowRejected() { return 3 }
+    if !zeroDimRejected() { return 4 }
+    const vg = gridFor1D(7, 4) catch (_) => return 5
+    if vg.grid().x != 2 || vg.block().x != 4 { return 6 }
+    if vg.groupThreads() != 4 || vg.totalBlocks() != 2 || vg.totalThreads() != 8 { return 7 }
+    if vg.subgroupSize() != 32 { return 8 }
+    if raw { sizeOf<DispatchIndirectArgs>() } != 12 { return 9 }
+    const args = DispatchIndirectArgs.of(Dim3.d2(2, 3))
+    if args.groupsX != 2 || args.groupsY != 3 || args.groupsZ != 1 { return 10 }
+    if args.asDim3() != Dim3.d2(2, 3) { return 11 }
+    const vg2 = gridFor2D(13, 7, 8, 8) catch (_) => return 12
+    if vg2.grid().x != 2 || vg2.grid().y != 1 || vg2.totalThreads() != 128 { return 13 }
+    const vg3 = gridFor3D(9, 9, 9, Dim3.of(2, 3, 4)) catch (_) => return 14
+    if vg3.grid().x != 5 || vg3.grid().y != 3 || vg3.grid().z != 3 { return 15 }
+    if vg3.totalThreads() != 5 * 3 * 3 * 2 * 3 * 4 { return 16 }
+    return 0
+}
+
+struct Count2DKernel: IKernel {
+    export calls: u64
+    export sumX: u64
+    export sumY: u64
+    export bad: bool
+
+    export inout func run(id: LaunchId) {
+        this.calls += 1
+        this.sumX += id.globalId.x.toU64()
+        this.sumY += id.globalId.y.toU64()
+        if id.globalId.x >= 13 || id.globalId.y >= 7 {
+            this.bad = true
+        }
+    }
+}
+
+func run2DOrder(order: ExecOrder): i32 ! ComputeErr {
+    let k = Count2DKernel { calls: 0, sumX: 0, sumY: 0, bad: false }
+    const ran = try dispatch2D(13, 7, 8, 8, inout k, order)
+    if ran != 91 { return 10 }
+    if k.calls != 91 { return 11 }
+    if k.bad { return 12 }
+    if k.sumX != 546 { return 13 }
+    if k.sumY != 273 { return 14 }
+    return 0
+}
+
+func testDispatch2D(): i32 ! ComputeErr {
+    const a = try run2DOrder(.Canonical)
+    if a != 0 { return a }
+    const b = try run2DOrder(.ReverseLocal)
+    if b != 0 { return 100 + b }
+    const c = try run2DOrder(.AdversarialStride)
+    if c != 0 { return 200 + c }
+    return 0
+}
+
+func testIndirect(): i32 ! ComputeErr {
+    let k = AccumKernel { acc: 0 }
+    const args = DispatchIndirectArgs.of(Dim3.d1(2))
+    const ran = try dispatchIndirect(args, Dim3.d1(3), inout k)
+    if ran != 6 || k.acc != 15 { return 1 }
+    return 0
+}
+
+export func main(): i32 {
+    const lockOk = testRealmEffectLock() catch (_) => return 10
+    if lockOk != 1 { return 11 }
+    const p = testPhasedAndPoison() catch (_) => return 12
+    if p != 0 { return 13 }
+    const v = testViews()
+    if v != 0 { return 20 + v }
+    const b = testBarrierSynthesis() catch (_) => return 30
+    if b != 0 { return 30 + b }
+    const a = testAliasingAndLimits() catch (_) => return 40
+    if a != 0 { return 40 + a }
+    const g = testValidatedGrid()
+    if g != 0 { return 50 + g }
+    const d = testDispatch2D() catch (_) => return 60
+    if d != 0 { return 60 + d }
+    const i = testIndirect() catch (_) => return 70
+    if i != 0 { return 70 + i }
+    return 42
+}

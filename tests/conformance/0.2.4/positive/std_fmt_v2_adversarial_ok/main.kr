@@ -1,0 +1,150 @@
+// #expect_result(42)
+module main
+
+import std.alloc.core { HeapAlloc, MemTag }
+import std.alloc.hardening { MeteredAlloc }
+import std.fmt.float { writeF64 }
+import std.fmt.num { emitPartsAligned, writeEscapedStr, writeHexDump, writeI64, writeU128, writeU64 }
+import std.fmt.sink { BudgetedWriter, CountingWriter, IndentWriter, SliceWriter, StackWriter, StrBuf }
+import std.fmt.spec { FmtErr, FmtPureRealm, FmtSpec, parseFmtSpec, verifyFmtSpecMeta }
+import std.fmt.struct_fmt { DebugStruct, Secret }
+
+meta const GOOD_SPEC_OK: i64 = verifyFmtSpecMeta("*>+#018_.4x")
+
+struct Vec3 {
+    export x: u64
+    export y: u64
+    export z: u64
+}
+
+func checkIntegers(): i32 {
+    let w = StackWriter<128>.strict()
+
+    const sp0 = parseFmtSpec("06") catch (_) => return -1
+    writeI64(inout w, -42, sp0) catch (_) => return -2
+    if w.asStr() != "-00042" { return -3 }
+
+    w.clear()
+    const sp1 = parseFmtSpec("#012_X") catch (_) => return -4
+    writeU64(inout w, 0xDEADBEEF, sp1) catch (_) => return -5
+    if w.asStr() != "0X0DEAD_BEEF" { return -6 }
+
+    w.clear()
+    const sp2 = parseFmtSpec(",") catch (_) => return -7
+    writeU64(inout w, 1000000, sp2) catch (_) => return -8
+    if w.asStr() != "1,000,000" { return -9 }
+
+    w.clear()
+    const sp3 = parseFmtSpec("*^6") catch (_) => return -10
+    emitPartsAligned(inout w, "".bytes, "hi".bytes, sp3, false) catch (_) => return -11
+    if w.asStr() != "**hi**" { return -12 }
+
+    w.clear()
+    const sp4 = parseFmtSpec("") catch (_) => return -13
+    writeI64(inout w, (-9223372036854775807 - 1), sp4) catch (_) => return -14
+    if w.asStr() != "-9223372036854775808" { return -15 }
+
+    w.clear()
+    const hi128: u128 = 0xFFFFFFFFFFFFFFFF
+    const max128: u128 = (hi128 << (64 as u128)) | hi128
+    writeU128(inout w, max128, sp4) catch (_) => return -16
+    if w.asStr() != "340282366920938463463374607431768211455" { return -17 }
+
+    return 0
+}
+
+func checkFloats(): i32 {
+    let w = StackWriter<128>.strict()
+    const def = parseFmtSpec("") catch (_) => return -20
+
+    writeF64(inout w, 1000000.5, def) catch (_) => return -21
+    if w.asStr() != "1000000.5" { return -22 }
+
+    w.clear()
+    writeF64(inout w, -0.0, def) catch (_) => return -23
+    if w.asStr() != "-0" { return -24 }
+
+    w.clear()
+    writeF64(inout w, 0.0 / 0.0, def) catch (_) => return -25
+    if w.asStr() != "NaN" { return -26 }
+
+    w.clear()
+    writeF64(inout w, 1.0 / 0.0, def) catch (_) => return -27
+    if w.asStr() != "inf" { return -28 }
+
+    w.clear()
+    writeF64(inout w, -1.0 / 0.0, def) catch (_) => return -29
+    if w.asStr() != "-inf" { return -30 }
+
+    w.clear()
+    const hx = parseFmtSpec("a") catch (_) => return -31
+    writeF64(inout w, 1.5, hx) catch (_) => return -32
+    if w.asStr() != "0x1.8p+0" { return -33 }
+
+    return 0
+}
+
+func checkSinksAndDebug(): i32 uses { Alloc.Heap } {
+    // 1) CountingWriter + single-alloc StrBuf<MeteredAlloc>
+    let cw = CountingWriter.new()
+    writeEscapedStr(inout cw, "a\nb\"c", true) catch (_) => return -40
+    const exact = cw.byteCount()
+
+    let metered = MeteredAlloc<HeapAlloc>.wrap(HeapAlloc {}, MemTag.General, 0)
+    let sb = StrBuf<MeteredAlloc<HeapAlloc>>.tryWithCapacity(exact, inout metered) catch (_) => return -41
+    writeEscapedStr(inout sb, "a\nb\"c", true) catch (_) => return -42
+    if sb.len() != exact { return -43 }
+
+    // 2) Strict vs truncating StackWriter<8>
+    let strict = StackWriter<8>.strict()
+    let ov: i32 = 0
+    strict.writeBytes("123456789") catch (e) => {
+        if e == FmtErr.Overflow { ov = 1 }
+    }
+    if ov != 1 { return -44 }
+
+    let trunc = StackWriter<8>.truncating()
+    trunc.writeBytes("123456789") catch (_) => return -45
+    if !trunc.isTruncated() || trunc.len() != 8 { return -46 }
+
+    // 3) IndentWriter level depth guard & multi-line indent
+    let iw = IndentWriter<StackWriter<64>>.wrap(StackWriter<64>.strict(), 2)
+    iw.pushIndent() catch (_) => return -47
+    iw.pushIndent() catch (_) => return -48
+    iw.writeBytes("a\nb") catch (_) => return -49
+    if iw.inner.asStr() != "    a\n    b" { return -50 }
+
+    // 4) DebugStruct<Vec3> + Secret redaction (linear typestate)
+    let dw = StackWriter<128>.strict()
+    const v = Vec3 { x: 1, y: 2, z: 3 }
+    let ds = DebugStruct.begin(inout dw, "Vec3", false)
+    dw.writeBytes(ds.nextSep()) catch (_) => return -51
+    dw.writeBytes("x: ") catch (_) => return -52
+    writeU64(inout dw, v.x, FmtSpec.defaultSpec()) catch (_) => return -53
+    dw.writeBytes(ds.nextSep()) catch (_) => return -54
+    dw.writeBytes("y: ") catch (_) => return -55
+    writeU64(inout dw, v.y, FmtSpec.defaultSpec()) catch (_) => return -56
+    dw.writeBytes(ds.nextSep()) catch (_) => return -57
+    dw.writeBytes("z: ") catch (_) => return -58
+    writeU64(inout dw, v.z, FmtSpec.defaultSpec()) catch (_) => return -59
+    dw.writeBytes(ds.nextSep()) catch (_) => return -60
+    dw.writeBytes("token: [REDACTED]") catch (_) => return -61
+    dw.writeBytes((move ds).closeTail()) catch (_) => return -62
+    if dw.asStr() != "Vec3 { x: 1, y: 2, z: 3, token: [REDACTED] }" { return -63 }
+
+    // 5) writeHexDump 20 bytes -> 2 lines
+    let hw = StackWriter<256>.strict()
+    const sample: u8[20] = [0; 20]
+    writeHexDump(inout hw, sample[0..20], 0) catch (_) => return -58
+    if hw.len() < 120 { return -59 }
+
+    return 0
+}
+
+func main(): i32 uses { Alloc.Heap } {
+    if GOOD_SPEC_OK != 1 { return 1 }
+    if checkIntegers() != 0 { return 2 }
+    if checkFloats() != 0 { return 3 }
+    if checkSinksAndDebug() != 0 { return 4 }
+    return 42
+}

@@ -1,0 +1,289 @@
+module std.compute.buffer
+
+import core.intrinsics.mem { memSet }
+import std.compute.types {
+    ComputeErr,
+    ComputePureRealm,
+    STD140_ALIGN
+}
+
+// =============================================================================
+// 1. Alignment Helpers (0 Heap, Power-of-Two + Offset Checks)
+// =============================================================================
+
+realm ComputePureRealm
+export pure func isValidAlign(alignBytes: usize): bool =>
+alignBytes != 0 && (alignBytes & (alignBytes - 1)) == 0
+
+realm ComputePureRealm
+export pure func checkOffsetAlign(offsetBytes: usize, alignBytes: usize): void ! ComputeErr {
+    if !isValidAlign(alignBytes) {
+        throw ComputeErr.AlignmentError
+    }
+    if (offsetBytes & (alignBytes - 1)) != 0 {
+        throw ComputeErr.AlignmentError
+    }
+}
+
+// =============================================================================
+// 2. Read-Only Storage View (`ReadView<T>` — `T ro*`, never writable)
+// =============================================================================
+
+export struct ReadView<T> {
+    private ptr: T ro*
+    private lenVal: usize
+
+    realm ComputePureRealm
+    export static pure func empty(): ReadView<T> {
+        const p0: T ro* = raw { ptrFromAddr<T>(0) }
+        return ReadView<T> { ptr: p0, lenVal: 0 }
+    }
+
+    realm ComputePureRealm
+    export static pure func fromSlice(s: T[]): ReadView<T> {
+        if s.len == 0 {
+            const p0: T ro* = raw { ptrFromAddr<T>(0) }
+            return ReadView<T> { ptr: p0, lenVal: 0 }
+        }
+        const baseAddr = s.ptr.addr()
+        const p: T ro* = raw { ptrFromAddr<T>(baseAddr) }
+        return ReadView<T> { ptr: p, lenVal: s.len }
+    }
+
+    @inline(.always) export pure in func len(): usize => this.lenVal
+    @inline(.always) export pure in func isEmpty(): bool => this.lenVal == 0
+
+    export pure in func asSlice(): T[] {
+        const p = this.ptr
+        return raw { p.asSlice(this.lenVal) }
+    }
+
+    realm ComputePureRealm
+    @inline(.always)
+    export pure in func load(idx: usize): T ! ComputeErr {
+        if idx >= this.lenVal {
+            throw ComputeErr.OutOfBounds
+        }
+        const p = this.ptr
+        return raw { p.wrappingAdd(idx).* }
+    }
+
+    // Hot-loop form when the caller already proved `idx < len`.
+    realm ComputePureRealm
+    @inline(.always)
+    export pure in func loadOr(idx: usize, fallback: T): T {
+        if idx < this.lenVal {
+            const p = this.ptr
+            return raw { p.wrappingAdd(idx).* }
+        }
+        return fallback
+    }
+
+    // ReadView yields only ReadView -> zero RO->RW leakage by construction.
+    realm ComputePureRealm
+    export pure in func subview(
+        startElem: usize,
+        countElem: usize,
+        byteAlign: usize = 1
+    ): ReadView<T> ! ComputeErr {
+        if startElem > this.lenVal || countElem > this.lenVal - startElem {
+            throw ComputeErr.OutOfBounds
+        }
+        const byteOff = startElem * sizeOf<T>()
+        try checkOffsetAlign(byteOff, byteAlign)
+        const p = this.ptr
+        const np: T ro* = raw { ptrFromAddr<T>(p.addr() + byteOff) }
+        return ReadView<T> { ptr: np, lenVal: countElem }
+    }
+}
+
+// =============================================================================
+// 3. Exclusive Writable Storage View (`WriteView<T>` — `T*` + splitAt)
+// =============================================================================
+
+export struct SplitView<T> {
+    export left: WriteView<T>
+    export right: WriteView<T>
+}
+
+export struct WriteView<T> {
+    private ptr: T*
+    private lenVal: usize
+
+    realm ComputePureRealm
+    export static pure func empty(): WriteView<T> {
+        const p0: T* = raw { ptrFromAddr<T>(0) }
+        return WriteView<T> { ptr: p0, lenVal: 0 }
+    }
+
+    realm ComputePureRealm
+    export static pure func fromSlice(inout s: T[]): WriteView<T> {
+        if s.len == 0 {
+            const p0: T* = raw { ptrFromAddr<T>(0) }
+            return WriteView<T> { ptr: p0, lenVal: 0 }
+        }
+        const p: T* = raw { ptrAddrOf(inout s[0]) }
+        return WriteView<T> { ptr: p, lenVal: s.len }
+    }
+
+    @inline(.always) export pure in func len(): usize => this.lenVal
+    @inline(.always) export pure in func isEmpty(): bool => this.lenVal == 0
+
+    export pure in func asReadOnly(): ReadView<T> {
+        const p: T ro* = raw { ptrFromAddr<T>(this.ptr.addr()) }
+        return ReadView<T> { ptr: p, lenVal: this.lenVal }
+    }
+
+    export pure in func asSlice(): T[] {
+        const p = this.ptr
+        return raw { p.asSlice(this.lenVal) }
+    }
+
+    export inout func asMutSlice(): T[] {
+        const p = this.ptr
+        return raw { p.asMutSlice(this.lenVal) }
+    }
+
+    realm ComputePureRealm
+    @inline(.always)
+    export pure in func load(idx: usize): T ! ComputeErr {
+        if idx >= this.lenVal {
+            throw ComputeErr.OutOfBounds
+        }
+        const p = this.ptr
+        return raw { p.wrappingAdd(idx).* }
+    }
+
+    realm ComputePureRealm
+    @inline(.always)
+    export inout func store(idx: usize, val: T): void ! ComputeErr {
+        if idx >= this.lenVal {
+            throw ComputeErr.OutOfBounds
+        }
+        const p = this.ptr
+        raw { p.wrappingAdd(idx).* = val }
+    }
+
+    realm ComputePureRealm
+    export inout func subviewMut(
+        startElem: usize,
+        countElem: usize,
+        byteAlign: usize = 1
+    ): WriteView<T> ! ComputeErr {
+        if startElem > this.lenVal || countElem > this.lenVal - startElem {
+            throw ComputeErr.OutOfBounds
+        }
+        const byteOff = startElem * sizeOf<T>()
+        try checkOffsetAlign(byteOff, byteAlign)
+        const p = this.ptr
+        const np: T* = raw { ptrFromAddr<T>(p.addr() + byteOff) }
+        return WriteView<T> { ptr: np, lenVal: countElem }
+    }
+
+    // Splits into two provably disjoint writable halves.
+    realm ComputePureRealm
+    export move func splitAt(midElem: usize): SplitView<T> ! ComputeErr {
+        if midElem > this.lenVal {
+            throw ComputeErr.OutOfBounds
+        }
+        const left = WriteView<T> { ptr: this.ptr, lenVal: midElem }
+        const rightOff = midElem * sizeOf<T>()
+        const bp: T* = raw { ptrFromAddr<T>(this.ptr.addr() + rightOff) }
+        const right = WriteView<T> { ptr: bp, lenVal: this.lenVal - midElem }
+        consume(move this)
+        return SplitView<T> { left: left, right: right }
+    }
+}
+
+// =============================================================================
+// 4. Uniform Snapshot (`UniformView<T>` — std140-safe by value)
+//    NOTE: The old design stored `ptrAddrOf(value)` of a by-value parameter,
+//    which dangles on return. This owning snapshot keeps the value alive and
+//    removes the use-after-return bug without needing any heap allocation.
+// =============================================================================
+
+export struct UniformView<T> {
+    private value: T
+
+    realm ComputePureRealm
+    export static pure func bind(in value: T): UniformView<T> ! ComputeErr =>
+    UniformView<T> { value: value }
+
+    realm ComputePureRealm
+    @inline(.always)
+    export pure in func read(): T => this.value
+}
+
+// =============================================================================
+// 5. Workgroup Shared Memory Scratch (`WorkgroupScratch`)
+//    - 0 Heap: lives over the executor's aligned backing block.
+//    - Poisoned with 0xCD between workgroups so uninitialized shared reads fail.
+//    - `sharedTile<T>` hands out a typed, aligned WriteView<T>.
+// =============================================================================
+
+export meta const SHARED_POISON_BYTE: u8 = 0xCD
+
+export struct WorkgroupScratch {
+    private base: u8*
+    private capBytes: usize
+    private usedBytes: usize
+
+    realm ComputePureRealm
+    export static pure func over(inout backing: u8[], maxBudgetBytes: usize): WorkgroupScratch ! ComputeErr {
+        const cap = if backing.len < maxBudgetBytes { backing.len } else { maxBudgetBytes }
+        let base: u8* = raw { ptrFromAddr<u8>(0) }
+        if backing.len > 0 {
+            base = raw { ptrAddrOf(inout backing[0]) }
+        }
+        return WorkgroupScratch { base: base, capBytes: cap, usedBytes: 0 }
+    }
+
+    @inline(.always) export pure in func capacityBytes(): usize => this.capBytes
+    @inline(.always) export pure in func used(): usize => this.usedBytes
+    @inline(.always) export pure in func remaining(): usize => this.capBytes - this.usedBytes
+
+    realm ComputePureRealm
+    export inout func resetForWorkgroup(poison: bool = false) {
+        if poison && this.capBytes > 0 {
+            const b = this.base
+            raw { memSet(b, SHARED_POISON_BYTE, this.capBytes) }
+        }
+        this.usedBytes = 0
+    }
+
+    realm ComputePureRealm
+    export inout func allocAlignedRaw(bytes: usize, align: usize): u8* ! ComputeErr {
+        if !isValidAlign(align) {
+            throw ComputeErr.AlignmentError
+        }
+        const baseAddr = this.base.addr()
+        const curAddr = baseAddr + this.usedBytes
+        const rem = curAddr & (align - 1)
+        const pad = if rem == 0 { 0 } else { align - rem }
+        if pad > this.capBytes - this.usedBytes {
+            throw ComputeErr.SharedMemExceeded
+        }
+        const startOff = this.usedBytes + pad
+        if bytes > this.capBytes - startOff {
+            throw ComputeErr.SharedMemExceeded
+        }
+        this.usedBytes = startOff + bytes
+        return raw { ptrFromAddr<u8>(curAddr + pad) }
+    }
+}
+
+// Typed aligned shared-memory tile over a WorkgroupScratch.
+realm ComputePureRealm
+export func sharedTile<T>(inout scratch: WorkgroupScratch, count: usize): WriteView<T> ! ComputeErr {
+    const elemSz = sizeOf<T>()
+    if elemSz > 0 && count > scratch.remaining() / elemSz {
+        throw ComputeErr.SharedMemExceeded
+    }
+    const bytes = count * elemSz
+    const rawPtr = try scratch.allocAlignedRaw(bytes, alignOf<T>())
+    const tPtr: T* = raw { rawPtr.cast<T>() }
+    return WriteView<T> { ptr: tPtr, lenVal: count }
+}
+
+// Keep STD140_ALIGN reachable from this module's consumers as well.
+export meta const UNIFORM_ALIGN: usize = STD140_ALIGN

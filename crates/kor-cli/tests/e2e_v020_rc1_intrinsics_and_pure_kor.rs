@@ -211,7 +211,7 @@ fn wasm32_emits_bulk_memory_copy_fill_with_zero_rt_mem_imports() {
     let src_path = dir.join("bulk_mem.kr");
     let src = r#"module main
 
-import core.intrinsics { memCopy, memMove, memSet }
+import core.intrinsics.mem { memCopy, memMove, memSet }
 
 export func main(): i32 {
     let src: u8[8] = [1, 2, 3, 4, 5, 6, 7, 8]
@@ -381,11 +381,15 @@ const bytes = fs.readFileSync(process.argv[2]);
         "std.hash.blake3 must declare Blake3Realm = allow {{}}"
     );
     assert!(
-        module.contains("export\nrealm Blake3Realm\npure func blake3Hash(data: u8[], inout out: u8[])"),
+        module.contains(
+            "export\nrealm Blake3Realm\npure func blake3Hash(data: u8[], inout out: u8[])"
+        ),
         "std.hash.blake3 must expose a pure, Blake3Realm-checked hash entry point"
     );
     assert!(
-        module.contains("export\nrealm Blake3Realm\npure func blake3Digest(data: u8[], inout out: u8[])"),
+        module.contains(
+            "export\nrealm Blake3Realm\npure func blake3Digest(data: u8[], inout out: u8[])"
+        ),
         "std.hash.blake3 must keep the blake3Digest compatibility entry point"
     );
     let code_lines = module
@@ -522,7 +526,11 @@ fn sys_rt_extern_count_reduced_and_check_types_split_verified() {
 fn kor1_rejects_retired_forbids_syntax() {
     let kor1 = build_kor1_stage1();
     let tmp = std::env::temp_dir().join("kor1_forbids_retired_test.kr");
-    std::fs::write(&tmp, "module main\nfunc legacy() forbids { Blocking } {}\nexport func main(): i32 => 0\n").unwrap();
+    std::fs::write(
+        &tmp,
+        "module main\nfunc legacy() forbids { Blocking } {}\nexport func main(): i32 => 0\n",
+    )
+    .unwrap();
     let out = Command::new(kor1)
         .args(["check", "--machine"])
         .arg(&tmp)
@@ -530,7 +538,10 @@ fn kor1_rejects_retired_forbids_syntax() {
         .expect("run kor1 check --machine");
     let _ = std::fs::remove_file(&tmp);
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(!out.status.success(), "kor1 must reject retired `forbids` syntax; stdout={stdout}");
+    assert!(
+        !out.status.success(),
+        "kor1 must reject retired `forbids` syntax; stdout={stdout}"
+    );
     assert!(
         stdout.contains("KOR1_CHECK_PARSE_FAIL"),
         "expected KOR1_CHECK_PARSE_FAIL for retired `forbids`, got: {stdout}"
@@ -549,7 +560,10 @@ fn kor1_rejects_retired_poly_syntax() {
         .expect("run kor1 check --machine");
     let _ = std::fs::remove_file(&tmp);
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(!out.status.success(), "kor1 must reject retired `poly<...>` syntax; stdout={stdout}");
+    assert!(
+        !out.status.success(),
+        "kor1 must reject retired `poly<...>` syntax; stdout={stdout}"
+    );
     assert!(
         stdout.contains("KOR1_CHECK_PARSE_FAIL") || stdout.contains("E0203"),
         "expected parse or unresolved-type failure for retired `poly<...>`, got: {stdout}"

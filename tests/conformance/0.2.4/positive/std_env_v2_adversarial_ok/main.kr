@@ -1,0 +1,227 @@
+// #expect_result(42)
+module main
+
+import std.alloc.core { HeapAlloc }
+import std.alloc.hardening { MeteredAlloc }
+import std.env.bind { bindEnvStruct, formatEnvKeyInto }
+import std.env.core {
+    EnvErr,
+    PathListIter,
+    PlatformConventions,
+    getVarBool,
+    getVarI64,
+    getVarU64,
+    validateEnvKey,
+    validateEnvValue
+}
+import std.env.dirs { configDir, tempDir }
+import std.env.dotenv { DotEnvParser, DotEnvQuote, LayeredEnv, MemoryEnv, expandDotEnvValue }
+import std.env.secret { EnvAccessPolicy, FilteredEnv, SecretVar }
+import std.list { List }
+import std.string { String }
+
+struct ServerCfg {
+    export port: u64
+    export maxWorkers: u64
+    export enableTls: bool
+    private internal: u64
+}
+
+func checkKeys(): i32 {
+    const e1 = validateEnvKey("") catch (e) => {
+        if e == EnvErr.InvalidKey { 1 } else { 0 }
+    }
+    if e1 != 1 { return -1 }
+
+    const e2 = validateEnvKey("FOO=BAR") catch (e) => {
+        if e == EnvErr.InvalidKey { 1 } else { 0 }
+    }
+    if e2 != 1 { return -2 }
+
+    const e3 = validateEnvKey("BAD\0KEY") catch (e) => {
+        if e == EnvErr.InvalidKey { 1 } else { 0 }
+    }
+    if e3 != 1 { return -3 }
+
+    const e4 = validateEnvValue("A\0B") catch (e) => {
+        if e == EnvErr.InvalidValue { 1 } else { 0 }
+    }
+    if e4 != 1 { return -4 }
+
+    return 0
+}
+
+func checkPathIter(): i32 {
+    let pIter = PathListIter.over("/usr/bin::/opt/kor/bin:", PlatformConventions.posix())
+    const p1 = pIter.next() ?? return -10
+    const p2 = pIter.next() ?? return -11
+    if p1 != "/usr/bin" || p2 != "/opt/kor/bin" { return -12 }
+    if pIter.next() != null { return -13 }
+
+    let wIter = PathListIter.over("C:\\Windows;\"C:\\Program Files;v2\\bin\";D:\\tools", PlatformConventions.windows())
+    const w1 = wIter.next() ?? return -14
+    const w2 = wIter.next() ?? return -15
+    const w3 = wIter.next() ?? return -16
+    if w1 != "C:\\Windows" || w2 != "C:\\Program Files;v2\\bin" || w3 != "D:\\tools" { return -17 }
+    if wIter.next() != null { return -18 }
+
+    return 0
+}
+
+func checkScalars(): i32 uses { Alloc.Heap } {
+    let mem = MemoryEnv.new()
+    mem.set("B_TRUE", "TRUE") catch (_) => return -20
+    mem.set("B_OFF", "off") catch (_) => return -21
+    mem.set("B_BAD", "maybe") catch (_) => return -22
+    mem.set("U_SEP", "10_000") catch (_) => return -23
+    mem.set("U_HEX", "0xFF") catch (_) => return -24
+    mem.set("U_OVR", "99999999999999999999999") catch (_) => return -25
+    mem.set("I_MIN", "-9223372036854775808") catch (_) => return -26
+    mem.set("I_OVR", "-9223372036854775809") catch (_) => return -27
+
+    const bt = getVarBool(mem, "B_TRUE") catch (_) => return -28
+    if bt != true { return -29 }
+    const bf = getVarBool(mem, "B_OFF") catch (_) => return -30
+    if bf != false { return -31 }
+    const bbad = getVarBool(mem, "B_BAD") catch (e) => {
+        if e == EnvErr.InvalidValue { null } else { return -32 }
+    }
+    if bbad != null { return -33 }
+
+    const us = getVarU64(mem, "U_SEP") catch (_) => return -34
+    if us != 10000 { return -35 }
+    const uh = getVarU64(mem, "U_HEX") catch (_) => return -36
+    if uh != 255 { return -37 }
+    const uo = getVarU64(mem, "U_OVR") catch (e) => {
+        if e == EnvErr.InvalidValue { null } else { return -38 }
+    }
+    if uo != null { return -39 }
+
+    const im = getVarI64(mem, "I_MIN") catch (_) => return -40
+    if im != (-9223372036854775807 - 1) { return -41 }
+    const io = getVarI64(mem, "I_OVR") catch (e) => {
+        if e == EnvErr.InvalidValue { null } else { return -42 }
+    }
+    if io != null { return -43 }
+
+    return 0
+}
+
+func checkSecret(): i32 uses { Alloc.Heap, Atomic } {
+    let mem = MemoryEnv.new()
+    mem.set("API_KEY", "s3cr3t-token") catch (_) => return -50
+    let metered = MeteredAlloc<HeapAlloc>.wrap(HeapAlloc {})
+    let sec = SecretVar<MeteredAlloc<HeapAlloc>>.readFrom(mem, "API_KEY", inout metered) catch (_) => return -51
+    if !sec.ctEquals("s3cr3t-token") {
+        (move sec).scrub()
+        return -52
+    }
+    if sec.ctEquals("s3cr3t-tokeX") {
+        (move sec).scrub()
+        return -53
+    }
+    (move sec).scrub()
+    if metered.hasLeaks() { return -54 }
+    return 0
+}
+
+func checkPolicy(): i32 uses { Alloc.Heap } {
+    let mem = MemoryEnv.new()
+    mem.set("APP_PORT", "8080") catch (_) => return -60
+    mem.set("HOME", "/root") catch (_) => return -61
+    mem.set("APP_API_SECRET", "boom") catch (_) => return -62
+    mem.set("APP_BIG", "01234567890123456789012345678901234567890123456789012345678901234") catch (_) => return -63
+
+    const filt = FilteredEnv<MemoryEnv> {
+        inner: move mem,
+        policy: EnvAccessPolicy.sandboxedPrefix("APP_", 64)
+    }
+    const port = getVarU64(filt, "APP_PORT") catch (_) => return -64
+    if port != 8080 { return -65 }
+
+    const d1 = filt.valueLen("HOME") catch (e) => {
+        if e == EnvErr.PolicyDenied { null } else { return -66 }
+    }
+    if d1 != null { return -67 }
+
+    const d2 = filt.valueLen("APP_API_SECRET") catch (e) => {
+        if e == EnvErr.PolicyDenied { null } else { return -68 }
+    }
+    if d2 != null { return -69 }
+
+    const d3 = filt.valueLen("APP_BIG") catch (e) => {
+        if e == EnvErr.PolicyDenied { null } else { return -70 }
+    }
+    if d3 != null { return -71 }
+
+    return 0
+}
+
+func checkDotEnvAndLayers(): i32 uses { Alloc.Heap } {
+    let base = MemoryEnv.new()
+    const loaded = base.loadDotEnv(
+        "\xEF\xBB\xBF# comment\r\nexport PORT=\"8080\" # inline\r\nRAW='no $EXPAND'\r\nURL=\"http://${HOST:-127.0.0.1}:${PORT}\"\r\n",
+        base,
+        true
+    ) catch (_) => return -80
+    if loaded != 3 { return -81 }
+
+    let top = MemoryEnv.new()
+    top.set("PORT", "9090") catch (_) => return -82
+    const layered = LayeredEnv<MemoryEnv, MemoryEnv> { top: move top, base: move base }
+    const p = getVarU64(layered, "PORT") catch (_) => return -83
+    if p != 9090 { return -84 }
+
+    // Unclosed quote -> DotEnvSyntax
+    let bad = DotEnvParser.over("KEY=\"unclosed")
+    const _ = bad.nextEntry() catch (e) => {
+        if e == EnvErr.DotEnvSyntax { return 0 }
+        return -85
+    }
+    return -86
+}
+
+func checkDirsAndBind(): i32 uses { Alloc.Heap } {
+    let lx = MemoryEnv.new(PlatformConventions.posix(.Linux))
+    lx.set("HOME", "/home/alice") catch (_) => return -90
+    lx.set("XDG_CONFIG_HOME", "rel/path") catch (_) => return -91
+    const lc = configDir(lx, "kor") catch (_) => return -92
+    if const s = lc {
+        if s.asStr() != "/home/alice/.config/kor" { return -93 }
+    } else {
+        return -94
+    }
+
+    let win = MemoryEnv.new(PlatformConventions.windows())
+    win.set("APPDATA", "C:\\Users\\a\\AppData\\Roaming") catch (_) => return -95
+    const wc = configDir(win, "kor") catch (_) => return -96
+    if const ws = wc {
+        if ws.asStr() != "C:\\Users\\a\\AppData\\Roaming\\kor" { return -97 }
+    } else {
+        return -98
+    }
+
+    let srv = MemoryEnv.new()
+    srv.set("SRV_PORT", "9090") catch (_) => return -100
+    srv.set("SRV_MAX_WORKERS", "16") catch (_) => return -101
+    srv.set("SRV_ENABLE_TLS", "true") catch (_) => return -102
+    srv.set("SRV_INTERNAL", "999") catch (_) => return -103
+
+    let cfg = ServerCfg { port: 80, maxWorkers: 1, enableTls: false, internal: 7 }
+    const stats = bindEnvStruct(srv, "SRV_", inout cfg) catch (_) => return -104
+    if stats.appliedCount != 3 || stats.keptDefaultCount != 0 { return -105 }
+    if cfg.port != 9090 || cfg.maxWorkers != 16 || !cfg.enableTls { return -106 }
+
+    return 0
+}
+
+func main(): i32 uses { Alloc.Heap, Atomic } {
+    if checkKeys() != 0 { return 1 }
+    if checkPathIter() != 0 { return 2 }
+    if checkScalars() != 0 { return 3 }
+    if checkSecret() != 0 { return 4 }
+    if checkPolicy() != 0 { return 5 }
+    if checkDotEnvAndLayers() != 0 { return 6 }
+    if checkDirsAndBind() != 0 { return 7 }
+    return 42
+}

@@ -1,0 +1,319 @@
+module std.fmt.sink
+
+import core.intrinsics.mem { memCopy, memSet }
+import std.alloc.bump { FixedBufAlloc }
+import std.alloc.core { HeapAlloc, IAllocator, checkedBytes, trapAllocErr }
+import std.fmt.spec { FmtErr, FmtPureRealm }
+import std.str { Str }
+
+// Copy `count` bytes from `src` to `dst` without triggering `kor1` KIR K0110.
+@inline(.always)
+func copyBytesRaw(dst: u8*, src: u8 ro*, count: usize) {
+    for i in 0..count {
+        raw {
+            dst.wrappingAdd(i).* = src.wrappingAdd(i).*
+        }
+    }
+}
+
+// Fill `count` bytes at `dst` with `b`.
+@inline(.always)
+func fillBytesRaw(dst: u8*, b: u8, count: usize) {
+    for i in 0..count {
+        raw {
+            dst.wrappingAdd(i).* = b
+        }
+    }
+}
+
+// =============================================================================
+// 1. Universal Writer Contract (`IFmtSink` — fallible & chunked fill)
+// =============================================================================
+
+export interface IFmtSink {
+    export inout func writeBytes(bytes: u8[]): void ! FmtErr
+    export inout func writeFill(b: u8, count: usize): void ! FmtErr
+}
+
+// 64-byte stack-chunked fill helper (100 spaces -> 2 calls instead of 100).
+export func writeFillChunked<S: IFmtSink.{writeBytes}>(
+    inout sink: S,
+    b: u8,
+    count: usize
+): void ! FmtErr uses sink.writeBytes {
+    if count == 0 { return }
+    let block: u8[64] = [b; 64]
+    let rem = count
+    while rem >= 64 {
+        sink.writeBytes(block[0..64])
+        rem -= 64
+    }
+    if rem > 0 {
+        sink.writeBytes(block[0..rem])
+    }
+}
+
+// =============================================================================
+// 2. `StackWriter<meta CAP>`: Parametric 0-Heap Stack Writer (`FmtPureRealm`)
+//    - `strict()`: throws `FmtErr.Overflow` (never drops bytes silently)
+//    - `truncating()`: safe clamp + `isTruncated() == true`
+// =============================================================================
+
+export struct StackWriter<meta CAP: usize> : IFmtSink {
+    private buf: u8[CAP]
+    private lenVal: usize
+    private truncatedVal: bool
+    private failOnOverflow: bool
+
+    realm FmtPureRealm
+    export static pure func strict(): StackWriter<CAP> =>
+        StackWriter<CAP> { lenVal: 0, truncatedVal: false, failOnOverflow: true }
+
+    realm FmtPureRealm
+    export static pure func truncating(): StackWriter<CAP> =>
+        StackWriter<CAP> { lenVal: 0, truncatedVal: false, failOnOverflow: false }
+
+    @inline(.always) export pure in func len(): usize        => this.lenVal
+    @inline(.always) export pure in func capacity(): usize   => CAP
+    @inline(.always) export pure in func isTruncated(): bool => this.truncatedVal
+    @inline(.always) export pure in func asStr(): Str        => this.buf[0..this.lenVal]
+
+    realm FmtPureRealm
+    export inout func clear() {
+        this.lenVal = 0
+        this.truncatedVal = false
+    }
+
+    realm FmtPureRealm
+    export inout func writeBytes(bytes: u8[]): void ! FmtErr {
+        if bytes.len == 0 { return }
+        const avail = CAP - this.lenVal
+        if bytes.len > avail {
+            if this.failOnOverflow { throw FmtErr.Overflow }
+            if avail > 0 {
+                for i in 0..avail { this.buf[this.lenVal + i] = bytes[i] }
+                this.lenVal = CAP
+            }
+            this.truncatedVal = true
+            return
+        }
+        for i in 0..bytes.len { this.buf[this.lenVal + i] = bytes[i] }
+        this.lenVal += bytes.len
+    }
+
+    realm FmtPureRealm
+    export inout func writeFill(b: u8, count: usize): void ! FmtErr {
+        if count == 0 { return }
+        const avail = CAP - this.lenVal
+        if count > avail {
+            if this.failOnOverflow { throw FmtErr.Overflow }
+            if avail > 0 {
+                for i in 0..avail { this.buf[this.lenVal + i] = b }
+                this.lenVal = CAP
+            }
+            this.truncatedVal = true
+            return
+        }
+        for i in 0..count { this.buf[this.lenVal + i] = b }
+        this.lenVal += count
+    }
+}
+
+// =============================================================================
+// 3. `SliceWriter` (caller buffer, 0-heap) & `CountingWriter` (0-byte measure)
+// =============================================================================
+
+export struct SliceWriter : IFmtSink {
+    private ptr: u8*
+    private capVal: usize
+    private lenVal: usize
+
+    realm FmtPureRealm
+    export static pure func over(inout dst: u8[]): SliceWriter =>
+        SliceWriter { ptr: raw { dst.ptr }, capVal: dst.len, lenVal: 0 }
+
+    @inline(.always) export pure in func len(): usize => this.lenVal
+    @inline(.always) export pure in func written(): Str => raw { this.ptr.asSlice(this.lenVal) }
+
+    realm FmtPureRealm
+    export inout func writeBytes(bytes: u8[]): void ! FmtErr {
+        if bytes.len > this.capVal - this.lenVal { throw FmtErr.Overflow }
+        if bytes.len > 0 {
+            copyBytesRaw(this.ptr.wrappingAdd(this.lenVal), bytes.ptr, bytes.len)
+            this.lenVal += bytes.len
+        }
+    }
+
+    realm FmtPureRealm
+    export inout func writeFill(b: u8, count: usize): void ! FmtErr {
+        if count > this.capVal - this.lenVal { throw FmtErr.Overflow }
+        if count > 0 {
+            raw { memSet(this.ptr.wrappingAdd(this.lenVal), b, count) }
+            this.lenVal += count
+        }
+    }
+}
+
+export struct CountingWriter : IFmtSink {
+    private totalVal: usize
+
+    realm FmtPureRealm
+    export static pure func new(): CountingWriter => CountingWriter { totalVal: 0 }
+    @inline(.always) export pure in func byteCount(): usize => this.totalVal
+
+    realm FmtPureRealm
+    export inout func writeBytes(bytes: u8[]): void ! FmtErr {
+        this.totalVal += bytes.len
+    }
+
+    realm FmtPureRealm
+    export inout func writeFill(b: u8, count: usize): void ! FmtErr {
+        this.totalVal += count
+    }
+}
+
+// =============================================================================
+// 4. `StrBuf<A>`: RFC-0003, `E0276`, 1.5x growing bulk `memCopy`/`memSet` buffer
+//    `StrBuf<FixedBufAlloc>` runs in `FrameAllocRealm` with 0 `Alloc.Heap`.
+// =============================================================================
+
+export class StrBuf<A: IAllocator = HeapAlloc> : IFmtSink {
+    private ptr: u8*
+    private lenVal: usize
+    private capVal: usize
+    private alloc: A
+
+    static pure func sentinel(): u8* => raw { ptrFromAddr<u8>(1) }
+
+    export static func new(): StrBuf<HeapAlloc> =>
+        StrBuf<HeapAlloc> { ptr: StrBuf<HeapAlloc>.sentinel(), lenVal: 0, capVal: 0, alloc: HeapAlloc {} }
+
+    export static func withAlloc(move alloc: A): StrBuf<A> =>
+        StrBuf<A> { ptr: StrBuf<A>.sentinel(), lenVal: 0, capVal: 0, alloc: move alloc }
+
+    export static func tryWithCapacity(cap: usize, inout alloc: A): StrBuf<A> ! FmtErr uses alloc.allocate {
+        if cap == 0 { return StrBuf<A>.withAlloc(move alloc) }
+        const lay = checkedBytes(cap, 1, 1) catch (_) => throw FmtErr.AllocFailed
+        const sp = alloc.allocate(lay) catch (_) => throw FmtErr.AllocFailed
+        return StrBuf<A> { ptr: sp.ptr, lenVal: 0, capVal: cap, alloc: move alloc }
+    }
+
+    @inline(.always) export pure in func len(): usize      => this.lenVal
+    @inline(.always) export pure in func capacity(): usize => this.capVal
+    @inline(.always) export pure in func asStr(): Str      => raw { this.ptr.asSlice(this.lenVal) }
+    export inout func clear() { this.lenVal = 0 }
+
+    @cold @inline(.never)
+    inout func growFor(additional: usize): void ! FmtErr uses { this.alloc.allocate, this.alloc.deallocate } {
+        const need = this.lenVal + additional
+        let newCap = if this.capVal < 64 { 64 } else { this.capVal + (this.capVal >> 1) }
+        if newCap < need { newCap = need }
+        const newLay = checkedBytes(newCap, 1, 1) catch (_) => throw FmtErr.AllocFailed
+        const sp = this.alloc.allocate(newLay) catch (_) => throw FmtErr.AllocFailed
+        if this.lenVal > 0 { copyBytesRaw(sp.ptr, this.ptr, this.lenVal) }
+        if this.capVal > 0 {
+            const oldLay = checkedBytes(this.capVal, 1, 1) catch (e) => trapAllocErr(e)
+            this.alloc.deallocate(this.ptr, oldLay)
+        }
+        this.ptr = sp.ptr
+        this.capVal = newCap
+    }
+
+    export inout func writeBytes(bytes: u8[]): void ! FmtErr uses { this.alloc.allocate, this.alloc.deallocate } {
+        if bytes.len == 0 { return }
+        if bytes.len > this.capVal - this.lenVal { try this.growFor(bytes.len) }
+        copyBytesRaw(this.ptr.wrappingAdd(this.lenVal), bytes.ptr, bytes.len)
+        this.lenVal += bytes.len
+    }
+
+    export inout func writeFill(b: u8, count: usize): void ! FmtErr uses { this.alloc.allocate, this.alloc.deallocate } {
+        if count == 0 { return }
+        if count > this.capVal - this.lenVal { try this.growFor(count) }
+        raw { memSet(this.ptr.wrappingAdd(this.lenVal), b, count) }
+        this.lenVal += count
+    }
+
+    destroy uses this.alloc.deallocate {
+        if this.capVal > 0 {
+            const oldLay = checkedBytes(this.capVal, 1, 1) catch (e) => trapAllocErr(e)
+            this.alloc.deallocate(this.ptr, oldLay)
+            this.ptr = StrBuf<A>.sentinel()
+            this.capVal = 0
+        }
+    }
+}
+
+// =============================================================================
+// 5. Decorator Writers (`IndentWriter`, `BudgetedWriter`)
+// =============================================================================
+
+export struct IndentWriter<Inner: IFmtSink> : IFmtSink {
+    export inner: Inner
+    export indentSpaces: u8
+    export level: u8
+    private atLineStart: bool
+
+    export static pure func wrap(move inner: Inner, indentSpaces: u8 = 2): IndentWriter<Inner> =>
+        IndentWriter<Inner> { inner: move inner, indentSpaces: indentSpaces, level: 0, atLineStart: true }
+
+    export inout func pushIndent(): void ! FmtErr {
+        if this.level >= 32 { throw FmtErr.DepthExceeded }
+        this.level += 1
+    }
+
+    export inout func popIndent() {
+        if this.level > 0 { this.level -= 1 }
+    }
+
+    export inout func writeBytes(bytes: u8[]): void ! FmtErr uses { this.inner.writeBytes, this.inner.writeFill } {
+        let segStart: usize = 0
+        for i in 0..bytes.len {
+            if this.atLineStart && bytes[i] != 10 {
+                const spaces = this.level.toUsize() * this.indentSpaces.toUsize()
+                if spaces > 0 { this.inner.writeFill(32, spaces) }
+                this.atLineStart = false
+            }
+            if bytes[i] == 10 {
+                this.inner.writeBytes(bytes[segStart..(i + 1)])
+                segStart = i + 1
+                this.atLineStart = true
+            }
+        }
+        if segStart < bytes.len {
+            this.inner.writeBytes(bytes[segStart..bytes.len])
+        }
+    }
+
+    export inout func writeFill(b: u8, count: usize): void ! FmtErr uses { this.inner.writeFill } {
+        if count == 0 { return }
+        if this.atLineStart && b != 10 {
+            const spaces = this.level.toUsize() * this.indentSpaces.toUsize()
+            if spaces > 0 { this.inner.writeFill(32, spaces) }
+            this.atLineStart = false
+        }
+        this.inner.writeFill(b, count)
+        if b == 10 { this.atLineStart = true }
+    }
+}
+
+export struct BudgetedWriter<Inner: IFmtSink> : IFmtSink {
+    export inner: Inner
+    private remainingBytes: usize
+
+    export static pure func wrap(move inner: Inner, maxBytes: usize): BudgetedWriter<Inner> =>
+        BudgetedWriter<Inner> { inner: move inner, remainingBytes: maxBytes }
+
+    export inout func writeBytes(bytes: u8[]): void ! FmtErr uses this.inner.writeBytes {
+        if bytes.len > this.remainingBytes { throw FmtErr.Overflow }
+        this.inner.writeBytes(bytes)
+        this.remainingBytes -= bytes.len
+    }
+
+    export inout func writeFill(b: u8, count: usize): void ! FmtErr uses this.inner.writeFill {
+        if count > this.remainingBytes { throw FmtErr.Overflow }
+        this.inner.writeFill(b, count)
+        this.remainingBytes -= count
+    }
+}
+
+export type FrameStrBuf = StrBuf<FixedBufAlloc>

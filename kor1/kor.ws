@@ -9,7 +9,7 @@ workspace "kor1" {
         canonical = "sys.pal"
     }
     layer core {
-        modules = ["core.atomic", "core.intrinsics", "core.text", "core.time", "core.time.rate", "core.time.civil"]
+        modules = ["core.atomic", "core.intrinsics.mem", "core.intrinsics.bits", "core.intrinsics.arith", "core.intrinsics.cpu", "core.intrinsics.wasm", "core.intrinsics.float", "core.text", "core.time", "core.time.rate", "core.time.civil"]
         allow = []
         ceilings = ["-Io", "-Fs"]
     }
@@ -18,7 +18,7 @@ workspace "kor1" {
         allow = ["core"]
     }
     layer std {
-        modules = ["std.list", "std.str", "std.interner", "std.map", "std.raw_table", "std.fmt", "std.text", "std.string", "std.json", "std.sim.types", "std.sim.disk", "std.sim.net", "std.sim", "std.path", "std.fs", "std.time", "std.arena.core", "std.arena.slab", "std.arena.scratch", "std.context", "std.alloc.core", "std.alloc.slab", "std.alloc.bump", "std.alloc.hardening", "std.alloc.compose", "std.list_sort", "std.slice", "std.deque", "std.flat_core", "std.flat_map", "std.frozen_map", "std.slot_map", "std.hash.blake3.types", "std.hash.blake3.core", "std.hash.blake3.merkle", "std.hash.blake3", "std.channel.core", "std.channel.spsc", "std.channel.bip", "std.channel.mpmc", "std.channel.sync", "std.policy.traits", "std.policy.dataflow", "std.policy.guards", "std.policy.exec", "std.lockfree", "std.sharded_map", "std.compute", "std.assurance"]
+        modules = ["std.list", "std.str", "std.interner", "std.map", "std.raw_table", "std.fmt.spec", "std.fmt.sink", "std.fmt.num", "std.fmt.float", "std.fmt.struct_fmt", "std.fmt", "std.text", "std.string", "std.json", "std.sim.types", "std.sim.disk", "std.sim.net", "std.sim", "std.path", "std.fs", "std.time", "std.arena.core", "std.arena.slab", "std.arena.scratch", "std.context", "std.env.core", "std.env.secret", "std.env.dotenv", "std.env.dirs", "std.env.bind", "std.env.os", "std.alloc.core", "std.alloc.slab", "std.alloc.bump", "std.alloc.hardening", "std.alloc.compose", "std.list_sort", "std.slice", "std.deque", "std.flat_core", "std.flat_map", "std.frozen_map", "std.slot_map", "std.hash.blake3.types", "std.hash.blake3.core", "std.hash.blake3.merkle", "std.hash.blake3", "std.channel.core", "std.channel.spsc", "std.channel.bip", "std.channel.mpmc", "std.channel.sync", "std.policy.traits", "std.policy.dataflow", "std.policy.guards", "std.policy.exec", "std.lockfree", "std.sharded_map", "std.compute.types", "std.compute.buffer", "std.compute.kernel", "std.compute.graph", "std.assurance"]
         allow = ["sys", "core"]
         ceilings = ["-Io"]
     }

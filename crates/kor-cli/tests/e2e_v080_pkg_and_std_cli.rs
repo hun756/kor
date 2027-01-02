@@ -275,7 +275,7 @@ fn std_env_and_std_cli_end_to_end_native_binary() {
         &app.join("src/main.kr"),
         r#"module main
 
-import std.env { argAt, argCount, getVar }
+import std.env.os { argAt, argCount, getVar }
 import std.cli.core { NoConfig, NoEnv }
 import std.cli.lexer { CliToken, classifySingleArg }
 import std.cli.schema { AppSchema, OptionSpec, parseTokens, OPT_FLAG }

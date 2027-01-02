@@ -1,0 +1,220 @@
+module std.compute.graph
+
+import std.compute.types {
+    ComputeErr,
+    ComputePureRealm,
+    DeviceLimits,
+    Dim3,
+    ValidatedGrid
+}
+
+export type BufferId = u8 in 0..=63
+export meta const MAX_GRAPH_PASSES: usize = 32
+
+export enum AccessMode: u8 {
+    Read = 1,
+    Write = 2,
+    Uniform = 3,
+    Indirect = 4
+}
+
+export struct BarrierFlags {
+    export rawMask: u64
+    export warMask: u64
+    export wawMask: u64
+
+    @inline(.always)
+    export pure in func needsBarrier(): bool =>
+    (this.rawMask | this.warMask | this.wawMask) != 0
+}
+
+export struct RecordedPass {
+    export kernelId: u32
+    export grid: Dim3
+    export block: Dim3
+    export readMask: u64
+    export writeMask: u64
+    export preBarrier: BarrierFlags
+}
+
+// KOR-1 fixed arrays take literal dimensions, so `32` mirrors
+// MAX_GRAPH_PASSES (kept in sync by the beginPass ResourceLimit guard).
+export struct CompiledGraph {
+    export passCount: u8
+    export barrierCount: u8
+    export passes: RecordedPass[32]
+}
+
+// =============================================================================
+// 1. `linear class ComputePass` — cannot escape unclosed (E0303) + aliasing guard
+// =============================================================================
+
+export linear class ComputePass {
+    private kernelIdVal: u32
+    private gridVal: Dim3
+    private blockVal: Dim3
+    private readMaskVal: u64
+    private writeMaskVal: u64
+
+    realm ComputePureRealm
+    export static pure func open(kernelId: u32, in vg: ValidatedGrid): ComputePass =>
+    ComputePass {
+        kernelIdVal: kernelId,
+        gridVal: vg.grid(),
+        blockVal: vg.block(),
+        readMaskVal: 0,
+        writeMaskVal: 0
+    }
+
+    // Rejects R+W and W+W on the same BufferId inside one pass in O(1).
+    realm ComputePureRealm
+    export inout func bind(buf: BufferId, mode: AccessMode): void ! ComputeErr {
+        const bit: u64 = (1 as u64) << buf.toU64()
+        switch mode {
+            .Write => {
+                if ((this.readMaskVal | this.writeMaskVal) & bit) != 0 {
+                    throw ComputeErr.AliasingHazard
+                }
+                this.writeMaskVal = this.writeMaskVal | bit
+            }
+            .Read | .Uniform | .Indirect => {
+                if (this.writeMaskVal & bit) != 0 {
+                    throw ComputeErr.AliasingHazard
+                }
+                this.readMaskVal = this.readMaskVal | bit
+            }
+        }
+    }
+
+    realm ComputePureRealm
+    export pure in func snapshot(): RecordedPass =>
+    RecordedPass {
+        kernelId: this.kernelIdVal,
+        grid: this.gridVal,
+        block: this.blockVal,
+        readMask: this.readMaskVal,
+        writeMask: this.writeMaskVal,
+        preBarrier: BarrierFlags { rawMask: 0, warMask: 0, wawMask: 0 }
+    }
+
+    realm ComputePureRealm
+    export move func seal(): RecordedPass {
+        const out = RecordedPass {
+            kernelId: this.kernelIdVal,
+            grid: this.gridVal,
+            block: this.blockVal,
+            readMask: this.readMaskVal,
+            writeMask: this.writeMaskVal,
+            preBarrier: BarrierFlags { rawMask: 0, warMask: 0, wawMask: 0 }
+        }
+        consume(move this)
+        return out
+    }
+
+    // Explicit escape hatch for failed builds (consumes the linear resource).
+    realm ComputePureRealm
+    export move func discard() {
+        consume(move this)
+    }
+}
+
+// =============================================================================
+// 2. `linear class CommandList` — O(1) RAW / WAR / WAW barrier synthesis
+// =============================================================================
+
+export linear class CommandList {
+    private countVal: u8
+    private barrierCountVal: u8
+    private prevReadMask: u64
+    private prevWriteMask: u64
+    private passes: RecordedPass[32]
+
+    realm ComputePureRealm
+    export static pure func begin(): CommandList {
+        const empty = RecordedPass {
+            kernelId: 0,
+            grid: Dim3.zero(),
+            block: Dim3.zero(),
+            readMask: 0,
+            writeMask: 0,
+            preBarrier: BarrierFlags { rawMask: 0, warMask: 0, wawMask: 0 }
+        }
+        return CommandList {
+            countVal: 0,
+            barrierCountVal: 0,
+            prevReadMask: 0,
+            prevWriteMask: 0,
+            passes: [empty; 32]
+        }
+    }
+
+    realm ComputePureRealm
+    export inout func beginPass(kernelId: u32, in vg: ValidatedGrid): ComputePass ! ComputeErr {
+        if this.countVal.toUsize() >= MAX_GRAPH_PASSES {
+            throw ComputeErr.ResourceLimit
+        }
+        return ComputePass.open(kernelId, vg)
+    }
+
+    // Close the pass and synthesize the minimal barrier against the previous
+    // wave; independent passes stay merged/parallel (barrierCount unchanged).
+    realm ComputePureRealm
+    export inout func endPass(move pass: ComputePass) {
+        const sealed = pass.snapshot()
+        consume(move pass)
+
+        const rMask = sealed.readMask
+        const wMask = sealed.writeMask
+        const rawMask = this.prevWriteMask & rMask
+        const warMask = this.prevReadMask & wMask
+        const wawMask = this.prevWriteMask & wMask
+        const barrier = BarrierFlags { rawMask: rawMask, warMask: warMask, wawMask: wawMask }
+
+        if barrier.needsBarrier() {
+            this.barrierCountVal += 1
+            // Keep the previous read history for conservative WAR tracking;
+            // writes start a fresh wave after the barrier.
+            this.prevReadMask = this.prevReadMask | rMask
+            this.prevWriteMask = wMask
+        } else {
+            this.prevReadMask = this.prevReadMask | rMask
+            this.prevWriteMask = this.prevWriteMask | wMask
+        }
+
+        const idx = this.countVal.toUsize()
+        this.passes[idx] = RecordedPass {
+            kernelId: sealed.kernelId,
+            grid: sealed.grid,
+            block: sealed.block,
+            readMask: rMask,
+            writeMask: wMask,
+            preBarrier: barrier
+        }
+        this.countVal += 1
+    }
+
+    realm ComputePureRealm
+    export move func finish(): CompiledGraph {
+        const g = CompiledGraph {
+            passCount: this.countVal,
+            barrierCount: this.barrierCountVal,
+            passes: this.passes
+        }
+        consume(move this)
+        return g
+    }
+
+    realm ComputePureRealm
+    export move func discard() {
+        consume(move this)
+    }
+}
+
+// =============================================================================
+// 3. Backend-Agnostic Device Interface (CPU / WebGPU / Vulkan / Metal)
+// =============================================================================
+
+export interface IComputeDevice {
+    export pure in func limits(): DeviceLimits
+    export inout func submit(graph: CompiledGraph): void ! ComputeErr
+}
