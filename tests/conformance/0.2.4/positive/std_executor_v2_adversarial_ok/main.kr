@@ -1,0 +1,182 @@
+// #expect_result(42)
+module main
+
+import std.executor.combinators { Either, NURSERY_MAX_CHILDREN, Nursery }
+import std.executor.core {
+    ExecErr,
+    ExecutorHotRealm,
+    ExecutorTunables,
+    ST_QUEUED,
+    ScheduleMode,
+    TaskId,
+    TaskPriority
+}
+import std.executor.scheduler { TaskExecutor }
+import std.executor.worksteal { ChaseLevQueue, StealResult }
+import std.policy.exec { ITunableSource }
+
+struct StaticTunables: ITunableSource<ExecutorTunables> {
+    export value: ExecutorTunables
+    export inout func pollLatest(): ExecutorTunables => this.value
+}
+
+func checkSlotRecyclingAndAba(): i32 uses { Alloc.Heap } {
+    let exec = TaskExecutor.new()
+    const first = exec.spawn(111) catch (_) => return -1
+    if !exec.completeTask(first) { return -2 }
+
+    // 500 cycles of spawn -> complete must reuse the single slot!
+    for i in 0..500 {
+        const id = exec.spawn(i.toU64()) catch (_) => return -3
+        if !exec.completeTask(id) { return -4 }
+    }
+    if exec.slotCount() > 2 { return -5 }
+    if exec.stats().recycledSlots < 499 { return -6 }
+    // Stale TaskId from generation 1 must NEVER alias the recycled slot!
+    if exec.cancel(first) { return -7 }
+    if exec.wakeTask(first) { return -8 }
+    return 0
+}
+
+func checkCausalAdvance(): i32 uses { Alloc.Heap } {
+    let exec = TaskExecutor.new()
+    const taskA = exec.spawnAfter(10, 1) catch (_) => return -10
+    const taskB = exec.spawnAfter(20, 2) catch (_) => return -11
+
+    // Causal step moves ONLY to t=10 (task A fires, task B MUST NOT fire yet!).
+    const w1 = exec.advanceCausalTo(100)
+    if w1 != 1 { return -12 }
+    if exec.nowNs() != 10 { return -13 }
+    // Task A cancels task B before t=20!
+    if !exec.cancel(taskB) { return -14 }
+    if !exec.completeTask(taskA) { return -15 }
+
+    // Advancing to t=100 now wakes 0 tasks!
+    const w2 = exec.advanceCausalTo(100)
+    if w2 != 0 { return -16 }
+    if exec.nowNs() != 100 { return -17 }
+    return 0
+}
+
+func checkLostWakeupProtection(): i32 uses { Alloc.Heap } {
+    let exec = TaskExecutor.new()
+    const id = exec.spawn(77) catch (_) => return -20
+    if const running = exec.popReadyForStep() {
+        // Wake arrives while RUNNING -> ST_NOTIFIED!
+        if !exec.wakeTask(running) { return -21 }
+        // Park sees ST_NOTIFIED -> immediately re-queues instead of sleeping!
+        exec.finishStepPark(running)
+        if const again = exec.popReadyForStep() {
+            if again.bits != id.bits { return -22 }
+            if !exec.completeTask(again) { return -23 }
+            return 0
+        }
+        return -24
+    }
+    return -25
+}
+
+func checkPriorityAndAging(): i32 uses { Alloc.Heap } {
+    let tun = ExecutorTunables.defaults()
+    tun.agingThreshold = 3
+    let exec = TaskExecutor.new(tun)
+
+    const bg = exec.spawn(999, 3) catch (_) => return -30
+    const c1 = exec.spawn(1, 0) catch (_) => return -31
+    const c2 = exec.spawn(2, 0) catch (_) => return -32
+    const c3 = exec.spawn(3, 0) catch (_) => return -33
+    const c4 = exec.spawn(4, 0) catch (_) => return -34
+
+    // First 3 pops are Critical; 4th pop MUST promote Background via aging!
+    for _ in 0..3 {
+        if const p = exec.popReadyForStep() {
+            exec.finishStepYield(p)
+        } else {
+            return -35
+        }
+    }
+    if const aged = exec.popReadyForStep() {
+        if aged.bits != bg.bits { return -36 }
+    } else {
+        return -37
+    }
+    const _a = exec.completeTask(c1)
+    const _b = exec.completeTask(c2)
+    const _c = exec.completeTask(c3)
+    const _d = exec.completeTask(c4)
+    const _e = exec.completeTask(bg)
+    return 0
+}
+
+func checkChaseLevDeque(): i32 uses { Atomic } {
+    let q = ChaseLevQueue<16>.new()
+    for i in 1..6 {
+        q.pushBottom(TaskId.pack(i.toU32(), 1)) catch (_) => return -40
+    }
+    // stealTop is FIFO (1, 2)
+    const s1 = q.stealTop()
+    if s1.status != StealResult.Stolen || s1.taskId.slot() != 1 { return -41 }
+    const s2 = q.stealTop()
+    if s2.status != StealResult.Stolen || s2.taskId.slot() != 2 { return -42 }
+
+    // popBottom is LIFO (5, 4, 3)
+    if const p1 = q.popBottom() {
+        if p1.slot() != 5 { return -43 }
+    } else { return -44 }
+    if const p2 = q.popBottom() {
+        if p2.slot() != 4 { return -45 }
+    } else { return -46 }
+    if const p3 = q.popBottom() {
+        if p3.slot() != 3 { return -47 }
+    } else { return -48 }
+
+    if const _ = q.popBottom() { return -49 }
+    return 0
+}
+
+func trySpawnCheck(inout exec: TaskExecutor, tag: u64): bool uses { Alloc.Heap } {
+    exec.spawn(tag) catch (e) => {
+        return e == ExecErr.QueueFull
+    }
+    return false
+}
+
+func checkLiveTunablesAndDigest(): i32 uses { Alloc.Heap } {
+    let exec = TaskExecutor.new()
+    let capped = ExecutorTunables.defaults()
+    capped.maxInFlightTasks = 2
+    let src = StaticTunables { value: capped }
+    exec.applyTunables(src.pollLatest())
+
+    const a = exec.spawn(1) catch (_) => return -50
+    const b = exec.spawn(2) catch (_) => return -51
+    if !trySpawnCheck(inout exec, 3) { return -52 }
+    const _da = exec.completeTask(a)
+    const _db = exec.completeTask(b)
+
+    // Determinism check for adversarial fuzzer digest:
+    let fz = ExecutorTunables.defaults()
+    fz.scheduleMode = 2
+    let e1 = TaskExecutor.new(fz, 0xDEADBEEF)
+    let e2 = TaskExecutor.new(fz, 0xDEADBEEF)
+    for k in 0..8 {
+        const _1 = e1.spawn(k.toU64(), (k % 4).toU8()) catch (_) => return -53
+        const _2 = e2.spawn(k.toU64(), (k % 4).toU8()) catch (_) => return -54
+    }
+    for _ in 0..8 {
+        const _p1 = e1.popReadyForStep()
+        const _p2 = e2.popReadyForStep()
+    }
+    if e1.stats().execDigest != e2.stats().execDigest { return -55 }
+    return 0
+}
+
+func main(): i32 uses { Alloc.Heap, Atomic } {
+    if checkSlotRecyclingAndAba() != 0 { return 1 }
+    if checkCausalAdvance() != 0 { return 2 }
+    if checkLostWakeupProtection() != 0 { return 3 }
+    if checkPriorityAndAging() != 0 { return 4 }
+    if checkChaseLevDeque() != 0 { return 5 }
+    if checkLiveTunablesAndDigest() != 0 { return 6 }
+    return 42
+}
