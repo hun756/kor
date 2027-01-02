@@ -1,0 +1,231 @@
+module std.fmt.struct_fmt
+
+import std.fmt.float { writeF64 }
+import std.fmt.num { writeEscapedStr, writeI64, writeU64 }
+import std.fmt.sink { IFmtSink }
+import std.fmt.spec { FmtErr, FmtSpec }
+import std.str { Str }
+
+// =============================================================================
+// 1. Canonical Formatting Contracts: `IDisplay` (user) & `IDebug` (diagnostic)
+// =============================================================================
+
+export interface IDisplay {
+    export in func fmtDisplay<S: IFmtSink.{writeBytes, writeFill}>(inout sink: S, spec: FmtSpec): void ! FmtErr
+}
+
+export interface IDebug {
+    export in func fmtDebug<S: IFmtSink.{writeBytes, writeFill}>(inout sink: S, spec: FmtSpec): void ! FmtErr
+}
+
+// RFC-0008 Rev 4: `Secret<T>` never leaks its inner value in formatting output.
+export struct Secret<T> {
+    private inner: T
+
+    export static pure func wrap(move val: T): Secret<T> => Secret<T> { inner: move val }
+    export pure in func expose(): yield in T { yield in this.inner }
+}
+
+export func writeSecretDebug<T, S: IFmtSink.{writeBytes}>(
+    inout sink: S,
+    in _s: Secret<T>
+): void ! FmtErr uses sink.writeBytes =>
+    try sink.writeBytes("[REDACTED]")
+
+// =============================================================================
+// 2. `linear class DebugStruct` & `linear class DebugList` (`E0303` proof)
+//    Every opened `{` or `[` must be closed with `finish()`.
+// =============================================================================
+
+export linear class DebugStruct {
+    private fieldCount: u32
+    private pretty: bool
+
+    export static func begin<S: IFmtSink.{writeBytes}>(
+        inout sink: S,
+        typeName: Str,
+        pretty: bool = false
+    ): DebugStruct ! FmtErr uses sink.writeBytes {
+        try sink.writeBytes(typeName)
+        try sink.writeBytes(if pretty { " {\n" } else { " { " })
+        return DebugStruct { fieldCount: 0, pretty: pretty }
+    }
+
+    export inout func fieldStr<S: IFmtSink.{writeBytes}>(
+        inout sink: S,
+        name: Str,
+        val: Str
+    ): void ! FmtErr uses sink.writeBytes {
+        if this.fieldCount > 0 {
+            try sink.writeBytes(if this.pretty { ",\n" } else { ", " })
+        }
+        if this.pretty { try sink.writeBytes("  ") }
+        try sink.writeBytes(name)
+        try sink.writeBytes(": ")
+        try writeEscapedStr(inout sink, val, true)
+        this.fieldCount += 1
+    }
+
+    export inout func fieldU64<S: IFmtSink.{writeBytes, writeFill}>(
+        inout sink: S,
+        name: Str,
+        val: u64
+    ): void ! FmtErr uses { sink.writeBytes, sink.writeFill } {
+        if this.fieldCount > 0 {
+            try sink.writeBytes(if this.pretty { ",\n" } else { ", " })
+        }
+        if this.pretty { try sink.writeBytes("  ") }
+        try sink.writeBytes(name)
+        try sink.writeBytes(": ")
+        try writeU64(inout sink, val, FmtSpec.defaultSpec())
+        this.fieldCount += 1
+    }
+
+    export inout func fieldI64<S: IFmtSink.{writeBytes, writeFill}>(
+        inout sink: S,
+        name: Str,
+        val: i64
+    ): void ! FmtErr uses { sink.writeBytes, sink.writeFill } {
+        if this.fieldCount > 0 {
+            try sink.writeBytes(if this.pretty { ",\n" } else { ", " })
+        }
+        if this.pretty { try sink.writeBytes("  ") }
+        try sink.writeBytes(name)
+        try sink.writeBytes(": ")
+        try writeI64(inout sink, val, FmtSpec.defaultSpec())
+        this.fieldCount += 1
+    }
+
+    export inout func fieldBool<S: IFmtSink.{writeBytes}>(
+        inout sink: S,
+        name: Str,
+        val: bool
+    ): void ! FmtErr uses sink.writeBytes {
+        if this.fieldCount > 0 {
+            try sink.writeBytes(if this.pretty { ",\n" } else { ", " })
+        }
+        if this.pretty { try sink.writeBytes("  ") }
+        try sink.writeBytes(name)
+        try sink.writeBytes(if val { ": true" } else { ": false" })
+        this.fieldCount += 1
+    }
+
+    export inout func fieldRedacted<S: IFmtSink.{writeBytes}>(
+        inout sink: S,
+        name: Str
+    ): void ! FmtErr uses sink.writeBytes {
+        if this.fieldCount > 0 {
+            try sink.writeBytes(if this.pretty { ",\n" } else { ", " })
+        }
+        if this.pretty { try sink.writeBytes("  ") }
+        try sink.writeBytes(name)
+        try sink.writeBytes(": [REDACTED]")
+        this.fieldCount += 1
+    }
+
+    // Mandatory consumption (`E0303`): leaving scope without finish() fails to compile.
+    export move func finish<S: IFmtSink.{writeBytes}>(
+        inout sink: S
+    ): void ! FmtErr uses sink.writeBytes {
+        const tail = if this.pretty { "\n}" } else if this.fieldCount == 0 { "}" } else { " }" }
+        consume(move this)
+        try sink.writeBytes(tail)
+    }
+}
+
+export linear class DebugList {
+    private count: u32
+
+    export static func begin<S: IFmtSink.{writeBytes}>(
+        inout sink: S
+    ): DebugList ! FmtErr uses sink.writeBytes {
+        try sink.writeBytes("[")
+        return DebugList { count: 0 }
+    }
+
+    export inout func entryU64<S: IFmtSink.{writeBytes, writeFill}>(
+        inout sink: S,
+        val: u64
+    ): void ! FmtErr uses { sink.writeBytes, sink.writeFill } {
+        if this.count > 0 { try sink.writeBytes(", ") }
+        try writeU64(inout sink, val, FmtSpec.defaultSpec())
+        this.count += 1
+    }
+
+    export move func finish<S: IFmtSink.{writeBytes}>(
+        inout sink: S
+    ): void ! FmtErr uses sink.writeBytes {
+        consume(move this)
+        try sink.writeBytes("]")
+    }
+}
+
+// =============================================================================
+// 3. Field Debug Dispatch & `meta for` + `val.(f.name)` Struct Debug
+// =============================================================================
+
+export interface IFmtDebugField {
+    export in func writeDebugField<S: IFmtSink.{writeBytes, writeFill}>(
+        inout ds: DebugStruct,
+        inout sink: S,
+        name: Str
+    ): void ! FmtErr
+}
+
+extend u64 implements IFmtDebugField {
+    export in func writeDebugField<S: IFmtSink.{writeBytes, writeFill}>(
+        inout ds: DebugStruct,
+        inout sink: S,
+        name: Str
+    ): void ! FmtErr uses { sink.writeBytes, sink.writeFill } =>
+        try ds.fieldU64(inout sink, name, this)
+}
+
+extend i64 implements IFmtDebugField {
+    export in func writeDebugField<S: IFmtSink.{writeBytes, writeFill}>(
+        inout ds: DebugStruct,
+        inout sink: S,
+        name: Str
+    ): void ! FmtErr uses { sink.writeBytes, sink.writeFill } =>
+        try ds.fieldI64(inout sink, name, this)
+}
+
+extend bool implements IFmtDebugField {
+    export in func writeDebugField<S: IFmtSink.{writeBytes, writeFill}>(
+        inout ds: DebugStruct,
+        inout sink: S,
+        name: Str
+    ): void ! FmtErr uses sink.writeBytes =>
+        try ds.fieldBool(inout sink, name, this)
+}
+
+extend Str implements IFmtDebugField {
+    export in func writeDebugField<S: IFmtSink.{writeBytes, writeFill}>(
+        inout ds: DebugStruct,
+        inout sink: S,
+        name: Str
+    ): void ! FmtErr uses sink.writeBytes =>
+        try ds.fieldStr(inout sink, name, this)
+}
+
+extend<T> Secret<T> implements IFmtDebugField {
+    export in func writeDebugField<S: IFmtSink.{writeBytes, writeFill}>(
+        inout ds: DebugStruct,
+        inout sink: S,
+        name: Str
+    ): void ! FmtErr uses sink.writeBytes =>
+        try ds.fieldRedacted(inout sink, name)
+}
+
+export func formatStructDebug<T, S: IFmtSink.{writeBytes, writeFill}>(
+    inout sink: S,
+    in val: T,
+    spec: FmtSpec = FmtSpec.defaultSpec()
+): void ! FmtErr uses { sink.writeBytes, sink.writeFill } {
+    const pretty = spec.isAlternate()
+    let ds = try DebugStruct.begin(inout sink, Type<T>.name, pretty)
+    meta for f in Type<T>.fields {
+        try val.(f.name).writeDebugField(inout ds, inout sink, f.name)
+    }
+    try (move ds).finish(inout sink)
+}
