@@ -2,14 +2,13 @@ module std.fmt
 
 import core.intrinsics { memCopy, memSet }
 import std.fmt.float { f32ToBits, writeF64 as engineWriteF64 }
-import std.fmt.num { emitPartsAligned, writeI64 as engineWriteI64, writeU64 as engineWriteU64 }
-import std.fmt.sink { IFmtSink, writeFillChunked }
+import std.fmt.num { writeI64 as engineWriteI64, writeU64 as engineWriteU64 }
+import std.fmt.sink { IFmtSink, StackWriter }
 import std.fmt.spec {
     FMT_FLAG_HAS_PREC,
     FMT_FLAG_ZERO_PAD,
     FmtAlign,
     FmtErr,
-    FmtSign,
     FmtSpec as CoreFmtSpec,
     FmtType
 }
@@ -22,24 +21,6 @@ import std.str { Str }
 
 export interface Writer {
     export inout func writeBytes(bytes: u8[])
-}
-
-// Adapter bridging any legacy `Writer` into the chunked `IFmtSink` contract.
-struct LegacySinkAdapter<W: Writer> : IFmtSink {
-    private inner: W
-
-    export static func wrap(move inner: W): LegacySinkAdapter<W> =>
-        LegacySinkAdapter<W> { inner: move inner }
-
-    export inout func intoInner(): W => move this.inner
-
-    export inout func writeBytes(bytes: u8[]): void ! FmtErr {
-        this.inner.writeBytes(bytes)
-    }
-
-    export inout func writeFill(b: u8, count: usize): void ! FmtErr {
-        try writeFillChunked(inout this, b, count)
-    }
 }
 
 // Stack-only writer with bulk `memCopy`/`memSet`.
@@ -59,7 +40,7 @@ export struct FixedWriter: Writer, IFmtSink {
         const avail = 256 - this.len
         const take = if bytes.len < avail { bytes.len } else { avail }
         if take > 0 {
-            raw { memCopy(ptrAddrOf(inout this.buf[this.len]), bytes.ptr, take) }
+            raw { memCopy(this.buf[this.len..256].mutPtr(), bytes.ptr, take) }
             this.len += take
         }
         if take < bytes.len {
@@ -72,7 +53,7 @@ export struct FixedWriter: Writer, IFmtSink {
         const avail = 256 - this.len
         const take = if count < avail { count } else { avail }
         if take > 0 {
-            raw { memSet(ptrAddrOf(inout this.buf[this.len]), b, take) }
+            raw { memSet(this.buf[this.len..256].mutPtr(), b, take) }
             this.len += take
         }
         if take < count {
@@ -88,7 +69,7 @@ export struct FixedWriter: Writer, IFmtSink {
     }
 }
 
-// Growing writer using bulk copy (backward-compatible `std.fmt.StrBuf`).
+// Growing writer (backward-compatible `std.fmt.StrBuf`).
 export class StrBuf {
     export data: List<u8>
 
@@ -152,17 +133,17 @@ func toCoreSpec(spec: FmtSpec): CoreFmtSpec {
     } else {
         FmtType.Default
     }
-    sp.align = if spec.align == ALIGN_LEFT {
-        FmtAlign.Left
+    if spec.align == ALIGN_LEFT {
+        sp.align = FmtAlign.Left
     } else if spec.align == ALIGN_RIGHT {
         if spec.fill == b'0' {
             sp.flags = sp.flags | FMT_FLAG_ZERO_PAD
-            FmtAlign.SignAware
+            sp.align = FmtAlign.SignAware
         } else {
-            FmtAlign.Right
+            sp.align = FmtAlign.Right
         }
     } else {
-        FmtAlign.Default
+        sp.align = FmtAlign.Default
     }
     if spec.precision >= 0 {
         sp.flags = sp.flags | FMT_FLAG_HAS_PREC
@@ -171,14 +152,36 @@ func toCoreSpec(spec: FmtSpec): CoreFmtSpec {
     return sp
 }
 
+func emitFillLegacy<W: Writer>(inout w: W, fill: u8, count: usize) {
+    if count == 0 { return }
+    let block: u8[64] = [fill; 64]
+    let rem = count
+    while rem >= 64 {
+        w.writeBytes(block[0..64])
+        rem -= 64
+    }
+    if rem > 0 {
+        w.writeBytes(block[0..rem])
+    }
+}
+
 export func writeStr<W: Writer>(inout w: W, s: Str) {
     w.writeBytes(s)
 }
 
 export func writePadded<W: Writer>(inout w: W, s: Str, spec: FmtSpec) {
-    let adapter = LegacySinkAdapter<W>.wrap(move w)
-    const _ = emitPartsAligned(inout adapter, "".bytes, s, toCoreSpec(spec), false) catch ()
-    w = adapter.intoInner()
+    if spec.width <= s.len {
+        w.writeBytes(s)
+        return
+    }
+    const pad = spec.width - s.len
+    if spec.align == ALIGN_LEFT {
+        w.writeBytes(s)
+        emitFillLegacy(inout w, spec.fill, pad)
+    } else {
+        emitFillLegacy(inout w, spec.fill, pad)
+        w.writeBytes(s)
+    }
 }
 
 export func writeBool<W: Writer>(inout w: W, v: bool, spec: FmtSpec) {
@@ -187,15 +190,15 @@ export func writeBool<W: Writer>(inout w: W, v: bool, spec: FmtSpec) {
 }
 
 export func writeU64<W: Writer>(inout w: W, v: u64, spec: FmtSpec) {
-    let adapter = LegacySinkAdapter<W>.wrap(move w)
-    const _ = engineWriteU64(inout adapter, v, toCoreSpec(spec)) catch ()
-    w = adapter.intoInner()
+    let sw = StackWriter<256>.truncating()
+    engineWriteU64(inout sw, v, toCoreSpec(spec)) catch (_) => {}
+    w.writeBytes(sw.asStr())
 }
 
 export func writeI64<W: Writer>(inout w: W, v: i64, spec: FmtSpec) {
-    let adapter = LegacySinkAdapter<W>.wrap(move w)
-    const _ = engineWriteI64(inout adapter, v, toCoreSpec(spec)) catch ()
-    w = adapter.intoInner()
+    let sw = StackWriter<256>.truncating()
+    engineWriteI64(inout sw, v, toCoreSpec(spec)) catch (_) => {}
+    w.writeBytes(sw.asStr())
 }
 
 export func f32BitsToF64(p: f32*): u64 {
@@ -220,11 +223,11 @@ export func f32BitsToF64(p: f32*): u64 {
 }
 
 export func writeF64<W: Writer>(inout w: W, v: f64, spec: FmtSpec) {
-    let adapter = LegacySinkAdapter<W>.wrap(move w)
+    let sw = StackWriter<256>.truncating()
     let coreSp = toCoreSpec(spec)
     if coreSp.hasPrecision() && coreSp.kind == .Default {
         coreSp.kind = .Fixed
     }
-    const _ = engineWriteF64(inout adapter, v, coreSp) catch ()
-    w = adapter.intoInner()
+    engineWriteF64(inout sw, v, coreSp) catch (_) => {}
+    w.writeBytes(sw.asStr())
 }
