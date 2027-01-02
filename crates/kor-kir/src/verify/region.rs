@@ -70,9 +70,9 @@ pub(super) fn check_linear_consumption(
     let mut uses = std::collections::BTreeMap::new();
     for node_id in &region.nodes {
         if let Some(node) = omega.nodes.get(*node_id) {
-            for operand in node.op.operands() {
+            node.op.for_each_operand(|operand| {
                 *uses.entry(operand).or_insert(0usize) += 1;
-            }
+            });
         }
     }
     for result in &region.results {

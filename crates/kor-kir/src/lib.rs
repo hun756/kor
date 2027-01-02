@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
-//! KOR-native RVSDG intermediate representation, verifier, and KBC2/KBC3 codec.
+//! KOR-native intermediate representation, verifier, and KBC codec.
 //!
 //! This crate is L3: it must only depend on L0 crates and L3 siblings. It never
 //! imports syntax, HIR, semantic-analysis, or query-database types.
-//! See RFC-0014 Rev 5 for the current structural audit and KBC4 two-tier roadmap.
+//! Legacy KOR-0 RVSDG + `KBC2`/`KBC3` lives alongside the normative KIR v2
+//! (`KIR-High` → `KIR-Low-Base` → `KIR-Low-Opt`) and `KBC4` target contracts in
+//! `docs/contracts/kir.md` and `docs/contracts/kbc.md`.
 
 pub mod builder;
 pub mod ir;

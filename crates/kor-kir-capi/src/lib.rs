@@ -1,7 +1,11 @@
 #![allow(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
-//! Stable C99 `libkir` ABI for KOR-0.
+//! Unstable, 100% KOR-native C99 `libkir` driver surface (legacy KOR-0 KBC2/KBC3).
+//!
+//! Fine-grained C99 node-builder ABI freezing is deferred (`ABI 0` experimental
+//! policy) until `KIR-High`, `KIR-Low-Base`, `KBC4`, and `kor1` self-hosting
+//! stabilize; see `docs/contracts/kbc.md` (`KBC-LIBKIR-006`).
 //!
 //! Every pointer dereference is confined to an `extern "C"` boundary, guarded
 //! by `catch_unwind`, and documented with a `// SAFETY:` comment.

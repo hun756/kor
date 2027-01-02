@@ -171,7 +171,6 @@ pub(super) fn tail_call_enclosing_check(
     else {
         return;
     };
-    let own_results = own_results.clone();
     let mut stack = vec![lambda.root_region];
     let mut visited: Vec<crate::ir::KirRegionId> = Vec::new();
     while let Some(region_id) = stack.pop() {
@@ -193,7 +192,7 @@ pub(super) fn tail_call_enclosing_check(
                         .get(*callee)
                         .and_then(|target| omega.types.get(target.sig))
                         .is_some_and(|ty| {
-                            matches!(ty, KirType::FnSig{ results, .. } if same_type_signature(omega, results, &own_results))
+                            matches!(ty, KirType::FnSig{ results, .. } if same_type_signature(omega, results, own_results))
                         });
                     if !matches {
                         errors.push(super::error(

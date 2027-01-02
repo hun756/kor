@@ -425,13 +425,19 @@ pub enum KirOp {
 }
 
 impl KirOp {
-    pub fn operands(&self) -> Vec<KirValId> {
+    /// Visits every operand [`KirValId`] in deterministic opcode order without
+    /// heap allocation.
+    pub fn for_each_operand(&self, mut f: impl FnMut(KirValId)) {
         match self {
             Self::ConstInt { .. }
             | Self::ConstBool(_)
             | Self::ConstFloat { .. }
             | Self::StackSlot { .. }
-            | Self::Trap { .. } => Vec::new(),
+            | Self::Trap { .. }
+            | Self::FuncAddr { .. }
+            | Self::GlobalDataAddr { .. }
+            | Self::PtrNull { .. }
+            | Self::OptionNone { .. } => {}
             Self::AddExact(a, b)
             | Self::SubExact(a, b)
             | Self::MulExact(a, b)
@@ -453,108 +459,12 @@ impl KirOp {
             | Self::CmpSlt(a, b)
             | Self::CmpSle(a, b)
             | Self::CmpSgt(a, b)
-            | Self::CmpSge(a, b) => vec![*a, *b],
-            Self::Gamma { cond, inputs, .. } => {
-                let mut operands = Vec::with_capacity(inputs.len() + 1);
-                operands.push(*cond);
-                operands.extend(inputs.iter().copied());
-                operands
-            }
-            Self::Theta { init_args, .. } => init_args.clone(),
-            Self::Call { args, .. } => args.clone(),
-            Self::FuncAddr { .. } => Vec::new(),
-            Self::CallIndirect { fn_ptr, args, .. } => {
-                let mut operands = Vec::with_capacity(args.len() + 1);
-                operands.push(*fn_ptr);
-                operands.extend(args.iter().copied());
-                operands
-            }
-            Self::TailCall { args, .. } => args.clone(),
-            Self::FieldPtr { base_ptr, .. } => vec![*base_ptr],
-            Self::TagPtr { base_ptr } => vec![*base_ptr],
-            Self::VariantFieldPtr { base_ptr, .. } => vec![*base_ptr],
-            Self::ExternCall { args, .. } => args.clone(),
-            Self::GlobalDataAddr { .. } | Self::PtrNull { .. } => Vec::new(),
-            Self::PtrIsNull(value) => vec![*value],
-            Self::BitNot(value) => vec![*value],
-            Self::PtrCast { ptr, .. } | Self::IntCast { val: ptr, .. } => vec![*ptr],
-            Self::AtomicLoad { state, ptr, .. } => vec![*state, *ptr],
-            Self::AtomicStore {
-                state, ptr, value, ..
-            } => vec![*state, *ptr, *value],
-            Self::AtomicRmw {
-                state, ptr, value, ..
-            } => vec![*state, *ptr, *value],
-            Self::AtomicCas {
-                state,
-                ptr,
-                expected,
-                desired,
-                ..
-            } => vec![*state, *ptr, *expected, *desired],
-            Self::AtomicFence { state, .. } => vec![*state],
-            Self::AtomicCasWeak {
-                state,
-                ptr,
-                expected,
-                desired,
-                ..
-            } => vec![*state, *ptr, *expected, *desired],
-            Self::CpuPause { state }
-            | Self::ThreadYield { state }
-            | Self::AtomicCompilerFence { state } => vec![*state],
-            Self::SimdSplat { val, .. } => vec![*val],
-            Self::SimdLoad { state, ptr, .. } => vec![*state, *ptr],
-            Self::SimdStore {
-                state, ptr, vec, ..
-            } => vec![*state, *ptr, *vec],
-            Self::SimdUnary { vec, .. } => vec![*vec],
-            Self::SimdBinary { lhs, rhs, .. } | Self::SimdCmp { lhs, rhs, .. } => {
-                vec![*lhs, *rhs]
-            }
-            Self::SimdFma { a, b, c } => vec![*a, *b, *c],
-            Self::SimdSelect {
-                mask,
-                on_true,
-                on_false,
-            } => vec![*mask, *on_true, *on_false],
-            Self::SimdExtract { vec, .. } => vec![*vec],
-            Self::SimdReplace { vec, val, .. } => vec![*vec, *val],
-            Self::SimdShuffle { lhs, rhs, .. } => vec![*lhs, *rhs],
-            Self::SimdBitmask { vec } => vec![*vec],
-            Self::SimdReduce { vec, .. } => vec![*vec],
-            Self::MemLoad { mem, ptr } => vec![*mem, *ptr],
-            Self::MemLoadUnaligned { mem, ptr } => vec![*mem, *ptr],
-            Self::MemStoreUnaligned { mem, ptr, value } => vec![*mem, *ptr, *value],
-            Self::MemStore { mem, ptr, value } => vec![*mem, *ptr, *value],
-            Self::MemCopy { mem, dst, src } => vec![*mem, *dst, *src],
-            Self::Consume(value) | Self::OpaqueBarrier(value) => vec![*value],
-            Self::ResultOk { ok_val, .. } => ok_val.iter().copied().collect(),
-            Self::ResultErr { err_val, .. } => vec![*err_val],
-            Self::ResultIsOk(value)
-            | Self::ResultUnwrapOk(value)
-            | Self::ResultUnwrapErr(value) => vec![*value],
-            Self::OptionSome { val, .. } => vec![*val],
-            Self::OptionNone { .. } => Vec::new(),
-            Self::OptionIsSome(value) | Self::OptionUnwrap(value) => vec![*value],
-            Self::AddChecked(a, b)
+            | Self::CmpSge(a, b)
+            | Self::AddChecked(a, b)
             | Self::SubChecked(a, b)
             | Self::MulChecked(a, b)
-            | Self::DivChecked(a, b) => vec![*a, *b],
-            Self::ElemPtr {
-                base_ptr, index, ..
-            } => vec![*base_ptr, *index],
-            Self::BoundsCheck { index, len } => vec![*index, *len],
-            Self::SliceBoundsCheck {
-                start,
-                end,
-                len,
-                state,
-                ..
-            } => vec![*start, *end, *len, *state],
-            Self::SliceMake { ptr, len, .. } => vec![*ptr, *len],
-            Self::SlicePtr(value) | Self::SliceLen(value) => vec![*value],
-            Self::FAdd(a, b)
+            | Self::DivChecked(a, b)
+            | Self::FAdd(a, b)
             | Self::FSub(a, b)
             | Self::FMul(a, b)
             | Self::FDiv(a, b)
@@ -563,9 +473,178 @@ impl KirOp {
             | Self::FCmpLt(a, b)
             | Self::FCmpLe(a, b)
             | Self::FCmpGt(a, b)
-            | Self::FCmpGe(a, b) => vec![*a, *b],
-            Self::FNeg(value) | Self::FloatToI32Sat(value) => vec![*value],
+            | Self::FCmpGe(a, b) => {
+                f(*a);
+                f(*b);
+            }
+            Self::Gamma { cond, inputs, .. } => {
+                f(*cond);
+                for &input in inputs {
+                    f(input);
+                }
+            }
+            Self::Theta { init_args, .. } => {
+                for &arg in init_args {
+                    f(arg);
+                }
+            }
+            Self::Call { args, .. }
+            | Self::TailCall { args, .. }
+            | Self::ExternCall { args, .. } => {
+                for &arg in args {
+                    f(arg);
+                }
+            }
+            Self::CallIndirect { fn_ptr, args, .. } => {
+                f(*fn_ptr);
+                for &arg in args {
+                    f(arg);
+                }
+            }
+            Self::FieldPtr { base_ptr, .. }
+            | Self::TagPtr { base_ptr }
+            | Self::VariantFieldPtr { base_ptr, .. } => f(*base_ptr),
+            Self::PtrIsNull(value)
+            | Self::BitNot(value)
+            | Self::Consume(value)
+            | Self::OpaqueBarrier(value)
+            | Self::ResultIsOk(value)
+            | Self::ResultUnwrapOk(value)
+            | Self::ResultUnwrapErr(value)
+            | Self::OptionIsSome(value)
+            | Self::OptionUnwrap(value)
+            | Self::SlicePtr(value)
+            | Self::SliceLen(value)
+            | Self::FNeg(value)
+            | Self::FloatToI32Sat(value) => f(*value),
+            Self::PtrCast { ptr, .. } | Self::IntCast { val: ptr, .. } => f(*ptr),
+            Self::AtomicLoad { state, ptr, .. } | Self::SimdLoad { state, ptr, .. } => {
+                f(*state);
+                f(*ptr);
+            }
+            Self::AtomicStore {
+                state, ptr, value, ..
+            }
+            | Self::AtomicRmw {
+                state, ptr, value, ..
+            } => {
+                f(*state);
+                f(*ptr);
+                f(*value);
+            }
+            Self::AtomicCas {
+                state,
+                ptr,
+                expected,
+                desired,
+                ..
+            }
+            | Self::AtomicCasWeak {
+                state,
+                ptr,
+                expected,
+                desired,
+                ..
+            } => {
+                f(*state);
+                f(*ptr);
+                f(*expected);
+                f(*desired);
+            }
+            Self::AtomicFence { state, .. }
+            | Self::CpuPause { state }
+            | Self::ThreadYield { state }
+            | Self::AtomicCompilerFence { state } => f(*state),
+            Self::SimdSplat { val, .. } => f(*val),
+            Self::SimdStore {
+                state, ptr, vec, ..
+            } => {
+                f(*state);
+                f(*ptr);
+                f(*vec);
+            }
+            Self::SimdUnary { vec, .. }
+            | Self::SimdExtract { vec, .. }
+            | Self::SimdBitmask { vec }
+            | Self::SimdReduce { vec, .. } => f(*vec),
+            Self::SimdBinary { lhs, rhs, .. }
+            | Self::SimdCmp { lhs, rhs, .. }
+            | Self::SimdShuffle { lhs, rhs, .. } => {
+                f(*lhs);
+                f(*rhs);
+            }
+            Self::SimdFma { a, b, c } => {
+                f(*a);
+                f(*b);
+                f(*c);
+            }
+            Self::SimdSelect {
+                mask,
+                on_true,
+                on_false,
+            } => {
+                f(*mask);
+                f(*on_true);
+                f(*on_false);
+            }
+            Self::SimdReplace { vec, val, .. } => {
+                f(*vec);
+                f(*val);
+            }
+            Self::MemLoad { mem, ptr } | Self::MemLoadUnaligned { mem, ptr } => {
+                f(*mem);
+                f(*ptr);
+            }
+            Self::MemStore { mem, ptr, value } | Self::MemStoreUnaligned { mem, ptr, value } => {
+                f(*mem);
+                f(*ptr);
+                f(*value);
+            }
+            Self::MemCopy { mem, dst, src } => {
+                f(*mem);
+                f(*dst);
+                f(*src);
+            }
+            Self::ResultOk { ok_val, .. } => {
+                if let Some(val) = ok_val {
+                    f(*val);
+                }
+            }
+            Self::ResultErr { err_val, .. } => f(*err_val),
+            Self::OptionSome { val, .. } => f(*val),
+            Self::ElemPtr {
+                base_ptr, index, ..
+            } => {
+                f(*base_ptr);
+                f(*index);
+            }
+            Self::BoundsCheck { index, len } => {
+                f(*index);
+                f(*len);
+            }
+            Self::SliceBoundsCheck {
+                start,
+                end,
+                len,
+                state,
+                ..
+            } => {
+                f(*start);
+                f(*end);
+                f(*len);
+                f(*state);
+            }
+            Self::SliceMake { ptr, len, .. } => {
+                f(*ptr);
+                f(*len);
+            }
         }
+    }
+
+    pub fn operands(&self) -> Vec<KirValId> {
+        let mut out = Vec::new();
+        self.for_each_operand(|val| out.push(val));
+        out
     }
 }
 
