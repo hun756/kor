@@ -1,0 +1,88 @@
+module std.fs.policy
+
+import std.fs.core {
+    DurabilityMode,
+    FsErr,
+    FsPureRealm
+}
+import std.policy.traits {
+    CAP_DETERMINISTIC,
+    CAP_LOCK_FREE,
+    PolicyPhase,
+    PolicyTraits
+}
+
+export meta const FS_DOMAIN_ID: u32        = 0x46535632 // "FSV2"
+export meta const CAP_FS_READ_ONLY: u64    = 4096
+export meta const CAP_FS_RATE_LIMITED: u64 = 8192
+export meta const CAP_FS_DIRECT_IO: u64    = 16384
+
+@layout(.c)
+export struct FsTunables {
+    export maxReadBytes: u64
+    export maxWriteBytes: u64
+    export maxBytesPerSec: u64
+    export maxIopsPerSec: u32
+    export minDurability: u8
+    export readOnlyEmergency: bool
+    export denyHiddenFiles: bool
+    export pad0: u8
+
+    realm FsPureRealm
+    export static pure func defaults(): FsTunables =>
+        FsTunables {
+            maxReadBytes: 64 * 1024 * 1024,
+            maxWriteBytes: 64 * 1024 * 1024,
+            maxBytesPerSec: 0,
+            maxIopsPerSec: 0,
+            minDurability: 0,
+            readOnlyEmergency: false,
+            denyHiddenFiles: false,
+            pad0: 0
+        }
+}
+
+// Deterministic 0-heap token-bucket IOPS and bandwidth limiter (`FsPureRealm`).
+export struct IoRateLimiter {
+    export meta const TRAITS: PolicyTraits = PolicyTraits {
+        phase: PolicyPhase.Rate,
+        domainId: FS_DOMAIN_ID,
+        provides: CAP_FS_RATE_LIMITED | CAP_DETERMINISTIC | CAP_LOCK_FREE,
+        requires: 0,
+        conflicts: 0
+    }
+
+    private lastNs: u64
+    private byteTokens: u64
+    private iopTokens: u64
+
+    realm FsPureRealm
+    export static pure func new(startNs: u64): IoRateLimiter =>
+        IoRateLimiter { lastNs: startNs, byteTokens: 0, iopTokens: 0 }
+
+    realm FsPureRealm
+    export static pure func primed(startNs: u64, byteBurst: u64, iopBurst: u64): IoRateLimiter =>
+        IoRateLimiter { lastNs: startNs, byteTokens: byteBurst, iopTokens: iopBurst }
+
+    realm FsPureRealm
+    export inout func admit(nowNs: u64, bytes: u64, in tun: FsTunables): void ! FsErr {
+        const dtNs = if nowNs > this.lastNs { nowNs - this.lastNs } else { 0 }
+        this.lastNs = nowNs
+
+        if tun.maxBytesPerSec > 0 {
+            const refill = (dtNs * tun.maxBytesPerSec) / 1000000000
+            let nextB = this.byteTokens +| refill
+            if nextB > tun.maxBytesPerSec { nextB = tun.maxBytesPerSec }
+            if bytes > nextB { throw FsErr.QuotaExceeded }
+            this.byteTokens = nextB - bytes
+        }
+        if tun.maxIopsPerSec > 0 {
+            const capIops = tun.maxIopsPerSec.toU64()
+            const refillI = (dtNs * capIops) / 1000000000
+            let nextI = this.iopTokens +| refillI
+            if nextI > capIops { nextI = capIops }
+            if nextI < 1 { throw FsErr.QuotaExceeded }
+            this.iopTokens = nextI - 1
+        }
+    }
+}
