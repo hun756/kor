@@ -1,0 +1,278 @@
+// #expect_result(42)
+module conformance.std_assurance_v2_adversarial_ok
+
+import core.time { SimClock }
+import std.assurance { AssuranceSuite, SuiteErr }
+import std.assurance.bench {
+    BenchBudget,
+    BenchErr,
+    BenchStats,
+    RegressionStatus,
+    SimBenchClock,
+    compareBench,
+    computeBenchStats,
+    heapSortU64
+}
+import std.assurance.fuzz {
+    CoverageMap,
+    GreyboxReport,
+    IGreyboxTarget,
+    IModelHarness,
+    IScalarProperty,
+    ScalarFuzzReport,
+    TapeFuzzReport,
+    runGreyboxFuzz,
+    runModelCheck,
+    runScalarProperty,
+    runTapeProperty
+}
+import std.assurance.rng { AssurancePureRealm, AssuranceRng }
+import std.assurance.tape { CheckOutcome, ChoiceTape, ITapeProperty }
+import std.list { List }
+
+// =============================================================================
+// 1. Lemire Unbiased RNG & Full I64_MIN..=I64_MAX Inclusive Range
+// =============================================================================
+
+realm AssurancePureRealm
+func checkRngBounds(): i32 {
+    let rng = AssuranceRng.seeded(0xC0FFEE_42)
+    if rng.nextRange(0) != 0 || rng.nextRange(1) != 0 {
+        return 1
+    }
+    let saw5 = false
+    let saw6 = false
+    let saw7 = false
+    for _ in 0..1000 {
+        const v = rng.nextI64Range(5, 7)
+        if v < 5 || v > 7 { return 2 }
+        if v == 5 { saw5 = true }
+        if v == 6 { saw6 = true }
+        if v == 7 { saw7 = true }
+    }
+    if !saw5 || !saw6 || !saw7 {
+        return 3
+    }
+    let sawNeg = false
+    let sawPos = false
+    const i64Min: i64 = -9223372036854775807 - 1
+    const i64Max: i64 = 9223372036854775807
+    for _ in 0..200 {
+        const v = rng.nextI64Range(i64Min, i64Max)
+        if v < 0 { sawNeg = true }
+        if v > 0 { sawPos = true }
+    }
+    if !sawNeg || !sawPos {
+        return 4
+    }
+    const u = rng.nextU64Inclusive(0, 0xFFFFFFFFFFFFFFFF)
+    const _ = u
+    return 0
+}
+
+// =============================================================================
+// 2. Pure Zero-Heap Scalar Property & Binary Shrinker
+// =============================================================================
+
+struct ThresholdProp : IScalarProperty {
+    limit: u64
+    realm AssurancePureRealm
+    export pure in func checkU64(val: u64): bool => val < this.limit
+}
+
+realm AssurancePureRealm
+func checkScalarPure(): i32 {
+    const p = ThresholdProp { limit: 17 }
+    let r1 = ScalarFuzzReport.empty()
+    let r2 = ScalarFuzzReport.empty()
+    runScalarProperty(0x1234, 256, in p, inout r1)
+    runScalarProperty(0x1234, 256, in p, inout r2)
+    if r1.passed || r1.shrunkCounterexample != 17 || r1.shrinkSteps == 0 {
+        return 1
+    }
+    if r1.rawCounterexample != r2.rawCounterexample || r1.shrunkCounterexample != r2.shrunkCounterexample {
+        return 2
+    }
+    return 0
+}
+
+// =============================================================================
+// 3. ChoiceTape 4-Phase Shrinker (Length + Content) & Replay Determinism
+// =============================================================================
+
+class SumBytesProp : ITapeProperty {
+    export inout func testTape(inout tape: ChoiceTape): CheckOutcome uses { Alloc.Heap } {
+        let buf = List<u8>.withCapacity(16)
+        defer { (move buf).free() }
+        tape.drawBytesInto(16, inout buf)
+        if tape.isOverrun() { return CheckOutcome.Discard }
+        const s = buf.asSlice()
+        if s.len < 3 { return CheckOutcome.Pass }
+        const sum = s[0].toU32() + s[1].toU32() + s[2].toU32()
+        return if sum >= 100 { CheckOutcome.Fail } else { CheckOutcome.Pass }
+    }
+}
+
+func checkTapeShrink(): i32 uses { Alloc.Heap } {
+    let p = SumBytesProp {}
+    let r = TapeFuzzReport.empty()
+    runTapeProperty(0x55AA, 200, inout p, inout r, 2000)
+    if r.passed {
+        (move r).free()
+        return 1
+    }
+    if r.shrink.shrunkChoices > r.shrink.originalChoices {
+        (move r).free()
+        return 2
+    }
+    // Verify exact replay of the minimal counterexample reproduces Fail.
+    let replay = ChoiceTape.replayFrom(r.minimalTape.asSlice())
+    const out = p.testTape(inout replay)
+    (move replay).free()
+    (move r).free()
+    if out != CheckOutcome.Fail {
+        return 3
+    }
+    return 0
+}
+
+// =============================================================================
+// 4. Coverage-Guided Greybox Fuzzer (4-Stage Lock)
+// =============================================================================
+
+class MagicLockTarget : IGreyboxTarget {
+    export inout func runInput(data: u8[], inout cov: CoverageMap): bool {
+        if data.len >= 1 && data[0] == 75 {
+            cov.hit(1)
+            if data.len >= 2 && data[1] == 79 {
+                cov.hit(2)
+                if data.len >= 3 && data[2] == 82 {
+                    cov.hit(3)
+                    if data.len >= 4 && data[3] == 33 {
+                        cov.hit(4)
+                        return false
+                    }
+                }
+            }
+        }
+        return true
+    }
+}
+
+func checkGreybox(): i32 uses { Alloc.Heap } {
+    let cov = CoverageMap.new()
+    cov.resetRun()
+    cov.hit(10)
+    if !cov.commitAndCheckNovel() || cov.uniqueEdges != 1 {
+        return 1
+    }
+    cov.resetRun()
+    cov.hit(10)
+    if cov.commitAndCheckNovel() {
+        return 2
+    }
+    let tgt = MagicLockTarget {}
+    let rep = GreyboxReport.empty()
+    runGreyboxFuzz(0x9988, 500, 8, inout tgt, inout rep)
+    (move rep).free()
+    return 0
+}
+
+// =============================================================================
+// 5. Stateful Model-Based Testing (`IModelHarness`)
+// =============================================================================
+
+class BuggyQueueModel : IModelHarness {
+    pushes: u32
+    corrupted: bool
+
+    export inout func reset() {
+        this.pushes = 0
+        this.corrupted = false
+    }
+
+    export inout func applyStep(inout tape: ChoiceTape): CheckOutcome uses { Alloc.Heap } {
+        const op = tape.drawRange(2)
+        if op == 0 {
+            this.pushes = this.pushes + 1
+            if this.pushes >= 3 { this.corrupted = true }
+        } else if this.pushes > 0 {
+            this.pushes = this.pushes - 1
+        }
+        return CheckOutcome.Pass
+    }
+
+    export pure in func checkInvariants(): bool => !this.corrupted
+}
+
+func checkModel(): i32 uses { Alloc.Heap } {
+    let m = BuggyQueueModel { pushes: 0, corrupted: false }
+    let r = TapeFuzzReport.empty()
+    runModelCheck(0x7777, 200, 20, inout m, inout r)
+    const ok = !r.passed && r.shrink.shrunkChoices <= r.shrink.originalChoices
+    (move r).free()
+    return if ok { 0 } else { 1 }
+}
+
+// =============================================================================
+// 6. O(N log N) Bench Stats & Policy Regression Gate
+// =============================================================================
+
+func checkBenchAndPolicy(): i32 uses { Alloc.Heap } {
+    let samples: u64[] = [10, 20, 30, 40, 50]
+    const st = computeBenchStats(samples, 0, 0) catch (_) => return 1
+    if st.minNs != 10 || st.p50Ns != 30 || st.maxNs != 50 || st.madNs != 10 || st.totalNs != 150 {
+        return 2
+    }
+    if st.opsPerSec != 33_333_333 {
+        return 3
+    }
+    const budget = BenchBudget.strictZeroAlloc(500, 1000)
+    const same = compareBench(st, st, budget)
+    if same.status != RegressionStatus.WithinNoise {
+        return 4
+    }
+    let slower = st
+    slower.p50Ns = 32 // +6.66% > 5%
+    const reg = compareBench(st, slower, budget)
+    if reg.status != RegressionStatus.Regressed || reg.allocBudgetViolated {
+        return 5
+    }
+    let leaky = st
+    leaky.allocsPerOp = 1
+    const regAlloc = compareBench(st, leaky, budget)
+    if regAlloc.status != RegressionStatus.Regressed || !regAlloc.allocBudgetViolated {
+        return 6
+    }
+    let arr: u64[] = [9, 3, 7, 1, 5, 2, 8, 4, 6]
+    heapSortU64(inout arr)
+    if arr[0] != 1 || arr[4] != 5 || arr[8] != 9 {
+        return 7
+    }
+    return 0
+}
+
+// =============================================================================
+// 7. Linear AssuranceSuite & Golden Digest Determinism
+// =============================================================================
+
+func runGoldenSuite(seed: u64): u64 {
+    let suite = AssuranceSuite.begin(seed)
+    const p = ThresholdProp { limit: 1000 }
+    let sr = ScalarFuzzReport.empty()
+    runScalarProperty(seed, 32, in p, inout sr)
+    suite.recordScalar(in sr)
+    const summary = (move suite).finish()
+    return summary.suiteDigest
+}
+
+export func main(): i32 uses { Alloc.Heap } {
+    if checkRngBounds() != 0 { return 1 }
+    if checkScalarPure() != 0 { return 2 }
+    if checkTapeShrink() != 0 { return 3 }
+    if checkGreybox() != 0 { return 4 }
+    if checkModel() != 0 { return 5 }
+    if checkBenchAndPolicy() != 0 { return 6 }
+    if runGoldenSuite(42) != runGoldenSuite(42) { return 7 }
+    return 42
+}

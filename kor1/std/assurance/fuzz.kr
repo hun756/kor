@@ -1,0 +1,466 @@
+module std.assurance.fuzz
+
+import std.assurance.rng { AssurancePureRealm, AssuranceRng }
+import std.assurance.tape {
+    CheckOutcome,
+    ChoiceTape,
+    ITapeProperty,
+    TapeShrinkReport,
+    shrinkChoiceTape
+}
+import std.list { List }
+import std.sim.types { mixDigest }
+
+// =============================================================================
+// 1. Zero-Heap, Zero-`dyn`, `E0276` Scalar Property Runner (`AssurancePureRealm`)
+// =============================================================================
+
+export interface IScalarProperty {
+    export in func checkU64(val: u64): bool
+}
+
+@layout(.c)
+export struct ScalarFuzzReport {
+    export passed: bool
+    export iterations: u32
+    export seed: u64
+    export failIter: u32
+    export rawCounterexample: u64
+    export shrunkCounterexample: u64
+    export shrinkSteps: u32
+
+    realm AssurancePureRealm
+    export static pure func empty(): ScalarFuzzReport =>
+        ScalarFuzzReport {
+            passed: false,
+            iterations: 0,
+            seed: 0,
+            failIter: 0,
+            rawCounterexample: 0,
+            shrunkCounterexample: 0,
+            shrinkSteps: 0
+        }
+}
+
+// Pure scalar runner: zero heap allocation, zero vtable dispatch.
+// Writes into `out` (zero-copy, avoids sret overhead on generic returns).
+export func runScalarProperty<P: IScalarProperty.{checkU64}>(
+    seed: u64,
+    iterations: u32,
+    in prop: P,
+    inout out: ScalarFuzzReport
+) uses prop.checkU64 {
+    let rng = AssuranceRng.seeded(seed)
+    for i in 0..iterations {
+        const v = rng.nextEdgeBiasedU64()
+        if !prop.checkU64(v) {
+            let steps: u32 = 0
+            let hi = v
+            if !prop.checkU64(0) {
+                hi = 0
+                steps = 1
+            } else {
+                let lo: u64 = 0
+                while lo + 1 < hi {
+                    const mid = lo + ((hi - lo) >> 1.toU64())
+                    if !prop.checkU64(mid) {
+                        hi = mid
+                        steps += 1
+                    } else {
+                        lo = mid
+                    }
+                }
+            }
+            out.passed = false
+            out.iterations = i + 1
+            out.seed = seed
+            out.failIter = i
+            out.rawCounterexample = v
+            out.shrunkCounterexample = hi
+            out.shrinkSteps = steps
+            return
+        }
+    }
+    out.passed = true
+    out.iterations = iterations
+    out.seed = seed
+    out.failIter = 0
+    out.rawCounterexample = 0
+    out.shrunkCounterexample = 0
+    out.shrinkSteps = 0
+}
+
+// =============================================================================
+// 2. Universal `ChoiceTape` Property Runner (4-Phase Structural Shrinking)
+// =============================================================================
+
+export class TapeFuzzReport {
+    export passed: bool
+    export iterations: u32
+    export discarded: u32
+    export seed: u64
+    export failIter: u32
+    export shrink: TapeShrinkReport
+    export minimalTape: List<u64>
+
+    export static func empty(): TapeFuzzReport uses { Alloc.Heap } =>
+        TapeFuzzReport {
+            passed: false,
+            iterations: 0,
+            discarded: 0,
+            seed: 0,
+            failIter: 0,
+            shrink: TapeShrinkReport.zero(),
+            minimalTape: List<u64>.new()
+        }
+
+    export move func free() uses { Alloc.Heap } {
+        (move this.minimalTape).free()
+        consume(move this)
+    }
+
+    destroy uses { Alloc.Heap } {
+        (move this.minimalTape).free()
+    }
+}
+
+export func runTapeProperty<P: ITapeProperty.{testTape}>(
+    seed: u64,
+    iterations: u32,
+    inout prop: P,
+    inout out: TapeFuzzReport,
+    maxShrinkTrials: u32 = 2000
+) uses { Alloc.Heap, prop.testTape } {
+    out.minimalTape.clear()
+    let discarded: u32 = 0
+    for i in 0..iterations {
+        const iterSeed = mixDigest(seed, i.toU64() +% 1)
+        let tape = ChoiceTape.recordingFrom(iterSeed)
+        const outcome = prop.testTape(inout tape)
+        if outcome == CheckOutcome.Discard || tape.isOverrun() {
+            discarded += 1
+            (move tape).free()
+            continue
+        }
+        if outcome == CheckOutcome.Fail {
+            const used = tape.consumed()
+            const rawSlice = tape.asSlice()
+            for k in 0..used { out.minimalTape.push(rawSlice[k]) }
+            (move tape).free()
+
+            shrinkChoiceTape(inout out.minimalTape, inout prop, inout out.shrink, maxShrinkTrials)
+            out.passed = false
+            out.iterations = i + 1
+            out.discarded = discarded
+            out.seed = seed
+            out.failIter = i
+            return
+        }
+        (move tape).free()
+    }
+    out.passed = true
+    out.iterations = iterations
+    out.discarded = discarded
+    out.seed = seed
+    out.failIter = 0
+    out.shrink = TapeShrinkReport.zero()
+}
+
+// =============================================================================
+// 3. Deterministic Coverage-Guided Greybox Fuzzer (`CoverageMap<4096>`)
+// =============================================================================
+
+export meta const COV_MAP_SIZE: usize = 4096
+
+@inline(.always)
+realm AssurancePureRealm
+pure func hitBucket(cnt: u8): u8 {
+    if cnt == 0   { return 0 }
+    if cnt == 1   { return 1 }
+    if cnt == 2   { return 2 }
+    if cnt == 3   { return 4 }
+    if cnt <= 7   { return 8 }
+    if cnt <= 15  { return 16 }
+    if cnt <= 31  { return 32 }
+    if cnt <= 127 { return 64 }
+    return 128
+}
+
+@inline(.always)
+realm AssurancePureRealm
+pure func interestingByte(idx: usize): u8 {
+    switch idx & 7 {
+        0 => return 0x00
+        1 => return 0x01
+        2 => return 0x7F
+        3 => return 0x80
+        4 => return 0xFF
+        5 => return 0x0A
+        6 => return 0x20
+        _ => return 0x5C
+    }
+}
+
+export struct CoverageMap {
+    private curHits: u8[4096]
+    private virginMask: u8[4096]
+    private prevLoc: u32
+    export uniqueEdges: u32
+
+    realm AssurancePureRealm
+    export static pure func new(): CoverageMap =>
+        CoverageMap {
+            curHits: [0; 4096],
+            virginMask: [0; 4096],
+            prevLoc: 0,
+            uniqueEdges: 0
+        }
+
+    realm AssurancePureRealm
+    export inout func resetRun() {
+        for i in 0..COV_MAP_SIZE {
+            this.curHits[i] = 0
+        }
+        this.prevLoc = 0
+    }
+
+    @inline(.always)
+    realm AssurancePureRealm
+    export inout func hit(locId: u32) {
+        const edge = ((this.prevLoc ^ locId) & 4095).toUsize()
+        if this.curHits[edge] < 255 {
+            this.curHits[edge] = this.curHits[edge] + 1
+        }
+        this.prevLoc = locId >> 1.toU32()
+    }
+
+    realm AssurancePureRealm
+    export inout func commitAndCheckNovel(): bool {
+        let novel = false
+        for i in 0..COV_MAP_SIZE {
+            const h = this.curHits[i]
+            if h == 0 { continue }
+            const bucket = hitBucket(h)
+            if (this.virginMask[i] & bucket) == 0 {
+                if this.virginMask[i] == 0 {
+                    this.uniqueEdges = this.uniqueEdges + 1
+                }
+                this.virginMask[i] = this.virginMask[i] | bucket
+                novel = true
+            }
+        }
+        return novel
+    }
+}
+
+export interface IGreyboxTarget {
+    export inout func runInput(data: u8[], inout cov: CoverageMap): bool
+}
+
+export func mutateBytesHavoc(
+    inout buf: List<u8>,
+    maxLen: usize,
+    inout rng: AssuranceRng
+) uses { Alloc.Heap } {
+    const ops = rng.nextRange(4) + 1
+    for _ in 0..ops {
+        const kind = rng.nextRange(5)
+        if kind == 0 && buf.len() > 0 {
+            const idx = rng.nextRange(buf.len().toU64()).toUsize()
+            const bit: u8 = (1 as u8) << rng.nextRange(8).toU8()
+            const cur = buf.asSlice()[idx]
+            const _ = buf.set(idx, cur ^ bit)
+        } else if kind == 1 && buf.len() > 0 {
+            const idx = rng.nextRange(buf.len().toU64()).toUsize()
+            const val = interestingByte(rng.nextRange(8).toUsize())
+            const _ = buf.set(idx, val)
+        } else if kind == 2 && buf.len() < maxLen {
+            buf.push(rng.nextU64().toU8())
+        } else if kind == 3 && buf.len() > 1 {
+            const _ = buf.pop()
+        } else if buf.len() >= 2 {
+            const a = rng.nextRange(buf.len().toU64()).toUsize()
+            const b = rng.nextRange(buf.len().toU64()).toUsize()
+            const va = buf.asSlice()[a]
+            const vb = buf.asSlice()[b]
+            const _ = buf.set(a, vb)
+            const _ = buf.set(b, va)
+        }
+    }
+}
+
+export class GreyboxReport {
+    export passed: bool
+    export executions: u32
+    export corpusSize: usize
+    export uniqueEdges: u32
+    export crashInput: List<u8>
+
+    export static func empty(): GreyboxReport uses { Alloc.Heap } =>
+        GreyboxReport {
+            passed: false,
+            executions: 0,
+            corpusSize: 0,
+            uniqueEdges: 0,
+            crashInput: List<u8>.new()
+        }
+
+    export move func free() uses { Alloc.Heap } {
+        (move this.crashInput).free()
+        consume(move this)
+    }
+
+    destroy uses { Alloc.Heap } {
+        (move this.crashInput).free()
+    }
+}
+
+export func runGreyboxFuzz<T: IGreyboxTarget.{runInput}>(
+    seed: u64,
+    maxExecs: u32,
+    maxInputLen: usize,
+    inout target: T,
+    inout out: GreyboxReport
+) uses { Alloc.Heap, target.runInput } {
+    out.crashInput.clear()
+    let rng = AssuranceRng.seeded(seed)
+    let cov = CoverageMap.new()
+    let corpusData = List<u8>.withCapacity(maxInputLen * 8)
+    defer { (move corpusData).free() }
+    let corpusOffs = List<usize>.withCapacity(64)
+    defer { (move corpusOffs).free() }
+    let corpusLens = List<usize>.withCapacity(64)
+    defer { (move corpusLens).free() }
+
+    // Seed with empty input.
+    corpusOffs.push(0)
+    corpusLens.push(0)
+
+    let work = List<u8>.withCapacity(maxInputLen)
+    defer { (move work).free() }
+    for exec in 0..maxExecs {
+        const count = corpusOffs.len()
+        const parentIdx = rng.nextRange(count.toU64()).toUsize()
+        const pOff = corpusOffs.asSlice()[parentIdx]
+        const pLen = corpusLens.asSlice()[parentIdx]
+        work.clear()
+        for i in 0..pLen {
+            work.push(corpusData.asSlice()[pOff + i])
+        }
+        if count > 1 && rng.nextChance(1, 4) {
+            const otherIdx = rng.nextRange(count.toU64()).toUsize()
+            const oOff = corpusOffs.asSlice()[otherIdx]
+            const oLen = corpusLens.asSlice()[otherIdx]
+            const half = oLen >> 1.toUsize()
+            for k in half..oLen {
+                if work.len() < maxInputLen {
+                    work.push(corpusData.asSlice()[oOff + k])
+                }
+            }
+        }
+        mutateBytesHavoc(inout work, maxInputLen, inout rng)
+
+        cov.resetRun()
+        const ok = target.runInput(work.asSlice(), inout cov)
+        if !ok {
+            const ws = work.asSlice()
+            for j in 0..ws.len { out.crashInput.push(ws[j]) }
+            out.passed = false
+            out.executions = exec + 1
+            out.corpusSize = corpusOffs.len()
+            out.uniqueEdges = cov.uniqueEdges
+            return
+        }
+        if cov.commitAndCheckNovel() && corpusOffs.len() < 256 {
+            const off = corpusData.len()
+            const ws = work.asSlice()
+            for j in 0..ws.len {
+                corpusData.push(ws[j])
+            }
+            corpusOffs.push(off)
+            corpusLens.push(ws.len)
+        }
+    }
+    out.passed = true
+    out.executions = maxExecs
+    out.corpusSize = corpusOffs.len()
+    out.uniqueEdges = cov.uniqueEdges
+}
+
+// =============================================================================
+// 4. Stateful Model-Based / Differential Tester (`IModelHarness`)
+// =============================================================================
+
+export interface IModelHarness {
+    export inout func reset()
+    export inout func applyStep(inout tape: ChoiceTape): CheckOutcome
+    export in    func checkInvariants(): bool
+}
+
+export func runModelCheck<M: IModelHarness.{reset, applyStep, checkInvariants}>(
+    seed: u64,
+    trials: u32,
+    maxStepsPerTrial: u32,
+    inout model: M,
+    inout out: TapeFuzzReport
+) uses { Alloc.Heap, model.reset, model.applyStep, model.checkInvariants } {
+    out.minimalTape.clear()
+    let discarded: u32 = 0
+    for i in 0..trials {
+        const iterSeed = mixDigest(seed, i.toU64() +% 1)
+        let tape = ChoiceTape.recordingFrom(iterSeed)
+        model.reset()
+        const stepCount = tape.drawRange(maxStepsPerTrial.toU64() + 1).toU32()
+        let failed = false
+        let wasDiscarded = false
+        for _ in 0..stepCount {
+            if tape.isOverrun() {
+                wasDiscarded = true
+                break
+            }
+            const r = model.applyStep(inout tape)
+            if r == CheckOutcome.Fail {
+                failed = true
+                break
+            }
+            if r == CheckOutcome.Discard {
+                wasDiscarded = true
+                break
+            }
+            if !model.checkInvariants() {
+                failed = true
+                break
+            }
+        }
+        if wasDiscarded {
+            discarded += 1
+            (move tape).free()
+            continue
+        }
+        if failed {
+            const used = tape.consumed()
+            const rawSlice = tape.asSlice()
+            for k in 0..used { out.minimalTape.push(rawSlice[k]) }
+            (move tape).free()
+            out.passed = false
+            out.iterations = i + 1
+            out.discarded = discarded
+            out.seed = seed
+            out.failIter = i
+            out.shrink = TapeShrinkReport {
+                originalChoices: used,
+                shrunkChoices: used,
+                shrinkSteps: 0,
+                shrinkTrials: 0
+            }
+            return
+        }
+        (move tape).free()
+    }
+    out.passed = true
+    out.iterations = trials
+    out.discarded = discarded
+    out.seed = seed
+    out.failIter = 0
+    out.shrink = TapeShrinkReport.zero()
+}
