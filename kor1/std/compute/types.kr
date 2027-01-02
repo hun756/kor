@@ -1,0 +1,296 @@
+module std.compute.types
+
+// =============================================================================
+// 1. Fail-Closed Compute Realms (RFC-0017) & Error Algebra
+//    Kernel and executor bodies may never call Alloc.Heap, Fs, Net, Clock,
+//    Rand, Suspend, Blocking or Foreign -> CPU fallback, WebGPU, Vulkan,
+//    Metal and CUDA stay 100% portable.
+// =============================================================================
+
+export realm ComputePureRealm = allow {}
+export realm ComputeRealm = allow { Atomic }
+
+export enum ComputeErr: u8 {
+    Overflow = 1,
+    ZeroDim = 2,
+    OutOfBounds = 3,
+    InvalidWorkgroup = 4,
+    AlignmentError = 5,
+    SharedMemExceeded = 6,
+    PushConstTooLarge = 7,
+    AliasingHazard = 8,
+    ResourceLimit = 9,
+    InvalidPhaseCount = 10
+}
+
+export meta const U32_MAX_U64: u64 = 0xFFFFFFFF
+export meta const PUSH_CONST_MAX: usize = 128
+export meta const STORAGE_ALIGN_MIN: u64 = 256
+export meta const STD140_ALIGN: usize = 16
+
+// =============================================================================
+// 2. Portable Hardware Limits (`DeviceLimits`)
+// =============================================================================
+
+@layout(.c)
+export struct DeviceLimits {
+    export maxWorkgroupSizeX: u32
+    export maxWorkgroupSizeY: u32
+    export maxWorkgroupSizeZ: u32
+    export maxWorkgroupInvocations: u32
+    export maxGridDim: u32
+    export maxSharedBytes: u32
+    export storageOffsetAlign: u32
+    export subgroupSize: u32
+
+    realm ComputePureRealm
+    export static pure func webgpuBase(): DeviceLimits =>
+    DeviceLimits {
+        maxWorkgroupSizeX: 256,
+        maxWorkgroupSizeY: 256,
+        maxWorkgroupSizeZ: 64,
+        maxWorkgroupInvocations: 256,
+        maxGridDim: 65535,
+        maxSharedBytes: 16384,
+        storageOffsetAlign: 256,
+        subgroupSize: 32
+    }
+
+    realm ComputePureRealm
+    export static pure func desktopGpu(): DeviceLimits =>
+    DeviceLimits {
+        maxWorkgroupSizeX: 1024,
+        maxWorkgroupSizeY: 1024,
+        maxWorkgroupSizeZ: 64,
+        maxWorkgroupInvocations: 1024,
+        maxGridDim: 65535,
+        maxSharedBytes: 32768,
+        storageOffsetAlign: 256,
+        subgroupSize: 32
+    }
+}
+
+// =============================================================================
+// 3. 3D Extents, 12-Byte GPU `DispatchIndirectArgs` & `ValidatedGrid`
+// =============================================================================
+
+@layout(.c)
+export struct Dim3 {
+    export x: u32
+    export y: u32
+    export z: u32
+
+    @inline(.always) export static pure func of(x: u32, y: u32, z: u32): Dim3 =>
+    Dim3 { x: x, y: y, z: z }
+
+    @inline(.always) export static pure func d1(x: u32): Dim3 =>
+    Dim3 { x: x, y: 1, z: 1 }
+
+    @inline(.always) export static pure func d2(x: u32, y: u32): Dim3 =>
+    Dim3 { x: x, y: y, z: 1 }
+
+    @inline(.always) export static pure func coord(x: u32, y: u32, z: u32): Dim3 =>
+    Dim3 { x: x, y: y, z: z }
+
+    @inline(.always) export static pure func zero(): Dim3 =>
+    Dim3 { x: 0, y: 0, z: 0 }
+
+    @inline(.always)
+    export pure in func hasZero(): bool =>
+    this.x == 0 || this.y == 0 || this.z == 0
+
+    @inline(.always)
+    export pure in func volume(): u64? {
+        if this.hasZero() {
+            return null
+        }
+        const xyOpt = this.x.toU64() *? this.y.toU64()
+        if xyOpt == null {
+            return null
+        }
+        const xy = xyOpt ?? 0
+        return xy *? this.z.toU64()
+    }
+}
+
+export pure func (in a: Dim3) == (in b: Dim3): bool =>
+a.x == b.x && a.y == b.y && a.z == b.z
+
+export pure func (in a: Dim3) != (in b: Dim3): bool =>
+!(a == b)
+
+// Vulkan / WebGPU / DX12 / Metal bit-compatible 12-byte indirect arg block.
+@layout(.c)
+export struct DispatchIndirectArgs {
+    export groupsX: u32
+    export groupsY: u32
+    export groupsZ: u32
+
+    @inline(.always)
+    export static pure func of(groups: Dim3): DispatchIndirectArgs =>
+    DispatchIndirectArgs {
+        groupsX: groups.x,
+        groupsY: groups.y,
+        groupsZ: groups.z
+    }
+
+    @inline(.always)
+    export pure in func asDim3(): Dim3 =>
+    Dim3 { x: this.groupsX, y: this.groupsY, z: this.groupsZ }
+}
+
+// Opaque, pre-validated grid contract. Every limit, workgroup ceiling,
+// 32-bit globalId overflow guard and total thread count is proven at
+// construction time -> zero validation in the hot executor loop.
+export struct ValidatedGrid {
+    private gridVal: Dim3
+    private blockVal: Dim3
+    private groupThreadsVal: u32
+    private totalBlocksVal: u64
+    private totalThreadsVal: u64
+    private subgroupSizeVal: u32
+
+    realm ComputePureRealm
+    export static pure func checked(
+        grid: Dim3,
+        block: Dim3,
+        limits: DeviceLimits = DeviceLimits.desktopGpu()
+    ): ValidatedGrid ! ComputeErr {
+        if grid.hasZero() || block.hasZero() {
+            throw ComputeErr.ZeroDim
+        }
+        if block.x > limits.maxWorkgroupSizeX
+        || block.y > limits.maxWorkgroupSizeY
+        || block.z > limits.maxWorkgroupSizeZ {
+            throw ComputeErr.InvalidWorkgroup
+        }
+        if grid.x > limits.maxGridDim || grid.y > limits.maxGridDim || grid.z > limits.maxGridDim {
+            throw ComputeErr.InvalidWorkgroup
+        }
+
+        const localsOpt = block.volume()
+        if localsOpt == null {
+            throw ComputeErr.Overflow
+        }
+        const locals = localsOpt ?? 0
+        if locals > limits.maxWorkgroupInvocations.toU64() {
+            throw ComputeErr.InvalidWorkgroup
+        }
+
+        const blocksOpt = grid.volume()
+        if blocksOpt == null {
+            throw ComputeErr.Overflow
+        }
+        const blocks = blocksOpt ?? 0
+
+        const totalOpt = blocks *? locals
+        if totalOpt == null {
+            throw ComputeErr.Overflow
+        }
+        const total = totalOpt ?? 0
+
+        // Proof that every globalId coordinate fits in u32.
+        if grid.x.toU64() * block.x.toU64() > U32_MAX_U64 + 1
+        || grid.y.toU64() * block.y.toU64() > U32_MAX_U64 + 1
+        || grid.z.toU64() * block.z.toU64() > U32_MAX_U64 + 1 {
+            throw ComputeErr.Overflow
+        }
+
+        const sg = if limits.subgroupSize == 0 { 32 } else { limits.subgroupSize }
+        return ValidatedGrid {
+            gridVal: grid,
+            blockVal: block,
+            groupThreadsVal: locals.toU32(),
+            totalBlocksVal: blocks,
+            totalThreadsVal: total,
+            subgroupSizeVal: sg
+        }
+    }
+
+    @inline(.always) export pure in func grid(): Dim3 => this.gridVal
+    @inline(.always) export pure in func block(): Dim3 => this.blockVal
+    @inline(.always) export pure in func groupThreads(): u32 => this.groupThreadsVal
+    @inline(.always) export pure in func totalBlocks(): u64 => this.totalBlocksVal
+    @inline(.always) export pure in func totalThreads(): u64 => this.totalThreadsVal
+    @inline(.always) export pure in func subgroupSize(): u32 => this.subgroupSizeVal
+}
+
+// 1D / 2D / 3D ceil-div grid builders.
+realm ComputePureRealm
+export pure func gridFor1D(
+    count: u32,
+    blockX: u32 = 64,
+    limits: DeviceLimits = DeviceLimits.desktopGpu()
+): ValidatedGrid ! ComputeErr {
+    if count == 0 || blockX == 0 {
+        throw ComputeErr.ZeroDim
+    }
+    const gx = (count.toU64() + blockX.toU64() - 1) / blockX.toU64()
+    if gx > U32_MAX_U64 {
+        throw ComputeErr.Overflow
+    }
+    return try ValidatedGrid.checked(Dim3.d1(gx.toU32()), Dim3.d1(blockX), limits)
+}
+
+realm ComputePureRealm
+export pure func gridFor2D(
+    width: u32,
+    height: u32,
+    blockX: u32 = 8,
+    blockY: u32 = 8,
+    limits: DeviceLimits = DeviceLimits.desktopGpu()
+): ValidatedGrid ! ComputeErr {
+    if width == 0 || height == 0 || blockX == 0 || blockY == 0 {
+        throw ComputeErr.ZeroDim
+    }
+    const gx = (width.toU64() + blockX.toU64() - 1) / blockX.toU64()
+    const gy = (height.toU64() + blockY.toU64() - 1) / blockY.toU64()
+    if gx > U32_MAX_U64 || gy > U32_MAX_U64 {
+        throw ComputeErr.Overflow
+    }
+    return try ValidatedGrid.checked(
+        Dim3.d2(gx.toU32(), gy.toU32()),
+        Dim3.d2(blockX, blockY),
+        limits
+    )
+}
+
+realm ComputePureRealm
+export pure func gridFor3D(
+    width: u32,
+    height: u32,
+    depth: u32,
+    block: Dim3,
+    limits: DeviceLimits = DeviceLimits.desktopGpu()
+): ValidatedGrid ! ComputeErr {
+    if width == 0 || height == 0 || depth == 0 || block.hasZero() {
+        throw ComputeErr.ZeroDim
+    }
+    const gx = (width.toU64() + block.x.toU64() - 1) / block.x.toU64()
+    const gy = (height.toU64() + block.y.toU64() - 1) / block.y.toU64()
+    const gz = (depth.toU64() + block.z.toU64() - 1) / block.z.toU64()
+    if gx > U32_MAX_U64 || gy > U32_MAX_U64 || gz > U32_MAX_U64 {
+        throw ComputeErr.Overflow
+    }
+    return try ValidatedGrid.checked(
+        Dim3.of(gx.toU32(), gy.toU32(), gz.toU32()),
+        block,
+        limits
+    )
+}
+
+// =============================================================================
+// 4. Canonical Per-Invocation Coordinates (`LaunchId`)
+// =============================================================================
+
+@layout(.c)
+export struct LaunchId {
+    export groupId: Dim3
+    export localId: Dim3
+    export globalId: Dim3
+    export localIndex: u32
+    export groupThreads: u32
+    export subgroupId: u32
+    export subgroupLane: u32
+    export globalIndex: u64
+}
