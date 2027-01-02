@@ -122,6 +122,7 @@ import sema.body_expr {
     structItemOfTy
 }
 import sema.call_check { walkBecomeNode, walkHoldVarNode, walkVarNode }
+import sema.loop_control { walkBreakContinueStmt }
 import sema.body_walk { walkReturnNode, walkStructPatNode, walkStructPatSub, walkWithBindingExpr }
 
 func switchEnumItem(c: BCtx, scrutTy: TyId): u32 {
@@ -950,6 +951,7 @@ export func walkLoopBodyNode(
     c.loopDepth += 1
     c.loopLbl.push(labelSym)
     c.loopBrkTy.push(TY_NONE)
+    c.loopScrutTy.push(TY_NONE)
     if bodyId != NO_NODE && c.nodes[bodyId.toUsize()].kind == NodeKind.Block {
         const _ = walkBlockNode(inout prog, inout interner, inout c, bodyId, hook)
     } else if bodyId != NO_NODE {
@@ -960,6 +962,9 @@ export func walkLoopBodyNode(
         brkTy = c.loopBrkTy.asSlice()[c.loopBrkTy.len() - 1]
         c.loopBrkTy.truncate(c.loopBrkTy.len() - 1)
         c.loopLbl.truncate(c.loopLbl.len() - 1)
+        if c.loopScrutTy.len() > 0 {
+            c.loopScrutTy.truncate(c.loopScrutTy.len() - 1)
+        }
     }
     c.loopDepth -= 1
     checkScopeExit(inout c, base)
@@ -1089,52 +1094,7 @@ export func walkStmtNode(
         return SRes { ty: TY_NONE, diverges: r.diverges }
     }
     if kind == NodeKind.BreakStmt || kind == NodeKind.ContinueStmt {
-        let lblSym: u32 = 0
-        let depthFromTop: u32 = 0
-        let found = c.loopLbl.len() > 0
-        if kind == NodeKind.BreakStmt || kind == NodeKind.ContinueStmt {
-            lblSym = labelSymOf(c, stmtId)
-        }
-        if lblSym != 0 {
-            found = false
-            let li = c.loopLbl.len()
-            while li > 0 {
-                li -= 1
-                if c.loopLbl.asSlice()[li] == lblSym {
-                    found = true
-                    depthFromTop = (c.loopLbl.len() - 1 - li).toU32()
-                }
-            }
-        }
-        if c.loopDepth == 0 || !found {
-            emitTok(inout c, .BreakOutsideLoop, lblSym, node.firstTok)
-        } else if c.deferMode != DEF_NORMAL {
-            // Target nesting level (1-based from the outermost loop): escaping
-            // a defer that was entered at or outside that level is E0430.
-            let targetLevel = c.loopDepth - depthFromTop
-            if targetLevel <= c.deferLoopDepth {
-                emitTok(inout c, .ControlFlowEscapesDefer, lblSym, node.firstTok)
-            }
-        }
-        if kind == NodeKind.BreakStmt && found && c.loopDepth > 0 {
-            let valId = firstChildOf(c.nodes, stmtId)
-            if valId != NO_NODE {
-                let v = hook.walk(inout prog, inout interner, inout c, valId, inout hook)
-                if v.fallible {
-                    emitTok(inout c, .UnhandledErrorCall, v.sym, node.firstTok)
-                }
-                let idx = c.loopBrkTy.len() - 1 - depthFromTop.toUsize()
-                if idx < c.loopBrkTy.len() {
-                    let rec = c.loopBrkTy.asSlice()[idx]
-                    if rec == TY_NONE {
-                        const _ = c.loopBrkTy.set(idx, v.ty)
-                    } else if !isVague(c, rec) && !isVague(c, v.ty) && !compat(inout prog, c, rec, v.ty) && !compat(inout prog, c, v.ty, rec) {
-                        emitTok(inout c, .LoopBreakTypeMismatch, lblSym, node.firstTok)
-                    }
-                }
-            }
-        }
-        return SRes { ty: TY_NONE, diverges: true }
+        return walkBreakContinueStmt(inout prog, inout interner, inout c, stmtId, kind, hook)
     }
     if kind == NodeKind.ThrowStmt {
         const kwIdx = node.firstTok
@@ -1248,23 +1208,38 @@ export func walkSwitchNode(
     inout c: BCtx,
     stmtId: u32,
     inout hook: dyn ExprWalkHook.{walk}): SRes uses { Alloc.Heap } {
-    const switchTok = c.nodes[stmtId.toUsize()].firstTok
+    const swNode = c.nodes[stmtId.toUsize()]
+    const nodeStartTok = swNode.firstTok
+    let switchTok = nodeStartTok
+    {
+        let ti = nodeStartTok
+        const tend = if nodeStartTok + swNode.tokCount > c.toks.len {
+                c.toks.len
+            } else {
+                nodeStartTok + swNode.tokCount
+            }
+        while ti < tend {
+            if tokIs(c.src, c.toks, ti, "switch") {
+                switchTok = ti
+                break
+            }
+            ti += 1
+        }
+    }
     const scrutId = firstChildOf(c.nodes, stmtId)
     if scrutId == NO_NODE {
         return noDiv()
     }
     let scrutMoved = false
-    let swMode: u32 = 0 // 0 = in, 1 = inout, 2 = move (from the leading token)
-    if switchTok < c.toks.len && tokIs(c.src, c.toks, switchTok, "inout") {
-        swMode = 1
-    }
+    let swMode: u32 = 0 // 0 = in, 1 = inout, 2 = move (from the leading tokens)
     {
-        let ti = switchTok
+        let ti = nodeStartTok
         const tend = c.nodes[scrutId.toUsize()].firstTok
         while ti < tend && ti < c.toks.len {
-            if tokIs(c.src, c.toks, ti, "move") {
+            if tokIs(c.src, c.toks, ti, "inout") {
+                swMode = 1
+            } else if tokIs(c.src, c.toks, ti, "move") {
                 scrutMoved = true
-                break
             }
             ti += 1
         }
@@ -1296,6 +1271,13 @@ export func walkSwitchNode(
         scrutKind = 3
     } else if kindOf(c, scrut.ty) == TyKind.Aggregate || kindOf(c, scrut.ty) == TyKind.GenericApp {
         scrutKind = 4
+    }
+    const lblSym = labelSymOf(c, stmtId)
+    if lblSym != 0 {
+        c.loopDepth += 1
+        c.loopLbl.push(lblSym)
+        c.loopBrkTy.push(TY_NONE)
+        c.loopScrutTy.push(scrut.ty)
     }
     const nTrack = c.localTop
     const pre = snapshotStates(c, nTrack)
@@ -1708,6 +1690,22 @@ export func walkSwitchNode(
             emitTok(inout c, .AsymmetricLinearBranch, v.sym, switchTok)
         }
     }
+    let labelBrkTy: u32 = TY_NONE
+    if lblSym != 0 {
+        if c.loopBrkTy.len() > 0 {
+            labelBrkTy = c.loopBrkTy.asSlice()[c.loopBrkTy.len() - 1]
+            c.loopBrkTy.truncate(c.loopBrkTy.len() - 1)
+        }
+        if c.loopLbl.len() > 0 {
+            c.loopLbl.truncate(c.loopLbl.len() - 1)
+        }
+        if c.loopScrutTy.len() > 0 {
+            c.loopScrutTy.truncate(c.loopScrutTy.len() - 1)
+        }
+        if c.loopDepth > 0 {
+            c.loopDepth -= 1
+        }
+    }
     if !hasWild {
         if scrutKind == 1 && enumItem != NO_ITEM {
             if distinctCount(covered) < enumVariantTotal(c, enumItem) {
@@ -1751,17 +1749,34 @@ export func walkSwitchNode(
             restoreInitState(inout c, initPre)
         }
     }
-    const diverges = armCount > 0 && divergingArms == armCount
-    const ty = if diverges {
-        TY_UNKNOWN
-    } else {
-        if liveArms > 0 {
-            valueTy
-        } else {
-            TY_UNKNOWN
+    let outTy = TY_UNKNOWN
+    if lblSym != 0 {
+        if labelBrkTy != TY_NONE && labelBrkTy != TY_UNKNOWN {
+            if liveArms > 0 && valueTy != TY_UNKNOWN && !isVague(c, valueTy) && !isVague(c, labelBrkTy) {
+                if !compat(inout prog, c, valueTy, labelBrkTy) && !compat(inout prog, c, labelBrkTy, valueTy) {
+                    emitTok(inout c, .LoopBreakTypeMismatch, lblSym, switchTok)
+                }
+                const merged = unifyBranchTypes(prog.pool, valueTy, labelBrkTy)
+                if merged != TY_UNKNOWN {
+                    outTy = merged
+                } else {
+                    outTy = labelBrkTy
+                }
+            } else {
+                outTy = labelBrkTy
+            }
+        } else if liveArms > 0 {
+            outTy = valueTy
         }
+    } else if !(armCount > 0 && divergingArms == armCount) && liveArms > 0 {
+        outTy = valueTy
     }
-    return SRes { ty: ty, diverges: diverges }
+    const diverges = if lblSym != 0 && labelBrkTy != TY_NONE {
+            false
+        } else {
+            armCount > 0 && divergingArms == armCount
+        }
+    return SRes { ty: outTy, diverges: diverges }
 }
 
 export func walkWhileNode(

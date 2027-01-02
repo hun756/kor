@@ -44,6 +44,9 @@ import kir.ctx_types {
     isAggregateKir,
     isFloatTy,
     isIntTy,
+    loopPop,
+    loopPushSwitch,
+    loopTop,
     typeTagOf
 }
 import kir.ctx_lookup {
@@ -151,52 +154,57 @@ import kir.ctrl_trap {
     emitTrapIf2Call,
     emitTrapIfCall,
     ensureRetFlagImpl,
+    escapeFlagsNode,
     exitCbWithSig
 }
 import kir.ctrl_calls { initCallInfo, kirAggregateSourceImpl, labelSymOfNodeKir }
 import kir.ctrl_atomic { loopContinue }
+import kir.ctrl_iter { runCondition }
 import kir.ctrl_closure { runLoopBodyNode }
 import kir.ctrl_arith { storePolyFat }
 import kir.ctrl_aggregate { switchChain }
 import kir.ctrl_binary { dpsOpStructForNode, syncExternIdx }
 import kir.lower_hook { LowerHook }
 
-export func lowerSwitchNode(
+// Leading-mode scan for `switch`: `inout switch` selects inout patterns and
+// `move switch` consumes the scrutinee. The scan starts at the node's first
+// token so a label prefix (`:lex switch`, `'lex: switch`) is skipped.
+func switchNodeMode(mv: ModView, nodeId: u32, scrutId: u32): u32 {
+    let swMode: u32 = 0
+    const swNode = mv.nodes[nodeId.toUsize()]
+    let ti3 = swNode.firstTok
+    const tend3 = mv.nodes[scrutId.toUsize()].firstTok
+    while ti3 < tend3 && ti3 < mv.toks.len {
+        if tokIs(mv.src, mv.toks, ti3, "inout") {
+            swMode = 1
+        } else if tokIs(mv.src, mv.toks, ti3, "move") {
+            return 2
+        }
+        ti3 += 1
+    }
+    return swMode
+}
+
+export func switchResultTy(c: LCtx, want: u32, exprPos: bool): u32 {
+    if !exprPos {
+        return NO_TY
+    }
+    if want != NO_TY {
+        return want
+    }
+    return i32Of(c)
+}
+
+export func lowerSwitchCoreNode(
     inout m: KirModule,
     inout c: LCtx,
     inout interner: Interner,
     nodeId: u32,
+    scrut: EVal,
+    swMode: u32,
     want: u32,
     exprPos: bool, mv: ModView, inout hook: dyn LowerHook.{expr, stmt, block}): EVal uses { Alloc.Heap, Env } {
     const scrutId = firstChildOf(mv.nodes, nodeId)
-    if scrutId == NO_NODE {
-        return badE()
-    }
-    let swMode: u32 = 0
-    const swNode = mv.nodes[nodeId.toUsize()]
-    if swNode.firstTok < mv.toks.len && tokIs(mv.src, mv.toks, swNode.firstTok, "inout") {
-        swMode = 1
-    } else {
-        let ti3 = swNode.firstTok
-        const tend3 = mv.nodes[scrutId.toUsize()].firstTok
-        while ti3 < tend3 && ti3 < mv.toks.len {
-            if tokIs(mv.src, mv.toks, ti3, "move") {
-                swMode = 2
-                break
-            }
-            ti3 += 1
-        }
-    }
-    const scrut = hook.expr(
-        inout m,
-        inout c,
-        inout interner,
-        scrutId,
-        NO_TY,
-        true, mv, inout hook)
-    if swMode == 2 && scrut.sym != 0 {
-        ownedDisarmSym(inout m, inout c, scrut.sym)
-    }
     let pats = List<Pat>.new()
     defer {
         (move pats).free()
@@ -234,19 +242,12 @@ export func lowerSwitchNode(
     if arms.len() == 0 {
         return badE()
     }
-    let resTy = NO_TY
-    if exprPos {
-        resTy = if want != NO_TY {
-            want
-        } else {
-            i32Of(c)
-        }
-    }
+    const resTy = switchResultTy(c, want, exprPos)
     const outTy = if exprPos {
-        resTy
-    } else {
-        voidOf(c)
-    }
+            resTy
+        } else {
+            voidOf(c)
+        }
     return switchChain(
         inout m,
         inout c,
@@ -260,6 +261,148 @@ export func lowerSwitchNode(
         exprPos,
         outTy,
         swMode, mv, hook)
+}
+
+// `:label switch scrut { arms }` lowers to a structured theta loop carrying
+// the scrutinee in a stack slot: `continue :label next` writes the next
+// scrutinee and repeats, `break :label val` stores the result and leaves,
+// and arm completion is an implicit break with the arm's value.
+export func lowerLabeledSwitchNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32,
+    initScrut: EVal,
+    swMode: u32,
+    lblSym: u32,
+    want: u32,
+    exprPos: bool, mv: ModView, inout hook: dyn LowerHook.{expr, stmt, block}): EVal uses { Alloc.Heap, Env } {
+    ensureRetFlagImpl(inout m, inout c)
+    const scrutTy = initScrut.ty
+    const scrutSlot = allocKirSlot(inout m, inout c, 0, scrutTy)
+    if scrutSlot == NO_SLOT {
+        return badE()
+    }
+    slotStoreE(inout m, inout c, scrutSlot, initScrut)
+    const resTy = switchResultTy(c, want, exprPos)
+    let resSlot: u32 = NO_SLOT
+    if resTy != NO_TY && resTy != voidOf(c) {
+        resSlot = allocKirSlot(inout m, inout c, 0, resTy)
+    }
+    const brk = allocSlotIdx(inout m, inout c, 0, boolOf(c))
+    const cont = allocSlotIdx(inout m, inout c, 0, boolOf(c))
+    clearFlags(inout m, inout c, brk, cont)
+    const baseState = c.flow.state
+    const savedMayRet = c.flow.mayReturn
+    const savedMayBrk = c.flow.mayBreak
+    const savedMayCont = c.flow.mayContinue
+    loopPushSwitch(inout c, brk, cont, lblSym, resSlot, resTy, scrutSlot, scrutTy)
+    const bodyReg = beginStateRegion(inout m, inout c)
+    clearFlags(inout m, inout c, brk, cont)
+    const scan = escapeFlagsNode(mv, nodeId)
+    if (scan & 1) != 0 {
+        c.flow.mayReturn = true
+    }
+    if (scan & 2) != 0 {
+        c.flow.mayBreak = true
+    }
+    if (scan & 4) != 0 {
+        c.flow.mayContinue = true
+    }
+    let curScrut = slotEVal(inout m, inout c, scrutSlot, initScrut.sym)
+    curScrut.placeId = initScrut.placeId
+    curScrut.dotSym = initScrut.dotSym
+    curScrut.sym = initScrut.sym
+    const armVal = lowerSwitchCoreNode(
+        inout m,
+        inout c,
+        inout interner,
+        nodeId,
+        curScrut,
+        swMode,
+        want,
+        exprPos, mv, hook)
+    // Normal arm completion stores the arm value (when the switch is a value)
+    // and breaks the theta; break/continue/return paths already set their
+    // flags so this store is skipped for them.
+    const run = runCondition(inout m, inout c)
+    const st0 = c.flow.state
+    const scope = bindScope(c)
+    const thenReg = beginStateRegion(inout m, inout c)
+    if exprPos && resSlot != NO_SLOT {
+        slotStoreE(inout m, inout c, resSlot, armVal)
+    }
+    storeSlotIdx(inout m, inout c, brk, constBool(inout m, inout c, true))
+    setResults2(inout m, thenReg, c.types.voidVal, c.flow.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.flow.state = st0
+    const elseReg = beginStateRegion(inout m, inout c)
+    setResults2(inout m, elseReg, c.types.voidVal, c.flow.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.flow.state = st0
+    const g = gammaVoid(inout m, inout c, run, st0, thenReg, elseReg)
+    c.flow.state = valOf(inout m, g, 1)
+    const next = loopContinue(inout m, inout c, brk, NO_VAL)
+    setResults2(inout m, bodyReg, c.flow.state, next)
+    endRegion(inout c)
+    loopPop(inout c)
+    c.flow.mayReturn = savedMayRet || c.flow.mayReturn
+    c.flow.mayBreak = savedMayBrk
+    c.flow.mayContinue = savedMayCont
+    const th = thetaState(inout m, inout c, baseState, bodyReg, 1)
+    c.flow.state = valOf(inout m, th, 0)
+    if !exprPos || resSlot == NO_SLOT {
+        return badE()
+    }
+    return slotEVal(inout m, inout c, resSlot, 0)
+}
+
+export func lowerSwitchNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32,
+    want: u32,
+    exprPos: bool, mv: ModView, inout hook: dyn LowerHook.{expr, stmt, block}): EVal uses { Alloc.Heap, Env } {
+    const scrutId = firstChildOf(mv.nodes, nodeId)
+    if scrutId == NO_NODE {
+        return badE()
+    }
+    const swMode = switchNodeMode(mv, nodeId, scrutId)
+    const scrut = hook.expr(
+        inout m,
+        inout c,
+        inout interner,
+        scrutId,
+        NO_TY,
+        true, mv, inout hook)
+    if swMode == 2 && scrut.sym != 0 {
+        ownedDisarmSym(inout m, inout c, scrut.sym)
+    }
+    const lblSym = labelSymOfNodeKir(mv, nodeId)
+    if lblSym != 0 {
+        return lowerLabeledSwitchNode(
+            inout m,
+            inout c,
+            inout interner,
+            nodeId,
+            scrut,
+            swMode,
+            lblSym,
+            want,
+            exprPos, mv, hook)
+    }
+    return lowerSwitchCoreNode(
+        inout m,
+        inout c,
+        inout interner,
+        nodeId,
+        scrut,
+        swMode,
+        want,
+        exprPos, mv, hook)
 }
 
 export func lowerThreadSpawnNode(

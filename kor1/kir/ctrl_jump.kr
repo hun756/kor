@@ -1,0 +1,169 @@
+module kir.ctrl_jump
+
+// Break/continue lowering: labeled targets, switch loop frames, LIFO defer
+// and owned-value unwind, and loop-body callback early exits.
+
+import kir.ctx {
+    EVal,
+    LCtx,
+    ModView,
+    NO_SLOT,
+    NO_TY,
+    NO_VAL
+}
+import kir.ctx_eval { badE }
+import kir.ctx_types {
+    i32Of,
+    loopBrkAt,
+    loopContAt,
+    loopContValAt,
+    loopContValTyAt,
+    loopDeferMarkAt,
+    loopLabelDepth,
+    loopTop,
+    loopValAt,
+    loopValTyAt
+}
+import kir.drop { emitOwnedDropsAboveLoop }
+import kir.emit { constBool }
+import kir.emit_inst { constInt }
+import kir.emit_ops { coerce }
+import kir.emit_str { slotStoreE, storeSlotIdx }
+import kir.ctrl_derive_write { emitDefers }
+import kir.ctrl_trap { exitCbWithSig }
+import kir.ctrl_calls { labelSymOfNodeKir }
+import kir.lower_hook { LowerHook }
+import kir.types { KirModule }
+import std.interner { Interner }
+import syntax.kind { NodeKind, NO_NODE }
+import syntax.tree { firstChildOf }
+
+export func lowerBreakContinueNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    stmtId: u32,
+    kind: NodeKind,
+    mv: ModView,
+    inout hook: dyn LowerHook.{expr, stmt, block}
+): EVal uses { Alloc.Heap, Env } {
+    if c.loops.inLoopBodyCb {
+        if kind == NodeKind.BreakStmt {
+            const cbValId = firstChildOf(mv.nodes, stmtId)
+            if cbValId != NO_NODE {
+                const _cbv = hook.expr(
+                    inout m,
+                    inout c,
+                    inout interner,
+                    cbValId,
+                    NO_TY,
+                    true, mv, inout hook)
+            }
+        }
+        const sigC = constInt(inout m, inout c, i32Of(c), if kind == NodeKind.BreakStmt {
+                1
+            } else {
+                0
+            }, 0)
+        return exitCbWithSig(inout m, inout c, inout interner, sigC, mv, hook)
+    }
+    if loopTop(c) == 0 {
+        return badE()
+    }
+    const isBreak = kind == NodeKind.BreakStmt
+    const lblSym = labelSymOfNodeKir(mv, stmtId)
+    let depth: u32 = 0
+    if lblSym != 0 {
+        depth = loopLabelDepth(c, lblSym)
+        if depth == 0xFFFFFFFF {
+            depth = 0
+        }
+    }
+    const absIdx = loopTop(c) - 1 - depth
+    const contValSlot = loopContValAt(c, absIdx)
+    const isSwitchFrame = contValSlot != NO_SLOT
+    if isBreak {
+        c.flow.mayBreak = true
+    } else {
+        c.flow.mayContinue = true
+        if depth > 0 {
+            // A labeled continue also breaks every inner loop on the way
+            // out, so later statements in those bodies must gate on the
+            // break flag even when the body contains no `break`.
+            c.flow.mayBreak = true
+        }
+    }
+    let valE2 = badE()
+    let hasVal = false
+    const valId = firstChildOf(mv.nodes, stmtId)
+    if valId != NO_NODE {
+        hasVal = true
+        if isBreak {
+            valE2 = hook.expr(
+                inout m,
+                inout c,
+                inout interner,
+                valId,
+                loopValTyAt(c, absIdx),
+                true, mv, inout hook)
+        } else if isSwitchFrame {
+            valE2 = hook.expr(
+                inout m,
+                inout c,
+                inout interner,
+                valId,
+                loopContValTyAt(c, absIdx),
+                true, mv, inout hook)
+        } else {
+            const _ignored = hook.expr(
+                inout m,
+                inout c,
+                inout interner,
+                valId,
+                NO_TY,
+                true, mv, inout hook)
+        }
+    }
+    // Labeled-switch frames unwind defers registered inside the switch body
+    // in LIFO order before transferring control.
+    if isSwitchFrame {
+        const dmark = loopDeferMarkAt(c, absIdx)
+        if c.defers.deferCount > dmark {
+            emitDefers(inout m, inout c, inout interner, dmark, false, mv, hook)
+        }
+    }
+    emitOwnedDropsAboveLoop(inout m, inout c, inout interner, absIdx + 1)
+    if hasVal {
+        if isBreak {
+            const vslot = loopValAt(c, absIdx)
+            if vslot != NO_SLOT {
+                if isSwitchFrame {
+                    slotStoreE(inout m, inout c, vslot, valE2)
+                } else {
+                    const vty = loopValTyAt(c, absIdx)
+                    if vty != NO_TY {
+                        storeSlotIdx(inout m, inout c, vslot, coerce(inout m, inout c, valE2, vty))
+                    } else {
+                        storeSlotIdx(inout m, inout c, vslot, valE2.v)
+                    }
+                }
+            }
+        } else if isSwitchFrame {
+            slotStoreE(inout m, inout c, contValSlot, valE2)
+        }
+    }
+    let d: u32 = 0
+    while d <= depth {
+        const ai = loopTop(c) - 1 - d
+        const flagSlot = if isBreak || d < depth {
+                loopBrkAt(c, ai)
+            } else {
+                loopContAt(c, ai)
+            }
+        if flagSlot != NO_SLOT {
+            storeSlotIdx(inout m, inout c, flagSlot, constBool(inout m, inout c, true))
+        }
+        d += 1
+    }
+    return badE()
+}

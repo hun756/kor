@@ -63,7 +63,33 @@ func parseBlockOrError(
     }
 }
 
-// Optional `'label:` prefix before `while`, `loop` or `for`.
+// Optional `'label:` or `:label` prefix before `while`, `loop`, `for` or
+// `switch`. Returns the index of the following significant token, or toks.len
+// when `at` does not start a label.
+export func labelPrefixEnd(src: Str, toks: Token[], at: usize): usize {
+    if at < toks.len && toks[at].kind == TokKind.Label {
+        let p = at + 1
+        skipTrivia(toks, inout p)
+        if p < toks.len && tokIs(src, toks, p, ":") {
+            p += 1
+            skipTrivia(toks, inout p)
+        }
+        return p
+    }
+    if at < toks.len && tokIs(src, toks, at, ":") {
+        let p = at + 1
+        skipTrivia(toks, inout p)
+        if p < toks.len && toks[p].kind == TokKind.Ident {
+            p += 1
+            skipTrivia(toks, inout p)
+            return p
+        }
+    }
+    return toks.len
+}
+
+// Optional `'label:` or `:label` prefix before `while`, `loop`, `for` or
+// `switch`.
 func parseStmtLabel(src: Str, toks: Token[], inout pos: usize) {
     if pos < toks.len && toks[pos].kind == TokKind.Label {
         pos += 1
@@ -72,6 +98,15 @@ func parseStmtLabel(src: Str, toks: Token[], inout pos: usize) {
             pos += 1
         }
         skipTrivia(toks, inout pos)
+        return
+    }
+    if pos < toks.len && tokIs(src, toks, pos, ":") {
+        let p = pos + 1
+        skipTrivia(toks, inout p)
+        if p < toks.len && toks[p].kind == TokKind.Ident {
+            pos = p + 1
+            skipTrivia(toks, inout pos)
+        }
     }
 }
 
@@ -192,6 +227,12 @@ func parseBreakStmt(
     if pos < toks.len && toks[pos].kind == TokKind.Label {
         pos += 1
         skipInline(toks, inout pos)
+    } else if pos < toks.len && tokIs(src, toks, pos, ":") {
+        const lp = pos + 1
+        if lp < toks.len && toks[lp].kind == TokKind.Ident {
+            pos = lp + 1
+            skipInline(toks, inout pos)
+        }
     }
     if pos < toks.len && !hasNewlineBetween(toks, kwEnd, pos) && toks[pos].kind != TokKind.Newline && !tokIs(
         src,
@@ -212,13 +253,35 @@ func parseContinueStmt(
     toks: Token[],
     inout pos: usize,
     inout b: TreeBuilder,
-    start: usize
-) {
+    start: usize,
+    inout hook: dyn ParseHook.{expr}
+) uses { Alloc.Heap } {
     pos += 1
     const _sp = b.startNode(NodeKind.ContinueStmt, start)
+    const kwEnd = pos
     skipInline(toks, inout pos)
+    let hadLabel = false
     if pos < toks.len && toks[pos].kind == TokKind.Label {
         pos += 1
+        hadLabel = true
+        skipInline(toks, inout pos)
+    } else if pos < toks.len && tokIs(src, toks, pos, ":") {
+        const lp = pos + 1
+        if lp < toks.len && toks[lp].kind == TokKind.Ident {
+            pos = lp + 1
+            hadLabel = true
+            skipInline(toks, inout pos)
+        }
+    }
+    if hadLabel && pos < toks.len && !hasNewlineBetween(toks, kwEnd, pos) && toks[pos].kind != TokKind.Newline && !tokIs(
+        src,
+        toks,
+        pos,
+        ";"
+    ) && !tokIs(src, toks, pos, "}") {
+        if !isStmtKeyword(src, toks, pos) {
+            hook.expr(src, toks, inout pos, inout b, 1, true, inout hook)
+        }
     }
     b.finishNode(pos)
 }
@@ -456,6 +519,7 @@ export func parseSwitchExpr(
     inout hook: dyn ParseHook.{expr}) uses { Alloc.Heap } {
     const start = pos
     const _ = b.startNode(NodeKind.SwitchExpr, start)
+    parseStmtLabel(src, toks, inout pos)
     if pos < toks.len && (tokIs(src, toks, pos, "inout") || tokIs(src, toks, pos, "move")) {
         pos += 1
         skipTrivia(toks, inout pos)
@@ -928,25 +992,26 @@ export func parseStmt(
         return
     }
     if tokIs(src, toks, pos, "continue") {
-        parseContinueStmt(src, toks, inout pos, inout b, start)
+        parseContinueStmt(src, toks, inout pos, inout b, start, hook)
         return
     }
-    if toks[pos].kind == TokKind.Label {
-        let afterL = pos + 1
-        skipTrivia(toks, inout afterL)
-        if afterL < toks.len && tokIs(src, toks, afterL, ":") {
-            let kwTok = afterL + 1
-            skipTrivia(toks, inout kwTok)
-            if kwTok < toks.len && tokIs(src, toks, kwTok, "while") {
+    if toks[pos].kind == TokKind.Label || tokIs(src, toks, pos, ":") {
+        const kwTok = labelPrefixEnd(src, toks, pos)
+        if kwTok < toks.len {
+            if tokIs(src, toks, kwTok, "while") {
                 parseWhileStmt(src, toks, inout pos, inout b, start, true, hook)
                 return
             }
-            if kwTok < toks.len && tokIs(src, toks, kwTok, "loop") {
+            if tokIs(src, toks, kwTok, "loop") {
                 parseWhileStmt(src, toks, inout pos, inout b, start, false, hook)
                 return
             }
-            if kwTok < toks.len && tokIs(src, toks, kwTok, "for") {
+            if tokIs(src, toks, kwTok, "for") {
                 parseForStmt(src, toks, inout pos, inout b, start, hook)
+                return
+            }
+            if tokIs(src, toks, kwTok, "switch") {
+                parseSwitchExpr(src, toks, inout pos, inout b, hook)
                 return
             }
         }
