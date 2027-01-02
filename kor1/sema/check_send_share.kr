@@ -11,7 +11,13 @@ import hir.types {
     MOD_ISOLATED,
     MOD_PINNED
 }
-import sema.model { ATTR_ITEM_INTERIOR_MUT, NONE_ITEM, SemaProgram }
+import sema.model {
+    ATTR_ITEM_INTERIOR_MUT,
+    ATTR_ITEM_NON_SEND,
+    ATTR_ITEM_NON_SHARE,
+    NONE_ITEM,
+    SemaProgram
+}
 import sema.ty {
     TY_ERROR,
     TY_NONE,
@@ -276,7 +282,7 @@ func isSendRec(
     seen.push(ty)
     const it = prog.items.asSlice()[itemIdx.toUsize()]
     let result = true
-    if (it.classMods & MOD_PINNED) != 0 {
+    if (it.classMods & MOD_PINNED) != 0 || (it.attrFlags & ATTR_ITEM_NON_SEND) != 0 {
         result = false
     } else if itemNamedInModule(prog, interner, itemIdx, "Atomic", "core.atomic") {
         if k == .GenericApp && prog.pool.genericArgCount(ty) >= 1 {
@@ -315,8 +321,12 @@ func isSendRec(
         result = fieldsCopiedSend(prog, interner, itemIdx, subst, inout seen, depth)
     }
     // Explicit `: Send` is an author assertion that can only widen the legacy
-    // answer (monotone: nothing that is Send today becomes non-Send).
-    if !result && (it.classMods & MOD_PINNED) == 0 && itemConformsTo(prog, interner, itemIdx, "Send") {
+    // answer, never override `@nonSend` or `pinned`.
+    if !result
+        && (it.classMods & MOD_PINNED) == 0
+        && (it.attrFlags & ATTR_ITEM_NON_SEND) == 0
+        && itemConformsTo(prog, interner, itemIdx, "Send")
+    {
         result = genericArgsSend(prog, interner, ty, subst, inout seen, depth)
     }
     seen.truncate(before)
@@ -388,7 +398,9 @@ func isShareRec(
     seen.push(ty)
     const it = prog.items.asSlice()[itemIdx.toUsize()]
     let result = true
-    if (it.classMods & MOD_PINNED) != 0 {
+    if (it.classMods & MOD_PINNED) != 0 || (it.attrFlags & ATTR_ITEM_NON_SHARE) != 0 {
+        result = false
+    } else if (it.attrFlags & ATTR_ITEM_INTERIOR_MUT) != 0 && !itemConformsTo(prog, interner, itemIdx, "Share") {
         result = false
     } else if itemNamedInModule(prog, interner, itemIdx, "Atomic", "core.atomic") {
         if k == .GenericApp && prog.pool.genericArgCount(ty) >= 1 {
@@ -427,11 +439,15 @@ func isShareRec(
         result = fieldsCopiedShare(prog, interner, itemIdx, subst, inout seen, depth)
     }
     // Explicit `: Share` is an author assertion that can only widen the legacy
-    // answer; a linear owner is never shareable and generic arguments must
-    // still be Send. An `@interior_mut` owner synchronizes mutation through
-    // shared references (Mutex-like), so its fields only need to be Send;
-    // without the flag the legacy assertion is kept unchanged.
-    if !result && it.kind != HirItemKind.LinearClass && itemConformsTo(prog, interner, itemIdx, "Share") {
+    // answer; `@nonShare` and linear owners are never shareable and generic
+    // arguments must still be Send. An `@interior_mut` owner synchronizes
+    // mutation through shared references (Mutex-like), so its fields only need
+    // to be Send; without `: Share`, `@interior_mut` fails closed as `!Share`.
+    if !result
+        && (it.attrFlags & ATTR_ITEM_NON_SHARE) == 0
+        && it.kind != HirItemKind.LinearClass
+        && itemConformsTo(prog, interner, itemIdx, "Share")
+    {
         if (it.attrFlags & ATTR_ITEM_INTERIOR_MUT) != 0 {
             result = fieldsCopiedSend(prog, interner, itemIdx, subst, inout seen, depth) && genericArgsSend(prog, interner, ty, subst, inout seen, depth)
         } else {
