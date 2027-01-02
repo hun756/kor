@@ -1,0 +1,186 @@
+module std.env.dirs
+
+import std.env.core {
+    EnvErr,
+    IEnvProvider,
+    OsKind,
+    PlatformConventions
+}
+import std.list { List }
+import std.string { String }
+
+// Dynamic two-pass string reader (removes the 1024-byte truncation cap).
+export func getVarString<P: IEnvProvider.{valueLen, readInto}>(
+    in prov: P,
+    key: str
+): String? ! EnvErr uses { Alloc.Heap, prov.valueLen, prov.readInto } {
+    const need = (try prov.valueLen(key)) ?? return null
+    if need == 0 { return String.fromStr("") }
+    if need <= 512 {
+        let stackBuf: u8[512] = [0; 512]
+        let view = stackBuf[0..512]
+        const n = try prov.readInto(key, inout view)
+        return String.fromStr(stackBuf[0..n])
+    }
+    let dynBuf = List<u8>.withCapacity(need)
+    defer { (move dynBuf).free() }
+    for _ in 0..need { dynBuf.push(0) }
+    let sl = dynBuf.asMutSlice()
+    const got = try prov.readInto(key, inout sl)
+    return String.fromStr(sl[0..got])
+}
+
+func joinTwo(base: str, leaf: str, sep: u8): String uses { Alloc.Heap } {
+    let out = List<u8>.withCapacity(base.len + leaf.len + 1)
+    defer { (move out).free() }
+    for i in 0..base.len { out.push(base.bytes[i]) }
+    if base.len > 0 && base.bytes[base.len - 1] != sep && base.bytes[base.len - 1] != 47 {
+        out.push(sep)
+    }
+    for j in 0..leaf.len { out.push(leaf.bytes[j]) }
+    return String.fromStr(out.asSlice())
+}
+
+// =============================================================================
+// Cross-platform standard directories (XDG Base Dir / Apple / Win32)
+// =============================================================================
+
+export func homeDir<P: IEnvProvider.{valueLen, readInto}>(
+    in prov: P
+): String? ! EnvErr uses { Alloc.Heap, prov.valueLen, prov.readInto } {
+    const conv = prov.conventions()
+    if conv.os == .Windows {
+        if const up = try getVarString(prov, "USERPROFILE") {
+            if up.len() > 0 { return move up }
+        }
+        return try getVarString(prov, "HOME")
+    }
+    return try getVarString(prov, "HOME")
+}
+
+export func tempDir<P: IEnvProvider.{valueLen, readInto}>(
+    in prov: P
+): String ! EnvErr uses { Alloc.Heap, prov.valueLen, prov.readInto } {
+    const conv = prov.conventions()
+    if conv.os == .Windows {
+        if const t = try getVarString(prov, "TMP") {
+            if t.len() > 0 { return move t }
+        }
+        if const t = try getVarString(prov, "TEMP") {
+            if t.len() > 0 { return move t }
+        }
+        return String.fromStr("C:\\Windows\\Temp")
+    }
+    if const t = try getVarString(prov, "TMPDIR") {
+        if t.len() > 0 { return move t }
+    }
+    return String.fromStr("/tmp")
+}
+
+export func configDir<P: IEnvProvider.{valueLen, readInto}>(
+    in prov: P,
+    appName: str = ""
+): String? ! EnvErr uses { Alloc.Heap, prov.valueLen, prov.readInto } {
+    const conv = prov.conventions()
+    let base: String? = null
+    if conv.os == .Windows {
+        base = try getVarString(prov, "APPDATA")
+    } else if conv.os == .MacOs {
+        if const h = try homeDir(prov) {
+            base = joinTwo(h.asStr(), "Library/Application Support", 47)
+        }
+    } else {
+        // XDG Base Directory: $XDG_CONFIG_HOME (must be absolute) -> $HOME/.config
+        if const xdg = try getVarString(prov, "XDG_CONFIG_HOME") {
+            if xdg.len() > 0 && xdg.asStr().bytes[0] == 47 {
+                base = move xdg
+            }
+        }
+        if base == null {
+            if const h = try homeDir(prov) {
+                base = joinTwo(h.asStr(), ".config", 47)
+            }
+        }
+    }
+    const root = base ?? return null
+    return if appName.len > 0 { joinTwo(root.asStr(), appName, conv.pathSep) } else { move root }
+}
+
+export func cacheDir<P: IEnvProvider.{valueLen, readInto}>(
+    in prov: P,
+    appName: str = ""
+): String? ! EnvErr uses { Alloc.Heap, prov.valueLen, prov.readInto } {
+    const conv = prov.conventions()
+    let base: String? = null
+    if conv.os == .Windows {
+        base = try getVarString(prov, "LOCALAPPDATA")
+    } else if conv.os == .MacOs {
+        if const h = try homeDir(prov) {
+            base = joinTwo(h.asStr(), "Library/Caches", 47)
+        }
+    } else {
+        if const xdg = try getVarString(prov, "XDG_CACHE_HOME") {
+            if xdg.len() > 0 && xdg.asStr().bytes[0] == 47 {
+                base = move xdg
+            }
+        }
+        if base == null {
+            if const h = try homeDir(prov) {
+                base = joinTwo(h.asStr(), ".cache", 47)
+            }
+        }
+    }
+    const root = base ?? return null
+    return if appName.len > 0 { joinTwo(root.asStr(), appName, conv.pathSep) } else { move root }
+}
+
+export func dataDir<P: IEnvProvider.{valueLen, readInto}>(
+    in prov: P,
+    appName: str = ""
+): String? ! EnvErr uses { Alloc.Heap, prov.valueLen, prov.readInto } {
+    const conv = prov.conventions()
+    let base: String? = null
+    if conv.os == .Windows {
+        base = try getVarString(prov, "LOCALAPPDATA")
+    } else if conv.os == .MacOs {
+        if const h = try homeDir(prov) {
+            base = joinTwo(h.asStr(), "Library/Application Support", 47)
+        }
+    } else {
+        if const xdg = try getVarString(prov, "XDG_DATA_HOME") {
+            if xdg.len() > 0 && xdg.asStr().bytes[0] == 47 {
+                base = move xdg
+            }
+        }
+        if base == null {
+            if const h = try homeDir(prov) {
+                base = joinTwo(h.asStr(), ".local/share", 47)
+            }
+        }
+    }
+    const root = base ?? return null
+    return if appName.len > 0 { joinTwo(root.asStr(), appName, conv.pathSep) } else { move root }
+}
+
+export func stateDir<P: IEnvProvider.{valueLen, readInto}>(
+    in prov: P,
+    appName: str = ""
+): String? ! EnvErr uses { Alloc.Heap, prov.valueLen, prov.readInto } {
+    const conv = prov.conventions()
+    if conv.os == .Windows || conv.os == .MacOs {
+        return try dataDir(prov, appName)
+    }
+    let base: String? = null
+    if const xdg = try getVarString(prov, "XDG_STATE_HOME") {
+        if xdg.len() > 0 && xdg.asStr().bytes[0] == 47 {
+            base = move xdg
+        }
+    }
+    if base == null {
+        if const h = try homeDir(prov) {
+            base = joinTwo(h.asStr(), ".local/state", 47)
+        }
+    }
+    const root = base ?? return null
+    return if appName.len > 0 { joinTwo(root.asStr(), appName, 47) } else { move root }
+}
