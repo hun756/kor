@@ -1,0 +1,128 @@
+// #expect_result(42)
+module conformance.std_io_pipecore_spsc_ok
+
+import std.context.core { Deadline }
+import std.executor.core { Poll, PollContext, TaskId, Waker }
+import std.io.adapt { SliceWriter }
+import std.io.buf { BufWriter, FlushOutcome }
+import std.io.core { IoErr }
+import std.io.pipe { PipeOptions, createPipe }
+import std.io.wire { pollNextLengthFrame }
+import std.list { List }
+
+func dummyCx(): PollContext =>
+    PollContext {
+        nowNs: 0,
+        deadline: Deadline.none(),
+        waker: Waker.noop(),
+        taskId: TaskId.invalid(),
+        cancelled: false
+    }
+
+// 1. `writerWaitMin` anti-deadlock: cap=64, pauseAt=56, resumeAt=32.
+//    Write 48 B (not paused, avail=16), pollAcquireWrite(24) -> Pending,
+//    reader consumes 16 B (avail=32 >= 24) -> pollAcquireWrite(24) -> Ready.
+func checkWriterWaitMinAntiDeadlock(): i32 uses { Alloc.Heap, Atomic } {
+    let opts = PipeOptions { capacity: 64, pauseWriterAt: 56, resumeWriterAt: 32 }
+    let pair = createPipe(opts) catch (_) => return 1
+    let writer = move pair.0
+    let reader = move pair.1
+
+    let w1 = writer.tryAcquireWrite(48) catch (_) => return 2
+    let payload: u8[48] = [65; 48]
+    const n1 = w1.copyFrom(payload[0..48])
+    writer.commitWrite(move w1, n1) catch (_) => return 3
+    if writer.isPaused() { return 4 }
+
+    const cx = dummyCx()
+    let gotPending = false
+    move switch writer.pollAcquireWrite(in cx, 24) {
+        Poll.Pending  => { gotPending = true }
+        Poll.Ready(l) => { writer.abortWrite(move l) catch (_) => {} }
+        _             => {}
+    }
+    if !gotPending { return 5 }
+
+    let r1 = reader.tryAcquireRead() catch (_) => return 6
+    reader.advanceTo(move r1, 16, 16) catch (_) => return 7
+
+    let gotReady = false
+    move switch writer.pollAcquireWrite(in cx, 24) {
+        Poll.Ready(l) => {
+            gotReady = l.totalWritable() >= 24
+            writer.abortWrite(move l) catch (_) => {}
+        }
+        _ => {}
+    }
+    if !gotReady { return 8 }
+    return 0
+}
+
+// 2. `pollNextLengthFrame` with split 4-byte length prefix over `PipeReader`.
+func checkPollNextLengthFrame(): i32 uses { Alloc.Heap, Atomic } {
+    let opts = PipeOptions.standard(64)
+    let pair = createPipe(opts) catch (_) => return 1
+    let writer = move pair.0
+    let reader = move pair.1
+
+    let w1 = writer.tryAcquireWrite(3) catch (_) => return 2
+    let hdrHead: u8[3] = [0, 0, 0]
+    const wn1 = w1.copyFrom(hdrHead[0..3])
+    writer.commitWrite(move w1, wn1) catch (_) => return 3
+
+    const cx = dummyCx()
+    let out = List<u8>.withCapacity(16)
+    defer { (move out).free() }
+    let needMore = false
+    move switch pollNextLengthFrame(in cx, inout reader, 1024, inout out) {
+        Poll.Pending => { needMore = true }
+        _            => {}
+    }
+    if !needMore { return 4 }
+
+    // Write remaining length byte (3) + payload "KOR".
+    let w2 = writer.tryAcquireWrite(4) catch (_) => return 5
+    let rest: u8[4] = [3, 75, 79, 82]
+    const wn2 = w2.copyFrom(rest[0..4])
+    writer.commitWrite(move w2, wn2) catch (_) => return 6
+
+    let gotFrame = false
+    move switch pollNextLengthFrame(in cx, inout reader, 1024, inout out) {
+        Poll.Ready(ok) => { gotFrame = ok }
+        _              => {}
+    }
+    if !gotFrame || out.len() != 3 { return 7 }
+    if out.asSlice()[0] != 75 || out.asSlice()[2] != 82 { return 8 }
+    return 0
+}
+
+// 3. `FlushOutcome` recovery on `BufWriter.intoInner()`.
+func checkFlushOutcome(): i32 {
+    let backing: u8[32] = [0; 32]
+    let view = backing[0..32]
+    let sw = SliceWriter.over(inout view)
+    let bw = BufWriter<SliceWriter, 16>.new(move sw)
+    let msg: u8[3] = [75, 79, 82]
+    let writeOk = true
+    const _n = bw.write(msg[0..3]) catch (_) => {
+        writeOk = false
+        0.toUsize()
+    }
+    let ok = false
+    move switch (move bw).intoInner() {
+        FlushOutcome.Ok(inner) => {
+            ok = writeOk && inner.len() == 3
+        }
+        FlushOutcome.Err(_e, rem) => {
+            const _ = (move rem).discardIntoInner()
+        }
+    }
+    return if ok { 0 } else { 2 }
+}
+
+export func main(): i32 uses { Alloc.Heap, Atomic } {
+    if checkWriterWaitMinAntiDeadlock() != 0 { return 1 }
+    if checkPollNextLengthFrame() != 0 { return 2 }
+    if checkFlushOutcome() != 0 { return 3 }
+    return 42
+}
