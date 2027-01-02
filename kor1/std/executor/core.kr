@@ -1,0 +1,156 @@
+module std.executor.core
+
+import core.atomic { Atomic, Ordering }
+import std.context.core { CancelReason, Deadline }
+import std.policy.traits { CAP_DETERMINISTIC, CAP_LOCK_FREE, PolicyTraits }
+
+// =============================================================================
+// 1. Fail-Closed Executor Realms & Error Algebra (RFC-0017)
+//    Hot wakeups (`Waker.wake`), work-stealing (`ChaseLevQueue`), and
+//    combinators never use Alloc.Heap, Blocking, Clock, or Fs.
+// =============================================================================
+
+export realm ExecutorPureRealm = allow {}
+export realm ExecutorHotRealm  = allow { Atomic, Reclaim.Local }
+
+export enum ExecErr: u8 {
+    Cancelled        = 1,
+    DeadlineExceeded = 2,
+    QueueFull        = 3,
+    FuelExhausted    = 4,
+    InvalidTask      = 5,
+    AllocFailed      = 6,
+    ChildFailed      = 7,
+    NotReady         = 8
+}
+
+// Fully typed `Poll<T, E>` ADT (replaces legacy signed `-delayNs` i64 encoding).
+export enum Poll<T, E> {
+    Ready(T),
+    Failed(E),
+    Pending,
+    YieldNow,
+    SleepUntil(u64)
+}
+
+export enum TaskPriority: u8 {
+    Critical   = 0,
+    High       = 1,
+    Normal     = 2,
+    Background = 3
+}
+
+export meta const PRIORITY_LANES: usize = 4
+
+// =============================================================================
+// 2. 64-Bit Packed ABA-Safe `TaskId` ([63..32: gen != 0] [31..0: slot])
+// =============================================================================
+
+export struct TaskId {
+    export raw: u64
+
+    @inline(.always)
+    realm ExecutorPureRealm
+    export static pure func invalid(): TaskId => TaskId { raw: 0 }
+
+    @inline(.always)
+    realm ExecutorPureRealm
+    export static pure func pack(slot: u32, gen: u32): TaskId =>
+        TaskId { raw: (gen.toU64() << (32 as u64)) | slot.toU64() }
+
+    @inline(.always) export pure in func isValid(): bool   => (this.raw >> (32 as u64)) != 0
+    @inline(.always) export pure in func slot(): u32       => (this.raw & 0xFFFFFFFF).toU32()
+    @inline(.always) export pure in func generation(): u32 => (this.raw >> (32 as u64)).toU32()
+}
+
+export pure func (in a: TaskId) == (in b: TaskId): bool => a.raw == b.raw
+
+@reject("TaskId is an opaque handle and cannot be added")
+export pure func (in a: TaskId) + (in b: TaskId): TaskId
+
+// =============================================================================
+// 3. 6-State Lock-Free Task Lifecycle (0 Lost-Wakeup Guarantee)
+// =============================================================================
+
+export meta const ST_FREE: u32      = 0
+export meta const ST_IDLE: u32      = 1
+export meta const ST_QUEUED: u32    = 2
+export meta const ST_RUNNING: u32   = 3
+export meta const ST_NOTIFIED: u32  = 4
+export meta const ST_COMPLETED: u32 = 5
+export meta const ST_CANCELLED: u32 = 6
+
+func noopWakeTrampoline(_ctx: u8*, _id: TaskId): bool => false
+
+// 0-Heap `Waker` (ctx + TaskId + function pointer).
+export struct Waker {
+    private ctxPtr: u8*
+    private taskIdVal: TaskId
+    private wakeFn: fn(u8*, TaskId): bool
+
+    realm ExecutorPureRealm
+    export static pure func noop(): Waker =>
+        Waker {
+            ctxPtr: raw { ptrFromAddr<u8>(0) },
+            taskIdVal: TaskId.invalid(),
+            wakeFn: noopWakeTrampoline
+        }
+
+    realm ExecutorPureRealm
+    export static pure func create(ctxPtr: u8*, id: TaskId, wakeFn: fn(u8*, TaskId): bool): Waker =>
+        Waker { ctxPtr: ctxPtr, taskIdVal: id, wakeFn: wakeFn }
+
+    @inline(.always) export pure in func taskId(): TaskId => this.taskIdVal
+
+    @inline(.always)
+    realm ExecutorHotRealm
+    export in func wake(): bool uses { Atomic } =>
+        raw { this.wakeFn }(this.ctxPtr, this.taskIdVal)
+}
+
+export struct PollContext {
+    export nowNs: u64
+    export deadline: Deadline
+    export waker: Waker
+    export taskId: TaskId
+    export cancelled: bool
+
+    @inline(.always)
+    export pure in func isDeadlineExpired(): bool => this.deadline.isExpired(this.nowNs)
+
+    @inline(.always)
+    export pure in func shouldStop(): bool => this.cancelled || this.isDeadlineExpired()
+}
+
+// =============================================================================
+// 4. `std.policy` Scheduling Mode & Live Tunables (`ITunableSource`)
+// =============================================================================
+
+export meta const EXEC_DOMAIN_ID: u32 = 0x45584543 // "EXEC"
+
+export enum ScheduleMode: u8 {
+    FifoCanonical     = 0,
+    LifoHotCache      = 1,
+    SeededAdversarial = 2
+}
+
+@layout(.c)
+export struct ExecutorTunables {
+    export maxStepsPerRun: u64
+    export agingThreshold: u32
+    export maxInFlightTasks: u32
+    export scheduleMode: u8
+    export pad0: u8
+    export pad1: u16
+
+    realm ExecutorPureRealm
+    export static pure func defaults(): ExecutorTunables =>
+        ExecutorTunables {
+            maxStepsPerRun: 100000,
+            agingThreshold: 8,
+            maxInFlightTasks: 0,
+            scheduleMode: 0,
+            pad0: 0,
+            pad1: 0
+        }
+}
