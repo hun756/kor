@@ -1,0 +1,140 @@
+module std.env.bind
+
+import std.env.core {
+    EnvErr,
+    EnvPureRealm,
+    IEnvProvider,
+    getVarBool,
+    getVarI64,
+    getVarU64
+}
+import std.env.dirs { getVarString }
+import std.string { String }
+
+// 0-Heap `camelCase` -> `PREFIX_UPPER_SNAKE_CASE` key formatter (`EnvPureRealm`).
+// Example: prefix = "APP_", fieldName = "maxConnections" -> "APP_MAX_CONNECTIONS"
+realm EnvPureRealm
+export pure func formatEnvKeyInto(prefix: str, fieldName: str, inout dst: u8[]): usize ! EnvErr {
+    let w: usize = 0
+    for i in 0..prefix.len {
+        if w >= dst.len { throw EnvErr.BufferTooSmall }
+        dst[w] = prefix.bytes[i]
+        w = w + 1
+    }
+    for i in 0..fieldName.len {
+        const b = fieldName.bytes[i]
+        const isUpper = b >= 65 && b <= 90
+        if isUpper && i > 0 {
+            const prev = fieldName.bytes[i - 1]
+            if prev >= 97 && prev <= 122 {
+                if w >= dst.len { throw EnvErr.BufferTooSmall }
+                dst[w] = 95 // '_'
+                w = w + 1
+            }
+        }
+        if w >= dst.len { throw EnvErr.BufferTooSmall }
+        dst[w] = if b >= 97 && b <= 122 { b - 32 } else { b }
+        w = w + 1
+    }
+    return w
+}
+
+// =============================================================================
+// Typed scalar binding contract (zero-RTTI, zero-macro)
+// =============================================================================
+
+export interface IEnvBindScalar {
+    export inout func bindFromEnv<P: IEnvProvider.{valueLen, readInto}>(
+        in prov: P,
+        key: str
+    ): bool ! EnvErr uses { Alloc.Heap, prov.valueLen, prov.readInto }
+}
+
+extend u64 implements IEnvBindScalar {
+    export inout func bindFromEnv<P: IEnvProvider.{valueLen, readInto}>(
+        in prov: P,
+        key: str
+    ): bool ! EnvErr uses { Alloc.Heap, prov.valueLen, prov.readInto } {
+        if const v = try getVarU64(prov, key) {
+            this = v
+            return true
+        }
+        return false
+    }
+}
+
+extend i64 implements IEnvBindScalar {
+    export inout func bindFromEnv<P: IEnvProvider.{valueLen, readInto}>(
+        in prov: P,
+        key: str
+    ): bool ! EnvErr uses { Alloc.Heap, prov.valueLen, prov.readInto } {
+        if const v = try getVarI64(prov, key) {
+            this = v
+            return true
+        }
+        return false
+    }
+}
+
+extend bool implements IEnvBindScalar {
+    export inout func bindFromEnv<P: IEnvProvider.{valueLen, readInto}>(
+        in prov: P,
+        key: str
+    ): bool ! EnvErr uses { Alloc.Heap, prov.valueLen, prov.readInto } {
+        if const v = try getVarBool(prov, key) {
+            this = v
+            return true
+        }
+        return false
+    }
+}
+
+extend String implements IEnvBindScalar {
+    export inout func bindFromEnv<P: IEnvProvider.{valueLen, readInto}>(
+        in prov: P,
+        key: str
+    ): bool ! EnvErr uses { Alloc.Heap, prov.valueLen, prov.readInto } {
+        if const v = try getVarString(prov, key) {
+            this = move v
+            return true
+        }
+        return false
+    }
+}
+
+// =============================================================================
+// `bindEnvStruct<T, P>`: 0-RTTI, 0-Macro configuration binder
+//   - Uses `meta for f in Type<T>.fields` and `out.(f.name)`
+//   - Touches only `f.isExport` fields (private fields stay fail-closed)
+//   - Preserves existing default value when a variable is absent
+// =============================================================================
+
+export struct BindStats {
+    export appliedCount: u32
+    export keptDefaultCount: u32
+}
+
+export func bindEnvStruct<T, P: IEnvProvider.{valueLen, readInto}>(
+    in prov: P,
+    prefix: str,
+    inout out: T
+): BindStats ! EnvErr uses { Alloc.Heap, prov.valueLen, prov.readInto } {
+    let keyBuf: u8[128] = [0; 128]
+    let stats = BindStats { appliedCount: 0, keptDefaultCount: 0 }
+
+    meta for f in Type<T>.fields {
+        if f.isExport {
+            let kv = keyBuf[0..128]
+            const klen = try formatEnvKeyInto(prefix, f.name, inout kv)
+            const envKey = keyBuf[0..klen]
+
+            const applied = try out.(f.name).bindFromEnv(prov, envKey)
+            if applied {
+                stats.appliedCount = stats.appliedCount + 1
+            } else {
+                stats.keptDefaultCount = stats.keptDefaultCount + 1
+            }
+        }
+    }
+    return stats
+}
