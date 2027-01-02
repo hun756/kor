@@ -211,7 +211,7 @@ fn wasm32_emits_bulk_memory_copy_fill_with_zero_rt_mem_imports() {
     let src_path = dir.join("bulk_mem.kr");
     let src = r#"module main
 
-import core.intrinsics { memCopy, memMove, memSet }
+import core.intrinsics.mem { memCopy, memMove, memSet }
 
 export func main(): i32 {
     let src: u8[8] = [1, 2, 3, 4, 5, 6, 7, 8]

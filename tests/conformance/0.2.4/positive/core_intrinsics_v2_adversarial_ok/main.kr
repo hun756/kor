@@ -1,0 +1,144 @@
+// #expect_result(42)
+module main
+
+import core.intrinsics.arith {
+    addOverflowI64,
+    borrowingSubU64,
+    carryingAddU64,
+    subOverflowI64,
+    wideningMulU64
+}
+import core.intrinsics.bits {
+    bitReverseU64,
+    bswapU64,
+    clzU64,
+    ctSelectU64,
+    ctzU64,
+    nextPow2U64,
+    popcntU64,
+    rotlU64
+}
+import core.intrinsics.cpu { likely, spinLoopHint, unlikely }
+import core.intrinsics.float {
+    f64FromBits,
+    f64ToBits,
+    isNaNF64,
+    maxNumF64,
+    minNumF64,
+    sqrtF64
+}
+import core.intrinsics.mem {
+    IntrinsicPureRealm,
+    blackBox,
+    memChr,
+    memCmp,
+    memCopy,
+    memMove,
+    memSet,
+    memZeroVolatile,
+    volatileRead
+}
+
+meta const U64_MAX: u64 = 0xFFFFFFFFFFFFFFFF
+meta const I64_MAX: i64 = 9223372036854775807
+meta const I64_MIN: i64 = -9223372036854775807 - 1
+
+realm IntrinsicPureRealm
+func checkBits(): i32 {
+    if clzU64(0) != 64 { return -1 }
+    if ctzU64(0) != 64 { return -2 }
+    if clzU64(1) != 63 { return -3 }
+    if popcntU64(U64_MAX) != 64 { return -4 }
+    if bswapU64(0x0123456789ABCDEF) != 0xEFCDAB8967452301 { return -5 }
+    if bitReverseU64(bitReverseU64(0xDEADBEEFCAFEBABE)) != 0xDEADBEEFCAFEBABE { return -6 }
+    if rotlU64(0x123456789ABCDEF0, 0) != 0x123456789ABCDEF0 { return -7 }
+    if rotlU64(0x123456789ABCDEF0, 64) != 0x123456789ABCDEF0 { return -8 }
+    if const _ = nextPow2U64(0x8000000000000001) { return -9 }
+    if ctSelectU64(true, 0xAAAA, 0x5555) != 0xAAAA { return -10 }
+    if ctSelectU64(false, 0xAAAA, 0x5555) != 0x5555 { return -11 }
+    return 0
+}
+
+realm IntrinsicPureRealm
+func checkArith(): i32 {
+    const w = wideningMulU64(U64_MAX, U64_MAX)
+    if w.lo != 1 || w.hi != (U64_MAX - 1) { return -20 }
+
+    const ca = carryingAddU64(U64_MAX, U64_MAX, true)
+    if ca.value != U64_MAX || !ca.carry { return -21 }
+
+    const bs = borrowingSubU64(0, U64_MAX, true)
+    if bs.value != 0 || !bs.carry { return -22 }
+
+    const ao = addOverflowI64(I64_MAX, 1)
+    if !ao.overflow { return -23 }
+
+    const so = subOverflowI64(I64_MIN, 1)
+    if !so.overflow { return -24 }
+
+    return 0
+}
+
+realm IntrinsicPureRealm
+func checkFloat(): i32 {
+    const negZero = f64FromBits(0x8000000000000000)
+    const posZero: f64 = 0.0
+    const mn = minNumF64(negZero, posZero)
+    if (f64ToBits(mn) & 0x8000000000000000) == 0 { return -30 }
+
+    const mx = maxNumF64(negZero, posZero)
+    if (f64ToBits(mx) & 0x8000000000000000) != 0 { return -31 }
+
+    const qnan = f64FromBits(0x7FF8000000000000)
+    if minNumF64(qnan, 5.0) != 5.0 { return -32 }
+    if minNumF64(5.0, qnan) != 5.0 { return -33 }
+
+    const s2 = f64ToBits(sqrtF64(2.0))
+    const want2: u64 = 0x3FF6A09E667F3BCD
+    const ulp2: u64 = if s2 > want2 { s2 - want2 } else { want2 - s2 }
+    if ulp2 > 1 { return -34 }
+    if !isNaNF64(sqrtF64(-1.0)) { return -35 }
+    if f64ToBits(sqrtF64(negZero)) != 0x8000000000000000 { return -36 }
+    return 0
+}
+
+func checkMem(): i32 {
+    let buf: u8[64] = [0; 64]
+    for i in 0..64 { buf[i] = (i + 1).toU8() }
+    raw {
+        const p = buf[0..64].mutPtr()
+        // Overlapping forward move (dst > src by 7 bytes)
+        memMove(p.wrappingAdd(7), p, 24)
+        if buf[7] != 1 || buf[30] != 24 { return -40 }
+        // Overlapping backward move (dst < src by 8 bytes)
+        memMove(p, p.wrappingAdd(8), 24)
+        if buf[0] != 2 { return -41 }
+        // memZeroVolatile + volatileRead
+        memZeroVolatile(p, 64)
+        for j in 0..64 {
+            if volatileRead<u8>(p.wrappingAdd(j)) != 0 { return -42 }
+        }
+        // memSet + SWAR memChr
+        memSet(p, 0x7F, 64)
+        buf[37] = 0xFF
+        if const found = memChr(p, 0xFF, 64) {
+            if found != 37 { return -43 }
+        } else {
+            return -43
+        }
+        if const _ = memChr(p, 0x80, 64) { return -44 }
+        // blackBox
+        if blackBox<u64>(42) != 42 { return -45 }
+    }
+    if !likely(true) || unlikely(false) { return -46 }
+    spinLoopHint()
+    return 0
+}
+
+func main(): i32 {
+    if checkBits() != 0 { return 1 }
+    if checkArith() != 0 { return 2 }
+    if checkFloat() != 0 { return 3 }
+    if checkMem() != 0 { return 4 }
+    return 42
+}
