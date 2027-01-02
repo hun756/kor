@@ -3,6 +3,7 @@ module std.io.wire
 import core.intrinsics.float { f32FromBits, f32ToBits, f64FromBits, f64ToBits }
 import core.intrinsics.mem { memChr }
 import std.alloc.core { HeapAlloc, IAllocator }
+import std.executor.core { Poll, PollContext }
 import std.io.buf { Utf8StreamDecoder }
 import std.io.core {
     IO_USIZE_MAX,
@@ -13,7 +14,7 @@ import std.io.core {
     readExact,
     writeAll
 }
-import std.io.pipe { PipeReadLease }
+import std.io.pipe { PipeReadLease, PipeReader }
 import std.list { List }
 import std.str { Str }
 
@@ -293,4 +294,70 @@ export pure func probeDelimited(
     if maxLineBytes > 0 && avail > maxLineBytes { throw IoErr.LimitExceeded }
     if lease.isWriterClosed() { throw IoErr.UnexpectedEof }
     return FrameProbe { status: FrameStatus.NeedMore, payloadOffset: 0, payloadLen: 0, totalFrameBytes: 0, examinedBytes: avail }
+}
+
+// Async `consumed`/`examined` frame reader over split `PipeReader<A>`.
+export func pollNextLengthFrame<A: IAllocator = HeapAlloc, B: IAllocator = HeapAlloc>(
+    in cx: PollContext,
+    inout reader: PipeReader<A>,
+    maxFrameBytes: usize,
+    inout outPayload: List<u8, B>
+): Poll<bool, IoErr> uses { Atomic, Alloc.Heap } {
+    while true {
+        let shouldContinue = false
+        let earlyReturn: Poll<bool, IoErr>? = null
+        move switch reader.pollAcquireRead(in cx) {
+            Poll.Pending   => { earlyReturn = Poll<bool, IoErr>.Pending }
+            Poll.Failed(e) => { earlyReturn = Poll<bool, IoErr>.Failed(e) }
+            Poll.Ready(l)  => {
+                let lease = move l
+                let probeErr: IoErr? = null
+                const probe = probeLengthPrefixedU32(in lease, maxFrameBytes) catch (e) => {
+                    probeErr = e
+                    FrameProbe { status: FrameStatus.EofClean, payloadOffset: 0, payloadLen: 0, totalFrameBytes: 0, examinedBytes: 0 }
+                }
+                if const e = probeErr {
+                    reader.abortRead(move lease) catch (_) => {}
+                    earlyReturn = Poll<bool, IoErr>.Failed(e)
+                } else if probe.status == FrameStatus.EofClean {
+                    reader.advanceTo(move lease, 0, 0) catch (e) => {
+                        earlyReturn = Poll<bool, IoErr>.Failed(e)
+                    }
+                    if earlyReturn == null {
+                        earlyReturn = Poll<bool, IoErr>.Ready(false)
+                    }
+                } else if probe.status == FrameStatus.NeedMore {
+                    reader.advanceTo(move lease, 0, probe.examinedBytes) catch (e) => {
+                        earlyReturn = Poll<bool, IoErr>.Failed(e)
+                    }
+                    if earlyReturn == null {
+                        shouldContinue = true
+                    }
+                } else {
+                    outPayload.clear()
+                    if probe.payloadLen > 0 {
+                        let chunk: u8[256] = [0; 256]
+                        let off: usize = 0
+                        while off < probe.payloadLen {
+                            const take = if probe.payloadLen - off < 256 { probe.payloadLen - off } else { 256 }
+                            let view = chunk[0..take]
+                            const _ = lease.copyRangeTo(probe.payloadOffset + off, inout view)
+                            for i in 0..take { outPayload.push(chunk[i]) }
+                            off += take
+                        }
+                    }
+                    reader.advanceTo(move lease, probe.totalFrameBytes, probe.examinedBytes) catch (e) => {
+                        earlyReturn = Poll<bool, IoErr>.Failed(e)
+                    }
+                    if earlyReturn == null {
+                        earlyReturn = Poll<bool, IoErr>.Ready(true)
+                    }
+                }
+            }
+            _ => { earlyReturn = Poll<bool, IoErr>.Pending }
+        }
+        if const r = earlyReturn { return r }
+        if !shouldContinue { break }
+    }
+    return Poll<bool, IoErr>.Ready(false)
 }
