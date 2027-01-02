@@ -1,0 +1,99 @@
+module std.executor.task
+
+import core.atomic { Atomic, Ordering }
+import std.executor.core {
+    ExecErr,
+    ExecutorHotRealm,
+    Poll,
+    PollContext,
+    ST_CANCELLED,
+    ST_COMPLETED,
+    TaskId
+}
+
+export meta const TASK_SBO_BYTES: usize = 64
+
+export enum RawPollSignal: u8 {
+    Completed  = 1,
+    Pending    = 2,
+    YieldNow   = 3,
+    SleepUntil = 4
+}
+
+export struct RawPollResult {
+    export signal: RawPollSignal
+    export sleepTargetNs: u64
+}
+
+export struct TaskVTable {
+    export pollFn: fn(u8*, u8*, PollContext): RawPollResult
+    export dropFutureFn: fn(u8*): void
+    export dropResultFn: fn(u8*): void
+}
+
+export enum TaskOutcome<T, E> {
+    Ok(T),
+    Err(E),
+    Cancelled
+}
+
+// =============================================================================
+// `linear class JoinHandle<T, E>`: cannot be dropped or double-read (`E0303`).
+// Caller must consume via `tryTake()`, `cancelAndDrop()`, or `detach()`.
+// =============================================================================
+
+export linear class JoinHandle<T, E> {
+    private idVal: TaskId
+    private resultPtr: u8*
+    private statePtr: Atomic<u32>*
+    private cancelFn: fn(u8*, TaskId): bool
+    private releaseFn: fn(u8*, TaskId, bool): void
+    private execPtr: u8*
+
+    export static pure func open(
+        id: TaskId,
+        resultPtr: u8*,
+        statePtr: Atomic<u32>*,
+        execPtr: u8*,
+        cancelFn: fn(u8*, TaskId): bool,
+        releaseFn: fn(u8*, TaskId, bool): void
+    ): JoinHandle<T, E> =>
+        JoinHandle<T, E> {
+            idVal: id,
+            resultPtr: resultPtr,
+            statePtr: statePtr,
+            cancelFn: cancelFn,
+            releaseFn: releaseFn,
+            execPtr: execPtr
+        }
+
+    @inline(.always) export pure in func id(): TaskId => this.idVal
+
+    @inline(.always)
+    realm ExecutorHotRealm
+    export in func isFinished(): bool uses { Atomic } {
+        const st = raw { this.statePtr.*.load(Ordering.Acquire) }
+        return st == ST_COMPLETED || st == ST_CANCELLED
+    }
+
+    export move func cancelAndDrop() uses { Atomic } {
+        const _c = raw { this.cancelFn }(this.execPtr, this.idVal)
+        raw { this.releaseFn }(this.execPtr, this.idVal, false)
+        consume(move this)
+    }
+
+    export move func detach() uses { Atomic } {
+        raw { this.releaseFn }(this.execPtr, this.idVal, false)
+        consume(move this)
+    }
+}
+
+// =============================================================================
+// `ValueTask<T, E>`: zero-alloc synchronous fast path + linear async handle.
+// =============================================================================
+
+export enum ValueTask<T, E> {
+    SyncOk(T),
+    SyncErr(E),
+    Async(JoinHandle<T, E>)
+}

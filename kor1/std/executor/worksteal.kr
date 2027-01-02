@@ -1,0 +1,90 @@
+module std.executor.worksteal
+
+import core.atomic { Atomic, Ordering, atomicFence }
+import std.executor.core { ExecErr, ExecutorHotRealm, TaskId }
+
+export enum StealResult: u8 {
+    Empty  = 0,
+    Retry  = 1,
+    Stolen = 2
+}
+
+export struct StealOutcome {
+    export status: StealResult
+    export taskId: TaskId
+}
+
+// 64-byte cache-line isolated lock-free Chase-Lev work-stealing deque.
+// `CAP` must be a power of two >= 4.
+export class ChaseLevQueue<meta CAP: usize> {
+    // Cache-Line 0: thief contention cursor (`top`)
+    private top: Atomic<usize>
+    private padTop: u8[56]
+
+    // Cache-Line 1: owner-only cursor (`bottom`)
+    private bottom: Atomic<usize>
+    private padBottom: u8[56]
+
+    // Ring buffer storing packed 64-bit `TaskId.raw`
+    private slots: u64[CAP]
+
+    export static pure func new(): ChaseLevQueue<CAP> =>
+        ChaseLevQueue<CAP> {
+            top: Atomic<usize>.new(0),
+            bottom: Atomic<usize>.new(0)
+        }
+
+    @inline(.always) pure in func mask(): usize => CAP - 1
+
+    // OWNER: push at bottom (0 CAS, single Release store).
+    realm ExecutorHotRealm
+    export inout func pushBottom(id: TaskId): void ! ExecErr uses { Atomic } {
+        const b = this.bottom.load(Ordering.Relaxed)
+        const t = this.top.load(Ordering.Acquire)
+        if b -% t >= CAP { throw ExecErr.QueueFull }
+        this.slots[b & this.mask()] = id.bits
+        this.bottom.store(b +% 1, Ordering.Release)
+    }
+
+    // OWNER: pop LIFO from bottom (single SeqCst CAS on last item race).
+    realm ExecutorHotRealm
+    export inout func popBottom(): TaskId? uses { Atomic } {
+        const b0 = this.bottom.load(Ordering.Relaxed)
+        const t0 = this.top.load(Ordering.Relaxed)
+        if b0 == t0 { return null }
+
+        const b = b0 -% 1
+        this.bottom.store(b, Ordering.Relaxed)
+        atomicFence(Ordering.SeqCst)
+        const t = this.top.load(Ordering.Relaxed)
+
+        if t <= b {
+            const rawId = this.slots[b & this.mask()]
+            if t == b {
+                const prev = this.top.compareExchange(t, t +% 1, Ordering.SeqCst)
+                this.bottom.store(b +% 1, Ordering.Relaxed)
+                if prev != t { return null }
+            }
+            return TaskId { bits: rawId }
+        }
+        this.bottom.store(b +% 1, Ordering.Relaxed)
+        return null
+    }
+
+    // THIEF: steal FIFO from top (lock-free).
+    realm ExecutorHotRealm
+    export inout func stealTop(): StealOutcome uses { Atomic } {
+        const t = this.top.load(Ordering.Acquire)
+        atomicFence(Ordering.SeqCst)
+        const b = this.bottom.load(Ordering.Acquire)
+        if t >= b {
+            return StealOutcome { status: .Empty, taskId: TaskId.invalid() }
+        }
+        const rawId = this.slots[t & this.mask()]
+        const prev = this.top.compareExchange(t, t +% 1, Ordering.SeqCst)
+        if prev != t {
+            return StealOutcome { status: .Retry, taskId: TaskId.invalid() }
+        }
+        return StealOutcome { status: .Stolen, taskId: TaskId { bits: rawId } }
+    }
+}
