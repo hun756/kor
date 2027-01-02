@@ -1,0 +1,175 @@
+// #expect_result(42)
+module main
+
+import std.fs.core {
+    DirId,
+    DurabilityMode,
+    FileId,
+    FsErr,
+    LockMode,
+    OPEN_CREATE,
+    OPEN_DIRECT_IO,
+    OPEN_NO_FOLLOW,
+    OPEN_READ,
+    OPEN_WRITE
+}
+import std.fs.handle { Crc32c, File, FileLock }
+import std.fs.path { SafeRelPath }
+import std.fs.policy { FsTunables, IoRateLimiter }
+import std.fs.sim { SimFs }
+
+func rejectsPath(p: str): bool {
+    let bad = false
+    SafeRelPath.parse(p) catch (_) => { bad = true }
+    return bad
+}
+
+func checkSafeRelPath(): i32 {
+    if !rejectsPath("") { return -1 }
+    if !rejectsPath("/etc/passwd") { return -2 }
+    if !rejectsPath("../secret") { return -3 }
+    if !rejectsPath("a/../b") { return -4 }
+    if !rejectsPath("CON") { return -5 }
+    if !rejectsPath("COM1") { return -6 }
+    if !rejectsPath("foo:ads") { return -7 }
+    const ok = SafeRelPath.parse("data/wal/seg01.bin") catch (_) => return -8
+    if ok.asStr() != "data/wal/seg01.bin" { return -9 }
+    return 0
+}
+
+func expectOpenErr(inout sim: SimFs, root: DirId, name: str, flags: u32, want: FsErr): bool uses { Alloc.Heap } {
+    sim.openFileAt(root, name, flags) catch (e) => {
+        return e == want
+    }
+    return false
+}
+
+func expectWriteErr(inout sim: SimFs, f: FileId, off: u64, src: u8[], want: FsErr): bool uses { Alloc.Heap } {
+    sim.writeAt(f, off, src) catch (e) => {
+        return e == want
+    }
+    return false
+}
+
+func checkSyncDirRollbackAndDurability(): i32 uses { Alloc.Heap } {
+    let sim = SimFs.new()
+    const root = sim.root()
+    const f1 = sim.openFileAt(root, "unsynced.dat", OPEN_WRITE | OPEN_CREATE) catch (_) => return -10
+    const data: u8[4] = [10, 20, 30, 40]
+    const _w = sim.writeAt(f1, 0, data[0..4]) catch (_) => return -11
+    sim.syncFile(f1, DurabilityMode.SyncFull) catch (_) => return -12
+    // Deliberately omit syncDir(root) -> power loss must roll back directory entry!
+    sim.crashPowerLoss(42, true)
+    if !expectOpenErr(inout sim, root, "unsynced.dat", OPEN_READ, FsErr.NotFound) { return -13 }
+
+    // Now WITH syncDir(root) -> file survives power loss!
+    const f2 = sim.openFileAt(root, "durable.dat", OPEN_WRITE | OPEN_CREATE) catch (_) => return -14
+    const _w2 = sim.writeAt(f2, 0, data[0..4]) catch (_) => return -15
+    sim.syncFile(f2, DurabilityMode.SyncFull) catch (_) => return -16
+    sim.syncDir(root) catch (_) => return -17
+    sim.crashPowerLoss(99, true)
+    const r2 = sim.openFileAt(root, "durable.dat", OPEN_READ) catch (_) => return -18
+    let out: u8[4] = [0; 4]
+    let ov = out[0..4]
+    const n = sim.readAt(r2, 0, inout ov) catch (_) => return -19
+    if n != 4 || out[0] != 10 || out[3] != 40 { return -20 }
+    sim.closeFile(r2) catch (_) => return -21
+    return 0
+}
+
+func checkBitRotAndCrc(): i32 uses { Alloc.Heap } {
+    let sim = SimFs.new()
+    const f = sim.openFileAt(sim.root(), "blk.bin", OPEN_WRITE | OPEN_CREATE) catch (_) => return -30
+    const payload = "storage-engine-crc"
+    const _w = sim.writeAt(f, 0, payload.bytes) catch (_) => return -31
+    sim.syncFile(f, DurabilityMode.SyncFull) catch (_) => return -32
+    const ino = sim.fileInode(f) catch (_) => return -33
+
+    let c1 = Crc32c.new()
+    c1.update(payload.bytes)
+    const origCrc = c1.finish()
+
+    // Inject silent 1-bit disk corruption!
+    sim.injectBitRot(ino, 0, 5, 0x01) catch (_) => return -34
+    let buf: u8[18] = [0; 18]
+    let bv = buf[0..18]
+    const _n = sim.readAt(f, 0, inout bv) catch (_) => return -35
+    let c2 = Crc32c.new()
+    c2.update(buf[0..18])
+    if c2.finish() == origCrc { return -36 }
+    sim.closeFile(f) catch (_) => return -37
+    return 0
+}
+
+func checkSymlinkDirectIoAndLocks(): i32 uses { Alloc.Heap } {
+    let sim = SimFs.new()
+    const root = sim.root()
+    sim.createSymlink(root, "evil") catch (_) => return -40
+    if !expectOpenErr(inout sim, root, "evil", OPEN_READ | OPEN_NO_FOLLOW, FsErr.SymlinkEscape) { return -41 }
+
+    // OPEN_DIRECT_IO rejects unaligned offset/len!
+    const df = sim.openFileAt(root, "dio.bin", OPEN_WRITE | OPEN_CREATE | OPEN_DIRECT_IO) catch (_) => return -42
+    const small: u8[16] = [1; 16]
+    let sv = small[0..16]
+    if !expectWriteErr(inout sim, df, 512, sv, FsErr.SectorUnaligned) { return -43 }
+    sim.closeFile(df) catch (_) => return -44
+
+    // Advisory locking: two Shared allowed, Exclusive contends until both unlock!
+    const f1 = sim.openFileAt(root, "lock.bin", OPEN_WRITE | OPEN_CREATE) catch (_) => return -45
+    const f2 = sim.openFileAt(root, "lock.bin", OPEN_READ) catch (_) => return -46
+    const f3 = sim.openFileAt(root, "lock.bin", OPEN_WRITE) catch (_) => return -47
+    sim.tryLock(f1, LockMode.Shared) catch (_) => return -48
+    sim.tryLock(f2, LockMode.Shared) catch (_) => return -49
+    let contended = false
+    sim.tryLock(f3, LockMode.Exclusive) catch (e) => {
+        if e == FsErr.LockContention { contended = true }
+    }
+    if !contended { return -50 }
+    sim.unlock(f1) catch (_) => return -51
+    sim.unlock(f2) catch (_) => return -52
+    sim.tryLock(f3, LockMode.Exclusive) catch (_) => return -53
+    sim.closeFile(f3) catch (_) => return -54
+    sim.closeFile(f2) catch (_) => return -55
+    sim.closeFile(f1) catch (_) => return -56
+    return 0
+}
+
+func checkRateLimiterAndDigest(): i32 uses { Alloc.Heap } {
+    let tun = FsTunables.defaults()
+    tun.maxBytesPerSec = 4096
+    tun.maxIopsPerSec = 2
+    let lim = IoRateLimiter.primed(0, 4096, 2)
+    lim.admit(0, 1024, tun) catch (_) => return -60
+    lim.admit(0, 1024, tun) catch (_) => return -61
+    let limited = false
+    lim.admit(0, 1024, tun) catch (e) => {
+        if e == FsErr.QuotaExceeded { limited = true }
+    }
+    if !limited { return -62 }
+    // Advance virtual clock by 1s -> tokens refill!
+    lim.admit(1000000000, 1024, tun) catch (_) => return -63
+
+    // Bit-identical durableDigest across two independent SimFs instances!
+    let a = SimFs.new()
+    let b = SimFs.new()
+    const payload = "vopr-determinism"
+    const fa = a.openFileAt(a.root(), "x", OPEN_WRITE | OPEN_CREATE) catch (_) => return -64
+    const fb = b.openFileAt(b.root(), "x", OPEN_WRITE | OPEN_CREATE) catch (_) => return -65
+    const _wa = a.writeAt(fa, 0, payload.bytes) catch (_) => return -66
+    const _wb = b.writeAt(fb, 0, payload.bytes) catch (_) => return -67
+    a.syncFile(fa, DurabilityMode.SyncFull) catch (_) => return -68
+    b.syncFile(fb, DurabilityMode.SyncFull) catch (_) => return -69
+    a.syncDir(a.root()) catch (_) => return -70
+    b.syncDir(b.root()) catch (_) => return -71
+    if a.durableDigest() != b.durableDigest() { return -72 }
+    return 0
+}
+
+func main(): i32 uses { Alloc.Heap } {
+    if checkSafeRelPath() != 0 { return 1 }
+    if checkSyncDirRollbackAndDurability() != 0 { return 2 }
+    if checkBitRotAndCrc() != 0 { return 3 }
+    if checkSymlinkDirectIoAndLocks() != 0 { return 4 }
+    if checkRateLimiterAndDigest() != 0 { return 5 }
+    return 42
+}
