@@ -222,11 +222,7 @@ impl FunctionLowerer<'_, '_, '_> {
         };
         let pt = self.pointer_type;
         let size_val = self.builder.ins().iconst(pt, i64::from(layout.size.max(1)));
-        let align_val = self
-            .builder
-            .ins()
-            .iconst(pt, i64::from(layout.align.max(1)));
-        let call = self.builder.ins().call(func_ref, &[size_val, align_val]);
+        let call = self.builder.ins().call(func_ref, &[size_val]);
         let dst = self
             .builder
             .inst_results(call)

@@ -64,6 +64,7 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
     builder.symbol("kor_alloc_aligned", pal_alloc as *const () as *const u8);
     builder.symbol("kor_realloc_aligned", pal_realloc as *const () as *const u8);
     builder.symbol("kor_free_aligned", pal_free as *const () as *const u8);
+    builder.symbol("malloc", jit_malloc as *const () as *const u8);
     builder.symbol("memcpy", libc_memcpy as *const () as *const u8);
     builder.symbol("memmove", libc_memmove as *const () as *const u8);
     builder.symbol("memset", libc_memset as *const () as *const u8);
@@ -3128,6 +3129,11 @@ extern "C" fn jit_pthread_join(thread: u64, ret: *const u8) -> i32 {
 extern "C" fn jit_sched_yield() -> i32 {
     std::thread::yield_now();
     0
+}
+
+unsafe extern "C" fn jit_malloc(size: usize) -> *mut u8 {
+    // SAFETY: pal_alloc returns an allocator-aligned block for non-zero size.
+    unsafe { pal_alloc(size.max(1), 16) }
 }
 
 // The runtime shim is emitted as Rust source, so it necessarily contains
