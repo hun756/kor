@@ -1,0 +1,154 @@
+module std.io.console
+
+import std.io.buf { LineWriter }
+import std.io.core {
+    IReader,
+    IStringSink,
+    IWriter,
+    IoConsoleRealm,
+    IoErr,
+    IoPureRealm,
+    writeAll
+}
+import std.str { Str }
+import sys.pal { stderrWrite, stdinRead, stdoutWrite }
+import sys.pal.contract { PalErr }
+
+export meta const FIXED_SINK_CAP: usize = 256
+
+realm IoPureRealm
+pure func mapPalIoErr(e: PalErr): IoErr =>
+    switch e {
+        PalErr.PermissionDenied => IoErr.PolicyDenied
+        PalErr.BufferTooSmall   => IoErr.BufferFull
+        PalErr.WouldBlock       => IoErr.WouldBlock
+        PalErr.InvalidInput     => IoErr.InvalidInput
+        PalErr.Unsupported      => IoErr.Unsupported
+        _                       => IoErr.IoFailure
+    }
+
+export struct FixedStringSink<meta CAP: usize = FIXED_SINK_CAP> : IStringSink, IWriter {
+    private buf: u8[CAP]
+    private used: usize
+    private truncatedVal: bool
+    private strict: bool
+
+    realm IoPureRealm
+    export static pure func new(): FixedStringSink<CAP> =>
+        FixedStringSink<CAP> { used: 0, truncatedVal: false, strict: false }
+
+    realm IoPureRealm
+    export static pure func strict(): FixedStringSink<CAP> =>
+        FixedStringSink<CAP> { used: 0, truncatedVal: false, strict: true }
+
+    @inline(.always) export pure in func len(): usize        => this.used
+    @inline(.always) export pure in func capacity(): usize   => CAP
+    @inline(.always) export pure in func isTruncated(): bool => this.truncatedVal
+    @inline(.always) export pure in func asStr(): Str        => this.buf[0..this.used]
+
+    realm IoPureRealm
+    export inout func reset() {
+        this.used = 0
+        this.truncatedVal = false
+    }
+
+    realm IoPureRealm
+    export inout func write(data: u8[]): usize ! IoErr {
+        if data.len == 0 { return 0 }
+        const avail = CAP - this.used
+        if data.len > avail {
+            if this.strict { throw IoErr.BufferFull }
+            for i in 0..avail {
+                this.buf[this.used + i] = data[i]
+            }
+            this.used = CAP
+            this.truncatedVal = true
+            return avail
+        }
+        for i in 0..data.len {
+            this.buf[this.used + i] = data[i]
+        }
+        this.used += data.len
+        return data.len
+    }
+
+    realm IoPureRealm
+    export inout func flush(): void ! IoErr {}
+
+    realm IoPureRealm
+    export inout func writeStr(s: Str): void ! IoErr {
+        const _ = try this.write(s.bytes)
+    }
+}
+
+export struct StdoutWriter : IWriter, IStringSink {
+    export static pure func new(): StdoutWriter => StdoutWriter {}
+
+    realm IoConsoleRealm
+    export inout func write(data: u8[]): usize ! IoErr uses { Io.Console } {
+        if data.len == 0 { return 0 }
+        return stdoutWrite(data) catch (e) => throw mapPalIoErr(e)
+    }
+
+    realm IoConsoleRealm
+    export inout func flush(): void ! IoErr uses { Io.Console } {}
+
+    realm IoConsoleRealm
+    export inout func writeStr(s: Str): void ! IoErr uses { Io.Console } {
+        try writeAll(inout this, s.bytes)
+    }
+}
+
+export struct StderrWriter : IWriter, IStringSink {
+    export static pure func new(): StderrWriter => StderrWriter {}
+
+    realm IoConsoleRealm
+    export inout func write(data: u8[]): usize ! IoErr uses { Io.Console } {
+        if data.len == 0 { return 0 }
+        return stderrWrite(data) catch (e) => throw mapPalIoErr(e)
+    }
+
+    realm IoConsoleRealm
+    export inout func flush(): void ! IoErr uses { Io.Console } {}
+
+    realm IoConsoleRealm
+    export inout func writeStr(s: Str): void ! IoErr uses { Io.Console } {
+        try writeAll(inout this, s.bytes)
+    }
+}
+
+export struct StdinReader : IReader {
+    export static pure func new(): StdinReader => StdinReader {}
+
+    realm IoConsoleRealm
+    export inout func read(inout dst: u8[]): usize ! IoErr uses { Io.Console } {
+        if dst.len == 0 { return 0 }
+        return stdinRead(inout dst) catch (e) => throw mapPalIoErr(e)
+    }
+}
+
+export pure func bufferedStdout<meta CAP: usize = 4096>(): LineWriter<StdoutWriter, CAP> =>
+    LineWriter<StdoutWriter, CAP>.new(StdoutWriter.new())
+
+realm IoConsoleRealm
+export func tryPrint(s: Str): void ! IoErr uses { Io.Console } {
+    let w = StdoutWriter.new()
+    try writeAll(inout w, s.bytes)
+}
+
+realm IoConsoleRealm
+export func tryPrintln(s: Str): void ! IoErr uses { Io.Console } {
+    let w = StdoutWriter.new()
+    if s.len < 512 {
+        let line: u8[512] = [0; 512]
+        for i in 0..s.len {
+            line[i] = s.bytes[i]
+        }
+        line[s.len] = 10
+        try writeAll(inout w, line[0..(s.len + 1)])
+        return
+    }
+    try writeAll(inout w, s.bytes)
+    let nl: u8[1] = [10]
+    try writeAll(inout w, nl[0..1])
+}

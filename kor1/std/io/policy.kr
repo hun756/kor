@@ -1,0 +1,333 @@
+module std.io.policy
+
+import core.intrinsics.arith { wideningMulU64 }
+import std.io.core {
+    IO_USIZE_MAX,
+    IReader,
+    IVectoredWriter,
+    IWriter,
+    IoErr,
+    IoMutSlice,
+    IoPureRealm,
+    IoSlice
+}
+import std.policy.exec { ITunableSource }
+import std.policy.traits { CAP_BLOCKING, CAP_DETERMINISTIC, CAP_LOCK_FREE, PolicyPhase, PolicyTraits }
+
+export meta const IO_DOMAIN_ID: u32        = 0x494F5632 // "IOV2"
+export meta const CAP_IO_NONBLOCKING: u64  = 1 << 32
+export meta const CAP_IO_RATE_LIMITED: u64 = 1 << 33
+
+realm IoPureRealm
+export pure func ioPolicyTraits(): PolicyTraits =>
+    PolicyTraits {
+        phase: PolicyPhase.Rate,
+        domainId: IO_DOMAIN_ID,
+        provides: CAP_IO_NONBLOCKING | CAP_IO_RATE_LIMITED | CAP_DETERMINISTIC | CAP_LOCK_FREE,
+        requires: 0,
+        conflicts: CAP_BLOCKING
+    }
+
+@layout(.c)
+export struct IoTunables {
+    export maxReadTotalBytes: u64
+    export maxWriteTotalBytes: u64
+    export maxBytesPerSec: u64
+    export killSwitch: bool
+    export pad0: u8
+    export pad1: u16
+    export pad2: u32
+
+    realm IoPureRealm
+    export static pure func defaults(): IoTunables =>
+        IoTunables {
+            maxReadTotalBytes: 0,
+            maxWriteTotalBytes: 0,
+            maxBytesPerSec: 0,
+            killSwitch: false,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0
+        }
+}
+
+// 48-byte (`<= 64 B`) token-bucket & quota state.
+@layout(.c)
+export struct IoPolicyState {
+    export lastNs: u64
+    export tokens: u64
+    export remNanoBytes: u64
+    export readBytes: u64
+    export writtenBytes: u64
+    export deniedOps: u64
+}
+
+export interface IClockNs {
+    export inout func nowNs(): u64
+}
+
+// Starvation-free token bucket preserving fractional nano-byte remainder
+// across sub-microsecond ticks (works cleanly even at `maxBytesPerSec = 1`).
+export class IoRateEngine {
+    export state: IoPolicyState
+    private initialized: bool
+
+    realm IoPureRealm
+    export static pure func new(initNs: u64 = 0): IoRateEngine =>
+        IoRateEngine {
+            state: IoPolicyState {
+                lastNs: initNs,
+                tokens: 0,
+                remNanoBytes: 0,
+                readBytes: 0,
+                writtenBytes: 0,
+                deniedOps: 0
+            },
+            initialized: false
+        }
+
+    realm IoPureRealm
+    private inout func refillAndCheck(
+        nowNs: u64,
+        wantBytes: u64,
+        maxPerSec: u64
+    ): u64 ! IoErr {
+        if maxPerSec == 0 { return wantBytes }
+        if !this.initialized {
+            this.initialized = true
+            this.state.lastNs = nowNs
+            this.state.tokens = maxPerSec
+            this.state.remNanoBytes = 0
+        } else if nowNs > this.state.lastNs {
+            const dtNs = nowNs - this.state.lastNs
+            this.state.lastNs = nowNs
+            const wide = wideningMulU64(dtNs, maxPerSec)
+            let lo = wide.lo +% this.state.remNanoBytes
+            let hi = wide.hi
+            if lo < wide.lo { hi = hi +% 1 }
+            // Fast path when product fits in u64 (covers dtNs * maxPerSec < 2^64).
+            let credit: u64 = maxPerSec
+            if hi == 0 {
+                credit = lo / 1_000_000_000
+                this.state.remNanoBytes = lo % 1_000_000_000
+            } else {
+                this.state.remNanoBytes = 0
+            }
+            if credit >= maxPerSec || this.state.tokens >= maxPerSec - credit {
+                this.state.tokens = maxPerSec
+                this.state.remNanoBytes = 0
+            } else {
+                this.state.tokens = this.state.tokens + credit
+            }
+        }
+        if this.state.tokens == 0 {
+            this.state.deniedOps = this.state.deniedOps + 1
+            throw IoErr.QuotaExceeded
+        }
+        return if wantBytes <= this.state.tokens { wantBytes } else { this.state.tokens }
+    }
+
+    realm IoPureRealm
+    export inout func allowRead(in t: IoTunables, nowNs: u64, want: usize): usize ! IoErr {
+        if t.killSwitch {
+            this.state.deniedOps = this.state.deniedOps + 1
+            throw IoErr.PolicyDenied
+        }
+        if t.maxReadTotalBytes > 0 && this.state.readBytes >= t.maxReadTotalBytes {
+            this.state.deniedOps = this.state.deniedOps + 1
+            throw IoErr.QuotaExceeded
+        }
+        let allow = want.toU64()
+        if t.maxReadTotalBytes > 0 {
+            const remQ = t.maxReadTotalBytes - this.state.readBytes
+            if allow > remQ { allow = remQ }
+        }
+        allow = try this.refillAndCheck(nowNs, allow, t.maxBytesPerSec)
+        return if allow > IO_USIZE_MAX.toU64() { IO_USIZE_MAX } else { allow.toUsize() }
+    }
+
+    realm IoPureRealm
+    export inout func commitRead(in t: IoTunables, actual: usize) {
+        const u = actual.toU64()
+        this.state.readBytes = this.state.readBytes + u
+        if t.maxBytesPerSec > 0 {
+            this.state.tokens = if this.state.tokens >= u { this.state.tokens - u } else { 0 }
+        }
+    }
+
+    realm IoPureRealm
+    export inout func allowWrite(in t: IoTunables, nowNs: u64, want: usize): usize ! IoErr {
+        if t.killSwitch {
+            this.state.deniedOps = this.state.deniedOps + 1
+            throw IoErr.PolicyDenied
+        }
+        if t.maxWriteTotalBytes > 0 && this.state.writtenBytes >= t.maxWriteTotalBytes {
+            this.state.deniedOps = this.state.deniedOps + 1
+            throw IoErr.QuotaExceeded
+        }
+        let allow = want.toU64()
+        if t.maxWriteTotalBytes > 0 {
+            const remQ = t.maxWriteTotalBytes - this.state.writtenBytes
+            if allow > remQ { allow = remQ }
+        }
+        allow = try this.refillAndCheck(nowNs, allow, t.maxBytesPerSec)
+        return if allow > IO_USIZE_MAX.toU64() { IO_USIZE_MAX } else { allow.toUsize() }
+    }
+
+    realm IoPureRealm
+    export inout func commitWrite(in t: IoTunables, actual: usize) {
+        const u = actual.toU64()
+        this.state.writtenBytes = this.state.writtenBytes + u
+        if t.maxBytesPerSec > 0 {
+            this.state.tokens = if this.state.tokens >= u { this.state.tokens - u } else { 0 }
+        }
+    }
+}
+
+export class PolicyReader<R: IReader, S: ITunableSource<IoTunables>, C: IClockNs> : IReader {
+    private inner: R
+    private tunables: S
+    private clock: C
+    private engine: IoRateEngine
+
+    export static func wrap(move inner: R, move tunables: S, move clock: C): PolicyReader<R, S, C> uses clock.nowNs {
+        const t0 = clock.nowNs()
+        return PolicyReader<R, S, C> {
+            inner: move inner,
+            tunables: move tunables,
+            clock: move clock,
+            engine: IoRateEngine.new(t0)
+        }
+    }
+
+    @inline(.always) export in func snapshotState(): IoPolicyState => this.engine.state
+    export move func intoInner(): R => move this.inner
+
+    export inout func read(inout dst: u8[]): usize ! IoErr uses { this.inner.read, this.tunables.pollLatest, this.clock.nowNs } {
+        if dst.len == 0 { return 0 }
+        const t = this.tunables.pollLatest()
+        const now = this.clock.nowNs()
+        const cap = try this.engine.allowRead(in t, now, dst.len)
+        const n = this.inner.read(inout dst[0..cap])
+        this.engine.commitRead(in t, n)
+        return n
+    }
+}
+
+export class PolicyWriter<W: IWriter, S: ITunableSource<IoTunables>, C: IClockNs> : IWriter {
+    private inner: W
+    private tunables: S
+    private clock: C
+    private engine: IoRateEngine
+
+    export static func wrap(move inner: W, move tunables: S, move clock: C): PolicyWriter<W, S, C> uses clock.nowNs {
+        const t0 = clock.nowNs()
+        return PolicyWriter<W, S, C> {
+            inner: move inner,
+            tunables: move tunables,
+            clock: move clock,
+            engine: IoRateEngine.new(t0)
+        }
+    }
+
+    @inline(.always) export in func snapshotState(): IoPolicyState => this.engine.state
+    export move func intoInner(): W => move this.inner
+
+    export inout func write(data: u8[]): usize ! IoErr uses { this.inner.write, this.tunables.pollLatest, this.clock.nowNs } {
+        if data.len == 0 { return 0 }
+        const t = this.tunables.pollLatest()
+        const now = this.clock.nowNs()
+        const cap = try this.engine.allowWrite(in t, now, data.len)
+        const n = this.inner.write(data[0..cap])
+        this.engine.commitWrite(in t, n)
+        return n
+    }
+
+    export inout func flush(): void ! IoErr uses { this.inner.flush, this.tunables.pollLatest } {
+        const t = this.tunables.pollLatest()
+        if t.killSwitch { throw IoErr.PolicyDenied }
+        this.inner.flush()
+    }
+}
+
+// `class` chaos injector (`E0305` clean) supporting vectored reads & writes.
+export class FaultyIo<Inner: IReader + IWriter> : IReader, IWriter, IVectoredWriter {
+    private inner: Inner
+    private rng: u64
+    export maxChunk: usize
+    export eintrEvery: u32
+    export wouldBlockEvery: u32
+    export failAtOp: u32
+    export failErr: IoErr
+    export ops: u32
+
+    realm IoPureRealm
+    export static pure func chaotic(
+        move inner: Inner,
+        seed: u64,
+        maxChunk: usize = 3,
+        eintrEvery: u32 = 4,
+        wouldBlockEvery: u32 = 0,
+        failAtOp: u32 = 0,
+        failErr: IoErr = IoErr.BrokenPipe
+    ): FaultyIo<Inner> =>
+        FaultyIo<Inner> {
+            inner: move inner,
+            rng: if seed == 0 { 1 } else { seed },
+            maxChunk: maxChunk,
+            eintrEvery: eintrEvery,
+            wouldBlockEvery: wouldBlockEvery,
+            failAtOp: failAtOp,
+            failErr: failErr,
+            ops: 0
+        }
+
+    export move func intoInner(): Inner => move this.inner
+
+    private inout func nextLimit(want: usize): usize ! IoErr {
+        this.ops += 1
+        if this.failAtOp > 0 && this.ops == this.failAtOp { throw this.failErr }
+        if this.eintrEvery > 0 && (this.ops % this.eintrEvery) == 0 { throw IoErr.Interrupted }
+        if this.wouldBlockEvery > 0 && (this.ops % this.wouldBlockEvery) == 0 { throw IoErr.WouldBlock }
+        if this.maxChunk == 0 || want <= 1 { return want }
+        this.rng = (this.rng ^ (this.rng >> 12.toU64())) *% 2685821657736338717
+        const lim = ((this.rng % this.maxChunk.toU64()) + 1).toUsize()
+        return if lim < want { lim } else { want }
+    }
+
+    export inout func read(inout dst: u8[]): usize ! IoErr uses this.inner.read {
+        const cap = try this.nextLimit(dst.len)
+        return this.inner.read(inout dst[0..cap])
+    }
+
+    export inout func readVectored(inout bufs: IoMutSlice[]): usize ! IoErr uses this.inner.read {
+        for i in 0..bufs.len {
+            let sl = bufs[i].asMutSlice()
+            if sl.len == 0 { continue }
+            const cap = try this.nextLimit(sl.len)
+            return this.inner.read(inout sl[0..cap])
+        }
+        return 0
+    }
+
+    export inout func write(data: u8[]): usize ! IoErr uses this.inner.write {
+        const cap = try this.nextLimit(data.len)
+        return this.inner.write(data[0..cap])
+    }
+
+    export inout func writeVectored(bufs: IoSlice[]): usize ! IoErr uses this.inner.write {
+        for i in 0..bufs.len {
+            const sl = bufs[i].asSlice()
+            if sl.len == 0 { continue }
+            const cap = try this.nextLimit(sl.len)
+            return this.inner.write(sl[0..cap])
+        }
+        return 0
+    }
+
+    export inout func flush(): void ! IoErr uses this.inner.flush {
+        this.ops += 1
+        if this.failAtOp > 0 && this.ops == this.failAtOp { throw this.failErr }
+        this.inner.flush()
+    }
+}

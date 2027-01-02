@@ -1,0 +1,458 @@
+module std.io.pipe
+
+import std.alloc.core { AllocErr, HeapAlloc, IAllocator, checkedBytes, trapAllocErr }
+import std.executor.core { Poll, PollContext, Waker }
+import std.io.core { IReader, IWriter, IoErr, IoPureRealm }
+
+// =============================================================================
+// 1. `linear class PipeWriteLease` & `linear class PipeReadLease` (`E0303`)
+// =============================================================================
+
+export linear class PipeWriteLease {
+    private p0: u8*
+    private l0: usize
+    private p1: u8*
+    private l1: usize
+    private ownerTok: usize
+
+    realm IoPureRealm
+    export static pure func open(
+        p0: u8*, l0: usize, p1: u8*, l1: usize, tok: usize
+    ): PipeWriteLease =>
+        PipeWriteLease { p0, l0, p1, l1, ownerTok: tok }
+
+    @inline(.always) export pure in func totalWritable(): usize => this.l0 + this.l1
+    @inline(.always) export pure in func firstLen(): usize      => this.l0
+    @inline(.always) export pure in func secondLen(): usize     => this.l1
+    @inline(.always) export pure in func token(): usize         => this.ownerTok
+    @inline(.always) export inout func firstMut(): u8[]         => raw { this.p0.asMutSlice(this.l0) }
+    @inline(.always) export inout func secondMut(): u8[]        => raw { this.p1.asMutSlice(this.l1) }
+
+    realm IoPureRealm
+    export inout func copyFrom(src: u8[]): usize {
+        const cap = this.l0 + this.l1
+        const n = if src.len < cap { src.len } else { cap }
+        const n0 = if n <= this.l0 { n } else { this.l0 }
+        for i in 0..n0 {
+            raw { this.p0.wrappingAdd(i).* = src[i] }
+        }
+        let j: usize = n0
+        while j < n {
+            raw { this.p1.wrappingAdd(j - n0).* = src[j] }
+            j += 1
+        }
+        return n
+    }
+
+    realm IoPureRealm
+    export move func unpackMax(): usize {
+        const maxN = this.l0 + this.l1
+        consume(move this)
+        return maxN
+    }
+}
+
+export linear class PipeReadLease {
+    private p0: u8 ro*
+    private l0: usize
+    private p1: u8 ro*
+    private l1: usize
+    private eofFlag: bool
+    private ownerTok: usize
+
+    realm IoPureRealm
+    export static pure func open(
+        p0: u8 ro*, l0: usize, p1: u8 ro*, l1: usize, eof: bool, tok: usize
+    ): PipeReadLease =>
+        PipeReadLease { p0, l0, p1, l1, eofFlag: eof, ownerTok: tok }
+
+    @inline(.always) export pure in func totalReadable(): usize => this.l0 + this.l1
+    @inline(.always) export pure in func isWriterClosed(): bool => this.eofFlag
+    @inline(.always) export pure in func isContiguous(): bool   => this.l1 == 0
+    @inline(.always) export pure in func token(): usize         => this.ownerTok
+    @inline(.always) export pure in func first(): u8[]          => raw { this.p0.asSlice(this.l0) }
+    @inline(.always) export pure in func second(): u8[]         => raw { this.p1.asSlice(this.l1) }
+
+    @inline(.always)
+    realm IoPureRealm
+    export pure in func byteAt(idx: usize): u8? {
+        if idx < this.l0 { return raw { this.p0.wrappingAdd(idx).* } }
+        const j = idx - this.l0
+        if j < this.l1 { return raw { this.p1.wrappingAdd(j).* } }
+        return null
+    }
+
+    // Overflow-safe range copy across the ring wrap boundary.
+    realm IoPureRealm
+    export pure in func copyRangeTo(offset: usize, inout dst: u8[]): bool {
+        const total = this.l0 + this.l1
+        if offset > total || dst.len > total - offset { return false }
+        if dst.len == 0 { return true }
+        if offset >= this.l0 {
+            const base = offset - this.l0
+            for i in 0..dst.len {
+                dst[i] = raw { this.p1.wrappingAdd(base + i).* }
+            }
+            return true
+        }
+        const avail0 = this.l0 - offset
+        const n0 = if dst.len <= avail0 { dst.len } else { avail0 }
+        for i in 0..n0 {
+            dst[i] = raw { this.p0.wrappingAdd(offset + i).* }
+        }
+        let j: usize = n0
+        while j < dst.len {
+            dst[j] = raw { this.p1.wrappingAdd(j - n0).* }
+            j += 1
+        }
+        return true
+    }
+
+    realm IoPureRealm
+    export move func unpackMax(): usize {
+        const maxN = this.l0 + this.l1
+        consume(move this)
+        return maxN
+    }
+}
+
+// =============================================================================
+// 2. `PipeRing<meta CAP>`: Zero-Heap Single-Task Ring Buffer (`IoPureRealm`)
+// =============================================================================
+
+export class PipeRing<meta CAP: usize = 4096> : IReader, IWriter {
+    private buf: u8[CAP]
+    private head: usize
+    private lenVal: usize
+    private examinedLen: usize
+    private writerClosed: bool
+    private readerClosed: bool
+    private writeLeaseOut: bool
+    private readLeaseOut: bool
+
+    realm IoPureRealm
+    export static pure func new(): PipeRing<CAP> {
+        staticAssert(CAP >= 16 && (CAP & (CAP - 1)) == 0, "PipeRing CAP must be a power of 2 >= 16")
+        return PipeRing<CAP> {
+            head: 0, lenVal: 0, examinedLen: 0,
+            writerClosed: false, readerClosed: false,
+            writeLeaseOut: false, readLeaseOut: false
+        }
+    }
+
+    @inline(.always) pure in func mask(): usize     => CAP - 1
+    @inline(.always) pure in func ownerTok(): usize => raw { ptrAddrOf(this.buf[0]).addr() } ^ CAP
+
+    @inline(.always) export pure in func capacity(): usize      => CAP
+    @inline(.always) export pure in func readableBytes(): usize => this.lenVal
+    @inline(.always) export pure in func writableBytes(): usize => CAP - this.lenVal
+    @inline(.always) export pure in func hasFreshData(): bool   => this.lenVal > this.examinedLen || this.writerClosed
+
+    realm IoPureRealm
+    export inout func acquireWrite(minBytes: usize = 1): PipeWriteLease ! IoErr {
+        if this.readerClosed { throw IoErr.BrokenPipe }
+        if this.writerClosed { throw IoErr.PipeClosed }
+        if this.writeLeaseOut { throw IoErr.LeaseActive }
+        const avail = CAP - this.lenVal
+        if avail < minBytes { throw IoErr.WouldBlock }
+
+        const tail = (this.head +% this.lenVal) & this.mask()
+        const toEnd = CAP - tail
+        const l0 = if avail <= toEnd { avail } else { toEnd }
+        this.writeLeaseOut = true
+        return PipeWriteLease.open(
+            raw { ptrAddrOf(inout this.buf[tail]) }, l0,
+            raw { ptrAddrOf(inout this.buf[0]) }, avail - l0,
+            this.ownerTok()
+        )
+    }
+
+    realm IoPureRealm
+    export inout func commitWrite(move lease: PipeWriteLease, written: usize): void ! IoErr {
+        const tok = lease.token()
+        const maxN = (move lease).unpackMax()
+        if tok != this.ownerTok() { throw IoErr.InvalidInput }
+        this.writeLeaseOut = false
+        if written > maxN { throw IoErr.InvalidInput }
+        this.lenVal += written
+    }
+
+    realm IoPureRealm
+    export inout func abortWrite(move lease: PipeWriteLease): void ! IoErr {
+        const tok = lease.token()
+        const _ = (move lease).unpackMax()
+        if tok != this.ownerTok() { throw IoErr.InvalidInput }
+        this.writeLeaseOut = false
+    }
+
+    realm IoPureRealm
+    export inout func acquireRead(): PipeReadLease ! IoErr {
+        if this.readerClosed { throw IoErr.PipeClosed }
+        if this.readLeaseOut { throw IoErr.LeaseActive }
+        if this.lenVal <= this.examinedLen && !this.writerClosed { throw IoErr.WouldBlock }
+
+        const toEnd = CAP - this.head
+        const l0 = if this.lenVal <= toEnd { this.lenVal } else { toEnd }
+        this.readLeaseOut = true
+        return PipeReadLease.open(
+            raw { ptrAddrOf(this.buf[this.head]) }, l0,
+            raw { ptrAddrOf(this.buf[0]) }, this.lenVal - l0,
+            this.writerClosed,
+            this.ownerTok()
+        )
+    }
+
+    realm IoPureRealm
+    export inout func advanceTo(
+        move lease: PipeReadLease,
+        consumed: usize,
+        examined: usize
+    ): void ! IoErr {
+        const tok = lease.token()
+        const maxN = (move lease).unpackMax()
+        if tok != this.ownerTok() { throw IoErr.InvalidInput }
+        this.readLeaseOut = false
+        if consumed > examined || examined > maxN { throw IoErr.InvalidInput }
+        if consumed > 0 {
+            this.lenVal -= consumed
+            this.head = if this.lenVal == 0 { 0 } else { (this.head +% consumed) & this.mask() }
+        }
+        this.examinedLen = examined - consumed
+    }
+
+    realm IoPureRealm
+    export inout func abortRead(move lease: PipeReadLease): void ! IoErr {
+        const tok = lease.token()
+        const _ = (move lease).unpackMax()
+        if tok != this.ownerTok() { throw IoErr.InvalidInput }
+        this.readLeaseOut = false
+    }
+
+    realm IoPureRealm
+    export inout func completeWriter() { this.writerClosed = true }
+    realm IoPureRealm
+    export inout func completeReader() { this.readerClosed = true }
+
+    realm IoPureRealm
+    export inout func write(data: u8[]): usize ! IoErr {
+        if data.len == 0 { return 0 }
+        let lease = try this.acquireWrite(1)
+        const n = lease.copyFrom(data)
+        try this.commitWrite(move lease, n)
+        return n
+    }
+
+    realm IoPureRealm
+    export inout func flush(): void ! IoErr {}
+
+    realm IoPureRealm
+    export inout func read(inout dst: u8[]): usize ! IoErr {
+        if dst.len == 0 { return 0 }
+        const lease = try this.acquireRead()
+        const avail = lease.totalReadable()
+        if avail == 0 {
+            try this.advanceTo(move lease, 0, 0)
+            return 0
+        }
+        const n = if dst.len < avail { dst.len } else { avail }
+        let outSlice = dst[0..n]
+        const _ = lease.copyRangeTo(0, inout outSlice)
+        try this.advanceTo(move lease, n, n)
+        return n
+    }
+}
+
+// =============================================================================
+// 3. `BytePipe<A>`: Backpressured `consumed`/`examined` Pipeline + Wakers
+// =============================================================================
+
+export struct PipeOptions {
+    export capacity: usize
+    export pauseWriterAt: usize
+    export resumeWriterAt: usize
+
+    realm IoPureRealm
+    export static pure func standard(cap: usize = 65536): PipeOptions =>
+        PipeOptions {
+            capacity: cap,
+            pauseWriterAt: (cap * 3) / 4,
+            resumeWriterAt: cap / 2
+        }
+}
+
+export class BytePipe<A: IAllocator = HeapAlloc> {
+    private ptr: u8*
+    private cap: usize
+    private head: usize
+    private lenVal: usize
+    private examinedLen: usize
+    private pauseAt: usize
+    private resumeAt: usize
+    private writerPaused: bool
+    private writerClosed: bool
+    private readerClosed: bool
+    private writeLeaseOut: bool
+    private readLeaseOut: bool
+    private readerWaker: Waker
+    private writerWaker: Waker
+    private alloc: A
+
+    export static func tryCreateWith(
+        opts: PipeOptions,
+        inout alloc: A
+    ): BytePipe<A> ! AllocErr uses alloc.allocate {
+        if opts.capacity < 16 || (opts.capacity & (opts.capacity - 1)) != 0 {
+            throw AllocErr.InvalidLayout
+        }
+        const lay = try checkedBytes(opts.capacity, 1, 8)
+        const span = alloc.allocate(lay)
+        const pause = if opts.pauseWriterAt == 0 || opts.pauseWriterAt > opts.capacity {
+            opts.capacity
+        } else {
+            opts.pauseWriterAt
+        }
+        const resume = if opts.resumeWriterAt > pause { pause / 2 } else { opts.resumeWriterAt }
+        return BytePipe<A> {
+            ptr: span.ptr,
+            cap: opts.capacity,
+            head: 0,
+            lenVal: 0,
+            examinedLen: 0,
+            pauseAt: pause,
+            resumeAt: resume,
+            writerPaused: false,
+            writerClosed: false,
+            readerClosed: false,
+            writeLeaseOut: false,
+            readLeaseOut: false,
+            readerWaker: Waker.noop(),
+            writerWaker: Waker.noop(),
+            alloc: move alloc
+        }
+    }
+
+    export static func tryCreate(opts: PipeOptions = PipeOptions.standard()): BytePipe<HeapAlloc> ! AllocErr uses { Alloc.Heap } {
+        let ha = HeapAlloc {}
+        return try BytePipe<HeapAlloc>.tryCreateWith(opts, inout ha)
+    }
+
+    @inline(.always) pure in func mask(): usize     => this.cap - 1
+    @inline(.always) pure in func ownerTok(): usize => this.ptr.addr() ^ this.cap
+
+    @inline(.always) export pure in func capacity(): usize      => this.cap
+    @inline(.always) export pure in func readableBytes(): usize => this.lenVal
+    @inline(.always) export pure in func writableBytes(): usize => this.cap - this.lenVal
+    @inline(.always) export pure in func isWriterPaused(): bool => this.writerPaused
+    @inline(.always) export pure in func hasFreshData(): bool   => this.lenVal > this.examinedLen || this.writerClosed
+
+    export inout func tryAcquireWrite(minBytes: usize = 1): PipeWriteLease ! IoErr {
+        if this.readerClosed { throw IoErr.BrokenPipe }
+        if this.writerClosed { throw IoErr.PipeClosed }
+        if this.writeLeaseOut { throw IoErr.LeaseActive }
+        const avail = this.cap - this.lenVal
+        if this.writerPaused || avail < minBytes { throw IoErr.WouldBlock }
+
+        const tail = (this.head +% this.lenVal) & this.mask()
+        const toEnd = this.cap - tail
+        const l0 = if avail <= toEnd { avail } else { toEnd }
+        const l1 = avail - l0
+        this.writeLeaseOut = true
+        return PipeWriteLease.open(
+            raw { this.ptr.wrappingAdd(tail) }, l0,
+            this.ptr, l1,
+            this.ownerTok()
+        )
+    }
+
+    // Validates lease owner token BEFORE clearing `writeLeaseOut`.
+    export inout func commitWrite(
+        move lease: PipeWriteLease,
+        written: usize
+    ): void ! IoErr uses { Atomic } {
+        const tok = lease.token()
+        const maxN = (move lease).unpackMax()
+        if tok != this.ownerTok() { throw IoErr.InvalidInput }
+        this.writeLeaseOut = false
+        if written > maxN { throw IoErr.InvalidInput }
+        if written == 0 { return }
+        this.lenVal += written
+        if this.lenVal >= this.pauseAt { this.writerPaused = true }
+        if this.lenVal > this.examinedLen {
+            const _ = this.readerWaker.wake()
+        }
+    }
+
+    export inout func abortWrite(move lease: PipeWriteLease): void ! IoErr {
+        const tok = lease.token()
+        const _ = (move lease).unpackMax()
+        if tok != this.ownerTok() { throw IoErr.InvalidInput }
+        this.writeLeaseOut = false
+    }
+
+    export inout func completeWriter() uses { Atomic } {
+        this.writerClosed = true
+        const _ = this.readerWaker.wake()
+    }
+
+    export inout func tryAcquireRead(): PipeReadLease ! IoErr {
+        if this.readerClosed { throw IoErr.PipeClosed }
+        if this.readLeaseOut { throw IoErr.LeaseActive }
+        if this.lenVal <= this.examinedLen && !this.writerClosed {
+            throw IoErr.WouldBlock
+        }
+        const toEnd = this.cap - this.head
+        const l0 = if this.lenVal <= toEnd { this.lenVal } else { toEnd }
+        const l1 = this.lenVal - l0
+        this.readLeaseOut = true
+        return PipeReadLease.open(
+            raw { this.ptr.wrappingAdd(this.head) }, l0,
+            this.ptr, l1,
+            this.writerClosed,
+            this.ownerTok()
+        )
+    }
+
+    // Validates lease owner token BEFORE clearing `readLeaseOut`.
+    export inout func advanceTo(
+        move lease: PipeReadLease,
+        consumed: usize,
+        examined: usize
+    ): void ! IoErr uses { Atomic } {
+        const tok = lease.token()
+        const maxN = (move lease).unpackMax()
+        if tok != this.ownerTok() { throw IoErr.InvalidInput }
+        this.readLeaseOut = false
+        if consumed > examined || examined > maxN {
+            throw IoErr.InvalidInput
+        }
+        if consumed > 0 {
+            this.lenVal -= consumed
+            this.head = if this.lenVal == 0 { 0 } else { (this.head +% consumed) & this.mask() }
+        }
+        this.examinedLen = examined - consumed
+        if this.writerPaused && this.lenVal <= this.resumeAt {
+            this.writerPaused = false
+            const _ = this.writerWaker.wake()
+        }
+    }
+
+    export inout func abortRead(move lease: PipeReadLease): void ! IoErr {
+        const tok = lease.token()
+        const _ = (move lease).unpackMax()
+        if tok != this.ownerTok() { throw IoErr.InvalidInput }
+        this.readLeaseOut = false
+    }
+
+    export inout func completeReader() uses { Atomic } {
+        this.readerClosed = true
+        const _ = this.writerWaker.wake()
+    }
+
+    destroy uses this.alloc.deallocate {
+        if this.cap > 0 {
+            const lay = checkedBytes(this.cap, 1, 8) catch (e) => trapAllocErr(e)
+            this.alloc.deallocate(this.ptr, lay)
+            this.cap = 0
+        }
+    }
+}

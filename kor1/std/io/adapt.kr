@@ -1,0 +1,375 @@
+module std.io.adapt
+
+import std.alloc.core { HeapAlloc, IAllocator, checkedBytes, trapAllocErr }
+import std.fs.handle { Crc32c }
+import std.io.core {
+    IBufRead,
+    IO_I64_MAX_U64,
+    IO_USIZE_MAX,
+    IReader,
+    ISeeker,
+    IVectoredReader,
+    IVectoredWriter,
+    IWriter,
+    IoErr,
+    IoMutSlice,
+    IoPureRealm,
+    IoSlice,
+    SeekFrom,
+    writeAll
+}
+import std.list { List }
+
+// 1) `SliceReader` (`class`: zero mutable aliasing, `IBufRead + ISeeker + IVectoredReader`)
+export class SliceReader : IBufRead, ISeeker, IVectoredReader {
+    private ptr: u8 ro*
+    private lenVal: usize
+    private posVal: usize
+
+    realm IoPureRealm
+    export static pure func over(data: u8[]): SliceReader =>
+        SliceReader { ptr: raw { data.ptr }, lenVal: data.len, posVal: 0 }
+
+    @inline(.always) export pure in func position(): usize  => this.posVal
+    @inline(.always) export pure in func remaining(): usize => this.lenVal - this.posVal
+
+    realm IoPureRealm
+    export inout func fillBuf(): u8[] ! IoErr =>
+        raw { this.ptr.wrappingAdd(this.posVal).asSlice(this.lenVal - this.posVal) }
+
+    realm IoPureRealm
+    export inout func consume(amt: usize) {
+        const rem = this.lenVal - this.posVal
+        this.posVal += if amt < rem { amt } else { rem }
+    }
+
+    realm IoPureRealm
+    export inout func read(inout dst: u8[]): usize ! IoErr {
+        const rem = this.lenVal - this.posVal
+        if rem == 0 || dst.len == 0 { return 0 }
+        const n = if dst.len < rem { dst.len } else { rem }
+        for i in 0..n { dst[i] = raw { this.ptr.wrappingAdd(this.posVal + i).* } }
+        this.posVal += n
+        return n
+    }
+
+    realm IoPureRealm
+    export inout func readVectored(inout bufs: IoMutSlice[]): usize ! IoErr {
+        let total: usize = 0
+        for i in 0..bufs.len {
+            let sl = bufs[i].asMutSlice()
+            if sl.len == 0 { continue }
+            const n = try this.read(inout sl)
+            total += n
+            if n < sl.len { break }
+        }
+        return total
+    }
+
+    realm IoPureRealm
+    export inout func seek(whence: SeekFrom, offset: i64): u64 ! IoErr {
+        const baseU: u64 = switch whence {
+            SeekFrom.Start   => 0
+            SeekFrom.Current => this.posVal.toU64()
+            SeekFrom.End     => this.lenVal.toU64()
+        }
+        if baseU > IO_I64_MAX_U64 { throw IoErr.InvalidInput }
+        const base = baseU.toI64()
+        if offset > 0 && base > 9223372036854775807 - offset { throw IoErr.InvalidInput }
+        if offset < 0 && base < (-9223372036854775807 - 1) - offset { throw IoErr.InvalidInput }
+        const next = base + offset
+        if next < 0 { throw IoErr.InvalidInput }
+        const u = next.toU64()
+        this.posVal = if u > this.lenVal.toU64() { this.lenVal } else { u.toUsize() }
+        return this.posVal.toU64()
+    }
+}
+
+// 2) `SliceWriter` (`class`: zero mutable aliasing, `IVectoredWriter`)
+export class SliceWriter : IVectoredWriter {
+    private ptr: u8*
+    private capVal: usize
+    private lenVal: usize
+
+    realm IoPureRealm
+    export static pure func over(inout dst: u8[]): SliceWriter =>
+        SliceWriter { ptr: raw { ptrAddrOf(inout dst[0]) }, capVal: dst.len, lenVal: 0 }
+
+    @inline(.always) export pure in func len(): usize      => this.lenVal
+    @inline(.always) export pure in func capacity(): usize => this.capVal
+    @inline(.always) export pure in func written(): u8[]   => raw { this.ptr.asSlice(this.lenVal) }
+    realm IoPureRealm
+    export inout func reset()            { this.lenVal = 0 }
+
+    realm IoPureRealm
+    export inout func write(data: u8[]): usize ! IoErr {
+        if data.len == 0 { return 0 }
+        const avail = this.capVal - this.lenVal
+        if avail == 0 { throw IoErr.BufferFull }
+        const n = if data.len < avail { data.len } else { avail }
+        for i in 0..n {
+            raw { this.ptr.wrappingAdd(this.lenVal + i).* = data[i] }
+        }
+        this.lenVal += n
+        return n
+    }
+
+    realm IoPureRealm
+    export inout func writeVectored(bufs: IoSlice[]): usize ! IoErr {
+        let total: usize = 0
+        for i in 0..bufs.len {
+            const sl = bufs[i].asSlice()
+            if sl.len == 0 { continue }
+            const avail = this.capVal - this.lenVal
+            if avail == 0 {
+                if total == 0 { throw IoErr.BufferFull }
+                break
+            }
+            const n = if sl.len < avail { sl.len } else { avail }
+            for j in 0..n {
+                raw { this.ptr.wrappingAdd(this.lenVal + j).* = sl[j] }
+            }
+            this.lenVal += n
+            total += n
+            if n < sl.len { break }
+        }
+        return total
+    }
+
+    realm IoPureRealm
+    export inout func flush(): void ! IoErr {}
+}
+
+// 3) `VecWriter<A>`: Growable `List`-backed `IVectoredWriter`
+export class VecWriter<A: IAllocator = HeapAlloc> : IVectoredWriter {
+    private list: List<u8, A>
+
+    export static func new(): VecWriter<HeapAlloc> =>
+        VecWriter<HeapAlloc> { list: List<u8, HeapAlloc>.new() }
+
+    export static func withList(move list: List<u8, A>): VecWriter<A> =>
+        VecWriter<A> { list: move list }
+
+    @inline(.always) export pure in func len(): usize    => this.list.len()
+    @inline(.always) export pure in func asSlice(): u8[] => this.list.asSlice()
+    export inout func clear()                            { this.list.clear() }
+    export move func intoList(): List<u8, A>             => move this.list
+
+    export inout func write(data: u8[]): usize ! IoErr uses { Alloc.Heap } {
+        for i in 0..data.len { this.list.push(data[i]) }
+        return data.len
+    }
+
+    export inout func writeVectored(bufs: IoSlice[]): usize ! IoErr uses { Alloc.Heap } {
+        let total: usize = 0
+        for i in 0..bufs.len {
+            const sl = bufs[i].asSlice()
+            for j in 0..sl.len { this.list.push(sl[j]) }
+            total += sl.len
+        }
+        return total
+    }
+
+    export inout func flush(): void ! IoErr {}
+}
+
+// 4) `Cursor<A>`: Overflow-safe `IReader + IWriter + ISeeker`
+export class Cursor<A: IAllocator = HeapAlloc> : IReader, IWriter, ISeeker {
+    private ptr: u8*
+    private lenVal: usize
+    private capVal: usize
+    private posVal: usize
+    private alloc: A
+
+    static pure func sentinel(): u8* => raw { ptrFromAddr<u8>(1) }
+
+    export static func new(): Cursor<HeapAlloc> =>
+        Cursor<HeapAlloc> { ptr: Cursor<HeapAlloc>.sentinel(), lenVal: 0, capVal: 0, posVal: 0, alloc: HeapAlloc {} }
+
+    export static func withAlloc(move alloc: A): Cursor<A> =>
+        Cursor<A> { ptr: Cursor<A>.sentinel(), lenVal: 0, capVal: 0, posVal: 0, alloc: move alloc }
+
+    @inline(.always) export pure in func len(): usize      => this.lenVal
+    @inline(.always) export pure in func position(): usize => this.posVal
+    @inline(.always) export pure in func asSlice(): u8[]   =>
+        if this.lenVal == 0 { raw { Cursor<A>.sentinel().asSlice(0) } } else { raw { this.ptr.asSlice(this.lenVal) } }
+
+    @cold @inline(.never)
+    inout func ensureCap(need: usize): void ! IoErr uses { this.alloc.allocate, this.alloc.deallocate } {
+        if need <= this.capVal { return }
+        let next = if this.capVal < 64 { 64 } else { this.capVal }
+        while next < need {
+            if next > IO_USIZE_MAX / 2 {
+                next = need
+                break
+            }
+            next = next * 2
+        }
+        const lay = checkedBytes(next, 1, 1) catch (_) => throw IoErr.AllocFailed
+        const sp = this.alloc.allocate(lay) catch (_) => throw IoErr.AllocFailed
+        for i in 0..this.lenVal {
+            raw { sp.ptr.wrappingAdd(i).* = this.ptr.wrappingAdd(i).* }
+        }
+        if this.capVal > 0 {
+            const old = checkedBytes(this.capVal, 1, 1) catch (e) => trapAllocErr(e)
+            this.alloc.deallocate(this.ptr, old)
+        }
+        this.ptr = sp.ptr
+        this.capVal = next
+    }
+
+    export inout func read(inout dst: u8[]): usize ! IoErr {
+        if this.posVal >= this.lenVal || dst.len == 0 { return 0 }
+        const rem = this.lenVal - this.posVal
+        const n = if dst.len < rem { dst.len } else { rem }
+        for i in 0..n {
+            dst[i] = raw { this.ptr.wrappingAdd(this.posVal + i).* }
+        }
+        this.posVal += n
+        return n
+    }
+
+    export inout func write(data: u8[]): usize ! IoErr uses { this.alloc.allocate, this.alloc.deallocate } {
+        if data.len == 0 { return 0 }
+        if data.len > IO_USIZE_MAX - this.posVal { throw IoErr.LimitExceeded }
+        const endPos = this.posVal + data.len
+        try this.ensureCap(endPos)
+        if this.posVal > this.lenVal {
+            let z = this.lenVal
+            while z < this.posVal {
+                raw { this.ptr.wrappingAdd(z).* = 0 }
+                z += 1
+            }
+        }
+        for i in 0..data.len {
+            raw { this.ptr.wrappingAdd(this.posVal + i).* = data[i] }
+        }
+        this.posVal = endPos
+        if endPos > this.lenVal { this.lenVal = endPos }
+        return data.len
+    }
+
+    export inout func flush(): void ! IoErr {}
+
+    export inout func seek(whence: SeekFrom, offset: i64): u64 ! IoErr {
+        const baseU: u64 = switch whence {
+            SeekFrom.Start   => 0
+            SeekFrom.Current => this.posVal.toU64()
+            SeekFrom.End     => this.lenVal.toU64()
+        }
+        if baseU > IO_I64_MAX_U64 { throw IoErr.InvalidInput }
+        const base = baseU.toI64()
+        if offset > 0 && base > 9223372036854775807 - offset { throw IoErr.InvalidInput }
+        if offset < 0 && base < (-9223372036854775807 - 1) - offset { throw IoErr.InvalidInput }
+        const next = base + offset
+        if next < 0 { throw IoErr.InvalidInput }
+        const u = next.toU64()
+        if u > IO_USIZE_MAX.toU64() { throw IoErr.InvalidInput }
+        this.posVal = u.toUsize()
+        return u
+    }
+
+    destroy uses this.alloc.deallocate {
+        if this.capVal > 0 {
+            const old = checkedBytes(this.capVal, 1, 1) catch (e) => trapAllocErr(e)
+            this.alloc.deallocate(this.ptr, old)
+            this.capVal = 0
+        }
+    }
+}
+
+// 5) Zero-Heap `class` Combinators (`E0305` clean: can wrap `class` / `linear class`)
+export class TakeReader<R: IReader> : IReader {
+    private inner: R
+    private rem: u64
+
+    export static pure func limit(move inner: R, maxBytes: u64): TakeReader<R> =>
+        TakeReader<R> { inner: move inner, rem: maxBytes }
+
+    @inline(.always) export pure in func remaining(): u64 => this.rem
+    export move func intoInner(): R => move this.inner
+
+    export inout func read(inout dst: u8[]): usize ! IoErr uses this.inner.read {
+        if this.rem == 0 || dst.len == 0 { return 0 }
+        const cap = if dst.len.toU64() > this.rem { this.rem.toUsize() } else { dst.len }
+        const n = this.inner.read(inout dst[0..cap])
+        this.rem -= n.toU64()
+        return n
+    }
+}
+
+export class ChainReader<A: IReader, B: IReader> : IReader {
+    private first: A
+    private second: B
+    private firstDone: bool
+
+    export static pure func of(move a: A, move b: B): ChainReader<A, B> =>
+        ChainReader<A, B> { first: move a, second: move b, firstDone: false }
+
+    export inout func read(inout dst: u8[]): usize ! IoErr uses { this.first.read, this.second.read } {
+        if !this.firstDone {
+            const n = this.first.read(inout dst)
+            if n > 0 || dst.len == 0 { return n }
+            this.firstDone = true
+        }
+        return this.second.read(inout dst)
+    }
+}
+
+export class TeeReader<R: IReader, W: IWriter> : IReader {
+    private reader: R
+    private tap: W
+
+    export static pure func of(move r: R, move tap: W): TeeReader<R, W> =>
+        TeeReader<R, W> { reader: move r, tap: move tap }
+
+    export inout func read(inout dst: u8[]): usize ! IoErr uses { this.reader.read, this.tap.write } {
+        const n = this.reader.read(inout dst)
+        if n > 0 { try writeAll(inout this.tap, dst[0..n]) }
+        return n
+    }
+}
+
+export class BroadcastWriter<A: IWriter, B: IWriter> : IWriter {
+    private first: A
+    private second: B
+
+    export static pure func of(move a: A, move b: B): BroadcastWriter<A, B> =>
+        BroadcastWriter<A, B> { first: move a, second: move b }
+
+    export inout func write(data: u8[]): usize ! IoErr uses { this.first.write, this.second.write } {
+        try writeAll(inout this.first, data)
+        try writeAll(inout this.second, data)
+        return data.len
+    }
+
+    export inout func flush(): void ! IoErr uses { this.first.flush, this.second.flush } {
+        this.first.flush()
+        this.second.flush()
+    }
+}
+
+export class HashWriter<W: IWriter> : IWriter {
+    private inner: W
+    private crc: Crc32c
+    private bytesVal: u64
+
+    export static pure func wrap(move inner: W): HashWriter<W> =>
+        HashWriter<W> { inner: move inner, crc: Crc32c.new(), bytesVal: 0 }
+
+    @inline(.always) export pure in func totalBytes(): u64 => this.bytesVal
+    @inline(.always) export pure in func crc32c(): u32     => this.crc.finish()
+    export move func intoInner(): W                        => move this.inner
+
+    export inout func write(data: u8[]): usize ! IoErr uses this.inner.write {
+        const n = this.inner.write(data)
+        if n > 0 {
+            this.crc.update(data[0..n])
+            this.bytesVal += n.toU64()
+        }
+        return n
+    }
+
+    export inout func flush(): void ! IoErr uses this.inner.flush =>
+        this.inner.flush()
+}
