@@ -1,0 +1,411 @@
+module std.deque.storage
+
+import core.intrinsics.mem { memCopy, memMove }
+import std.alloc.core {
+    AllocErr,
+    HeapAlloc,
+    IAllocator,
+    MemLayout,
+    checkedBytes,
+    trapAllocErr
+}
+import std.slice { UninitArray }
+
+export interface IRingStorage<T> {
+    export pure in func capacity(): usize
+    export pure in func baseRoPtr(): T ro*
+    export inout func basePtr(): T*
+    export pure in func spillCount(): u64
+    export inout func tryGrowTo(minCap: usize, head: usize, count: usize): void ! AllocErr
+    export inout func tryShrinkTo(newCap: usize, head: usize, count: usize): bool ! AllocErr
+    export inout func release(): void
+}
+
+// 16-byte heap/allocator-backed storage (ptr + cap + allocator handle).
+// ZST elements never touch the allocator (0-byte layout fast path).
+export class AllocStorage<T, A: IAllocator = HeapAlloc> : IRingStorage<T> {
+    private ptr: T*
+    private cap: usize
+    private alloc: A
+
+    static pure func sentinel(): T* => raw { ptrFromAddr<T>(alignOf<T>()) }
+
+    export static pure func newWithAlloc(alloc: A): AllocStorage<T, A> => AllocStorage<T, A> {
+        ptr: AllocStorage<T, A>.sentinel(),
+        cap: 0,
+        alloc: alloc
+    }
+
+    export static func new(): AllocStorage<T, A> => AllocStorage<T, A> {
+        ptr: AllocStorage<T, A>.sentinel(),
+        cap: 0,
+        alloc: A {}
+    }
+
+    export pure in func capacity(): usize => this.cap
+
+    export pure in func baseRoPtr(): T ro* {
+        if this.ptr.addr() == 0 {
+            return raw { ptrFromAddr<T>(alignOf<T>()) }
+        }
+        return this.ptr
+    }
+
+    export inout func basePtr(): T* {
+        if this.ptr.addr() == 0 {
+            return raw { ptrFromAddr<T>(alignOf<T>()) }
+        }
+        return this.ptr
+    }
+
+    export pure in func spillCount(): u64 => 0
+
+    export inout func tryGrowTo(minCap: usize, head: usize, count: usize): void ! AllocErr uses { A.allocate, A.deallocate } {
+        if minCap <= this.cap {
+            return
+        }
+        const elemSize = sizeOf<T>()
+        if elemSize == 0 {
+            this.cap = minCap
+            return
+        }
+        let oldLay = MemLayout.empty()
+        if this.cap > 0 {
+            oldLay = checkedBytes(this.cap, elemSize, alignOf<T>()) catch (e) => { throw e }
+        }
+        const newLay = checkedBytes(minCap, elemSize, alignOf<T>()) catch (e) => { throw e }
+        const span = this.alloc.allocate(newLay) catch (e) => { throw e }
+        const newPtr: T* = raw { span.ptr.cast<T>() }
+        if count > 0 {
+            const srcBase: T* = if this.ptr.addr() == 0 {
+                raw { ptrFromAddr<T>(alignOf<T>()) }
+            } else {
+                this.ptr
+            }
+            raw {
+                memMove(
+                    span.ptr,
+                    srcBase.wrappingAdd(head).cast<u8>(),
+                    count * elemSize
+                )
+            }
+        }
+        if this.cap > 0 {
+            this.alloc.deallocate(raw { this.ptr.cast<u8>() }, oldLay)
+        }
+        this.ptr = newPtr
+        this.cap = minCap
+    }
+
+    export inout func tryShrinkTo(newCap: usize, head: usize, count: usize): bool ! AllocErr uses { A.allocate, A.deallocate } {
+        if newCap >= this.cap {
+            return false
+        }
+        let target = newCap
+        if target < count {
+            target = count
+        }
+        if target >= this.cap {
+            return false
+        }
+        const elemSize = sizeOf<T>()
+        if elemSize == 0 {
+            this.cap = target
+            return true
+        }
+        const oldLay = checkedBytes(this.cap, elemSize, alignOf<T>()) catch (e) => { throw e }
+        if target == 0 {
+            this.alloc.deallocate(raw { this.ptr.cast<u8>() }, oldLay)
+            this.ptr = AllocStorage<T, A>.sentinel()
+            this.cap = 0
+            return true
+        }
+        const newLay = checkedBytes(target, elemSize, alignOf<T>()) catch (e) => { throw e }
+        const span = this.alloc.allocate(newLay) catch (e) => { throw e }
+        const newPtr: T* = raw { span.ptr.cast<T>() }
+        if count > 0 {
+            const srcBase: T* = if this.ptr.addr() == 0 {
+                raw { ptrFromAddr<T>(alignOf<T>()) }
+            } else {
+                this.ptr
+            }
+            raw {
+                memMove(
+                    span.ptr,
+                    srcBase.wrappingAdd(head).cast<u8>(),
+                    count * elemSize
+                )
+            }
+        }
+        this.alloc.deallocate(raw { this.ptr.cast<u8>() }, oldLay)
+        this.ptr = newPtr
+        this.cap = target
+        return true
+    }
+
+    export inout func release(): void uses { A.deallocate } {
+        if this.cap > 0 {
+            const elemSize = sizeOf<T>()
+            if elemSize > 0 {
+                const oldLay = checkedBytes(this.cap, elemSize, alignOf<T>()) catch (e) => MemLayout.empty()
+                this.alloc.deallocate(raw { this.ptr.cast<u8>() }, oldLay)
+            }
+            this.ptr = AllocStorage<T, A>.sentinel()
+            this.cap = 0
+        }
+    }
+}
+
+// 100% stack ring, 0 heap. CAP must be a compile-time power of two >= 4.
+@interior_mut
+export class InlineStorage<T, meta CAP: usize> : IRingStorage<T> where CAP >= 4 && (CAP & (CAP - 1)) == 0 {
+    private buf: UninitArray<T, CAP>
+
+    export static pure func new(): InlineStorage<T, CAP> => InlineStorage<T, CAP> {}
+
+    export pure in func capacity(): usize => CAP
+
+    export pure in func baseRoPtr(): T ro* => raw { ptrCast<T>(ptrAddrOf(inout this.buf)) }
+
+    export inout func basePtr(): T* => raw { this.buf.basePtr() }
+
+    export pure in func spillCount(): u64 => 0
+
+    export inout func tryGrowTo(minCap: usize, head: usize, count: usize): void ! AllocErr {
+        if minCap <= CAP {
+            return
+        }
+        throw AllocErr.CapacityOverflow
+    }
+
+    export inout func tryShrinkTo(newCap: usize, head: usize, count: usize): bool ! AllocErr => false
+
+    export inout func release(): void {}
+}
+
+// Move-safe small-buffer-optimized storage: inline ring until overflow, then
+// spills to the allocator; shrinks back inline when newCap <= INLINE_CAP.
+// No self-pointer is stored, so moving the storage moves the inline ring by
+// value safely.
+@interior_mut
+export class SmallStorage<T, meta INLINE_CAP: usize, A: IAllocator = HeapAlloc> : IRingStorage<T> where INLINE_CAP >= 4 && (INLINE_CAP & (INLINE_CAP - 1)) == 0 {
+    private buf: UninitArray<T, INLINE_CAP>
+    private heapPtr: T*
+    private heapCap: usize
+    private spilledVal: bool
+    private spillEvents: u64
+    private alloc: A
+
+    static pure func sentinel(): T* => raw { ptrFromAddr<T>(alignOf<T>()) }
+
+    export static pure func newWithAlloc(alloc: A): SmallStorage<T, INLINE_CAP, A> => SmallStorage<T, INLINE_CAP, A> {
+        heapPtr: SmallStorage<T, INLINE_CAP, A>.sentinel(),
+        heapCap: 0,
+        spilledVal: false,
+        spillEvents: 0,
+        alloc: alloc
+    }
+
+    export static pure func new(): SmallStorage<T, INLINE_CAP, A> => SmallStorage<T, INLINE_CAP, A> {
+        heapPtr: SmallStorage<T, INLINE_CAP, A>.sentinel(),
+        heapCap: 0,
+        spilledVal: false,
+        spillEvents: 0,
+        alloc: A {}
+    }
+
+    export pure in func capacity(): usize {
+        if this.spilledVal {
+            return this.heapCap
+        }
+        return INLINE_CAP
+    }
+
+    export pure in func baseRoPtr(): T ro* {
+        if this.spilledVal {
+            if this.heapPtr.addr() == 0 {
+                return raw { ptrFromAddr<T>(alignOf<T>()) }
+            }
+            return this.heapPtr
+        }
+        return raw { ptrCast<T>(ptrAddrOf(inout this.buf)) }
+    }
+
+    export inout func basePtr(): T* {
+        if this.spilledVal {
+            if this.heapPtr.addr() == 0 {
+                return raw { ptrFromAddr<T>(alignOf<T>()) }
+            }
+            return this.heapPtr
+        }
+        return raw { this.buf.basePtr() }
+    }
+
+    export pure in func spillCount(): u64 => this.spillEvents
+
+    export inout func tryGrowTo(minCap: usize, head: usize, count: usize): void ! AllocErr uses { A.allocate, A.deallocate } {
+        const curCap = if this.spilledVal {
+            this.heapCap
+        } else {
+            INLINE_CAP
+        }
+        if minCap <= curCap {
+            return
+        }
+        const elemSize = sizeOf<T>()
+        if elemSize == 0 {
+            if !this.spilledVal {
+                this.spilledVal = true
+                this.spillEvents += 1
+                this.heapPtr = SmallStorage<T, INLINE_CAP, A>.sentinel()
+                this.heapCap = minCap
+            } else {
+                this.heapCap = minCap
+            }
+            return
+        }
+        const newLay = checkedBytes(minCap, elemSize, alignOf<T>()) catch (e) => { throw e }
+        const span = this.alloc.allocate(newLay) catch (e) => { throw e }
+        const newPtr: T* = raw { span.ptr.cast<T>() }
+        if count > 0 {
+            const srcBase: T* = if this.spilledVal {
+                if this.heapPtr.addr() == 0 {
+                    raw { ptrFromAddr<T>(alignOf<T>()) }
+                } else {
+                    this.heapPtr
+                }
+            } else {
+                raw { this.buf.basePtr() }
+            }
+            raw {
+                memMove(
+                    span.ptr,
+                    srcBase.wrappingAdd(head).cast<u8>(),
+                    count * elemSize
+                )
+            }
+        }
+        if this.spilledVal {
+            if this.heapCap > 0 {
+                const oldLay = checkedBytes(this.heapCap, elemSize, alignOf<T>()) catch (e) => MemLayout.empty()
+                this.alloc.deallocate(raw { this.heapPtr.cast<u8>() }, oldLay)
+            }
+        } else {
+            this.spillEvents += 1
+        }
+        this.heapPtr = newPtr
+        this.heapCap = minCap
+        this.spilledVal = true
+    }
+
+    export inout func tryShrinkTo(newCap: usize, head: usize, count: usize): bool ! AllocErr uses { A.allocate, A.deallocate } {
+        if !this.spilledVal {
+            return false
+        }
+        let target = newCap
+        if target < count {
+            target = count
+        }
+        if target >= this.heapCap {
+            return false
+        }
+        const elemSize = sizeOf<T>()
+        if target <= INLINE_CAP {
+            if elemSize > 0 && count > 0 {
+                const srcBase: T* = if this.heapPtr.addr() == 0 {
+                    raw { ptrFromAddr<T>(alignOf<T>()) }
+                } else {
+                    this.heapPtr
+                }
+                raw {
+                    memMove(
+                        this.buf.basePtr().cast<u8>(),
+                        srcBase.wrappingAdd(head).cast<u8>(),
+                        count * elemSize
+                    )
+                }
+            }
+            if elemSize > 0 && this.heapCap > 0 && this.heapPtr.addr() != 0 {
+                const oldLay = checkedBytes(this.heapCap, elemSize, alignOf<T>()) catch (e) => MemLayout.empty()
+                this.alloc.deallocate(raw { this.heapPtr.cast<u8>() }, oldLay)
+            }
+            this.heapPtr = SmallStorage<T, INLINE_CAP, A>.sentinel()
+            this.heapCap = 0
+            this.spilledVal = false
+            return true
+        }
+        if elemSize == 0 {
+            this.heapCap = target
+            return true
+        }
+        const newLay = checkedBytes(target, elemSize, alignOf<T>()) catch (e) => { throw e }
+        const span = this.alloc.allocate(newLay) catch (e) => { throw e }
+        const newPtr: T* = raw { span.ptr.cast<T>() }
+        if count > 0 {
+            const srcBase: T* = if this.heapPtr.addr() == 0 {
+                raw { ptrFromAddr<T>(alignOf<T>()) }
+            } else {
+                this.heapPtr
+            }
+            raw {
+                memMove(
+                    span.ptr,
+                    srcBase.wrappingAdd(head).cast<u8>(),
+                    count * elemSize
+                )
+            }
+        }
+        const oldLay = checkedBytes(this.heapCap, elemSize, alignOf<T>()) catch (e) => MemLayout.empty()
+        this.alloc.deallocate(raw { this.heapPtr.cast<u8>() }, oldLay)
+        this.heapPtr = newPtr
+        this.heapCap = target
+        return true
+    }
+
+    export inout func release(): void uses { A.deallocate } {
+        if this.spilledVal {
+            const elemSize = sizeOf<T>()
+            if elemSize > 0 && this.heapCap > 0 && this.heapPtr.addr() != 0 {
+                const oldLay = checkedBytes(this.heapCap, elemSize, alignOf<T>()) catch (e) => MemLayout.empty()
+                this.alloc.deallocate(raw { this.heapPtr.cast<u8>() }, oldLay)
+            }
+            this.heapPtr = SmallStorage<T, INLINE_CAP, A>.sentinel()
+            this.heapCap = 0
+            this.spilledVal = false
+        }
+    }
+}
+
+// Caller-supplied borrowed slice; never allocates, never grows or frees.
+export class BorrowedStorage<T> : IRingStorage<T> {
+    private ptr: T*
+    private cap: usize
+
+    export static pure func over(inout buf: T[]): BorrowedStorage<T> {
+        const p: T* = if buf.len > 0 {
+            raw { ptrAddrOf(inout buf[0]) }
+        } else {
+            raw { ptrFromAddr<T>(alignOf<T>()) }
+        }
+        return BorrowedStorage<T> { ptr: p, cap: buf.len }
+    }
+
+    export pure in func capacity(): usize => this.cap
+
+    export pure in func baseRoPtr(): T ro* => this.ptr
+
+    export inout func basePtr(): T* => this.ptr
+
+    export pure in func spillCount(): u64 => 0
+
+    export inout func tryGrowTo(minCap: usize, head: usize, count: usize): void ! AllocErr {
+        if minCap <= this.cap {
+            return
+        }
+        throw AllocErr.CapacityOverflow
+    }
+
+    export inout func tryShrinkTo(newCap: usize, head: usize, count: usize): bool ! AllocErr => false
+
+    export inout func release(): void {}
+}

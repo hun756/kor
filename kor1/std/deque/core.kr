@@ -1,0 +1,330 @@
+module std.deque.core
+
+import std.alloc.core { AllocErr }
+
+export meta const DEQUE_MIN_CAP: usize = 4
+export meta const DEQUE_MAX_CAP: usize = 0x4000000000000000
+export meta const DEQUE_LOCK_BIT: usize = 0x8000000000000000
+export meta const DEQUE_HEAD_MASK: usize = 0x7FFFFFFFFFFFFFFF
+
+export enum DequeErr: u8 {
+    Empty = 1,
+    Full = 2,
+    Locked = 3,
+    CapacityOverflow = 4,
+    InvalidCapacity = 5
+}
+
+export enum OverflowMode: u8 {
+    Grow = 0,
+    Reject = 1,
+    OverwriteOldest = 2,
+    DropNewest = 3
+}
+
+export struct SearchResult {
+    export found: bool
+    export index: usize
+}
+
+// RO/RW 2-slice views are strictly distinct types: `RingSlices` exposes only
+// read-only pointers, `RingMutSlices` mutable pointers.
+export struct RingSlices<T> {
+    export p0: T ro*
+    export l0: usize
+    export p1: T ro*
+    export l1: usize
+
+    export pure in func firstLen(): usize => this.l0
+    export pure in func secondLen(): usize => this.l1
+    export pure in func total(): usize => this.l0 + this.l1
+    export pure in func firstPtr(): T ro* => this.p0
+    export pure in func secondPtr(): T ro* => this.p1
+    export pure in func isEmpty(): bool => this.l0 == 0 && this.l1 == 0
+}
+
+export struct RingMutSlices<T> {
+    export p0: T*
+    export l0: usize
+    export p1: T*
+    export l1: usize
+
+    export pure in func firstLen(): usize => this.l0
+    export pure in func secondLen(): usize => this.l1
+    export pure in func total(): usize => this.l0 + this.l1
+    export pure in func firstPtr(): T* => this.p0
+    export pure in func secondPtr(): T* => this.p1
+    export pure in func isEmpty(): bool => this.l0 == 0 && this.l1 == 0
+    export pure in func firstSlice(): T[] => raw { this.p0.asSlice(this.l0) }
+    export pure in func secondSlice(): T[] => raw { this.p1.asSlice(this.l1) }
+}
+
+// Zero-byte grow/shrink policies.
+export interface IShrinkPolicy {
+    export pure in func targetCap(count: usize, cap: usize, minCap: usize): usize
+}
+
+export struct NeverShrink : IShrinkPolicy {
+    export pure in func targetCap(count: usize, cap: usize, minCap: usize): usize => cap
+}
+
+export struct HysteresisShrink : IShrinkPolicy {
+    export pure in func targetCap(count: usize, cap: usize, minCap: usize): usize {
+        if cap <= minCap {
+            return cap
+        }
+        if count > cap / 4 {
+            return cap
+        }
+        let target: usize = minCap
+        while target < count {
+            if target > DEQUE_MAX_CAP / 2 {
+                return cap
+            }
+            target = target * 2
+        }
+        if target < cap {
+            return target
+        }
+        return cap
+    }
+}
+
+// Zero-byte default observer + deterministic metrics observer.
+export interface IDequeObserver {
+    export inout func onGrow(fromCap: usize, toCap: usize): void
+    export inout func onOverwrite(): void
+    export inout func onSpillToHeap(): void
+    export inout func onHighWater(count: usize): void
+}
+
+export struct NoOpObserver : IDequeObserver {
+    export inout func onGrow(fromCap: usize, toCap: usize): void {}
+    export inout func onOverwrite(): void {}
+    export inout func onSpillToHeap(): void {}
+    export inout func onHighWater(count: usize): void {}
+}
+
+export struct MetricsObserver : IDequeObserver {
+    export highWaterMark: usize
+    export growCount: u64
+    export spilledToHeap: u64
+    export overwriteCount: u64
+
+    export inout func onGrow(fromCap: usize, toCap: usize): void {
+        this.growCount += 1
+    }
+    export inout func onOverwrite(): void {
+        this.overwriteCount += 1
+    }
+    export inout func onSpillToHeap(): void {
+        this.spilledToHeap += 1
+    }
+    export inout func onHighWater(count: usize): void {
+        if count > this.highWaterMark {
+            this.highWaterMark = count
+        }
+    }
+}
+
+// Functional interfaces: zero closure allocation, zero heap.
+export interface IPredicate<T> {
+    export pure in func test(in v: T): bool
+}
+
+export interface IComparator<T> {
+    export pure in func compare(in a: T, in b: T): i32
+}
+
+export interface IVisitor<T> {
+    export inout func visit(in v: T): void
+}
+
+export interface IMutVisitor<T> {
+    export inout func visitMut(inout v: T): void
+}
+
+// ---------------------------------------------------------------------------
+// Zero-copy linear permits / chunks (E0303 enforced: every token must be
+// consumed by commit/release/finish).
+// ---------------------------------------------------------------------------
+
+export linear class BackSlotPermit<T> {
+    export slotPtrVal: T*
+    export expectedHeadVal: usize
+    export expectedCountVal: usize
+    export ownerToken: usize
+
+    export static pure func open(
+        p: T*,
+        expectedHead: usize,
+        expectedCount: usize,
+        ownerToken: usize
+    ): BackSlotPermit<T> => BackSlotPermit<T> {
+        slotPtrVal: p,
+        expectedHeadVal: expectedHead,
+        expectedCountVal: expectedCount,
+        ownerToken: ownerToken
+    }
+
+    export pure in func slotPtr(): T* => this.slotPtrVal
+    export pure in func owner(): usize => this.ownerToken
+}
+
+export linear class FrontSlotPermit<T> {
+    export slotPtrVal: T*
+    export nextHeadVal: usize
+    export expectedCountVal: usize
+    export ownerToken: usize
+
+    export static pure func open(
+        p: T*,
+        nextHead: usize,
+        expectedCount: usize,
+        ownerToken: usize
+    ): FrontSlotPermit<T> => FrontSlotPermit<T> {
+        slotPtrVal: p,
+        nextHeadVal: nextHead,
+        expectedCountVal: expectedCount,
+        ownerToken: ownerToken
+    }
+
+    export pure in func slotPtr(): T* => this.slotPtrVal
+    export pure in func owner(): usize => this.ownerToken
+}
+
+export linear class DequeWriteChunk<T> {
+    export ptr0Val: T*
+    export len0Val: usize
+    export ptr1Val: T*
+    export len1Val: usize
+    export startHeadVal: usize
+    export startCountVal: usize
+    export ownerToken: usize
+
+    export static pure func open(
+        p0: T*,
+        l0: usize,
+        p1: T*,
+        l1: usize,
+        startHead: usize,
+        startCount: usize,
+        ownerToken: usize
+    ): DequeWriteChunk<T> => DequeWriteChunk<T> {
+        ptr0Val: p0,
+        len0Val: l0,
+        ptr1Val: p1,
+        len1Val: l1,
+        startHeadVal: startHead,
+        startCountVal: startCount,
+        ownerToken: ownerToken
+    }
+
+    export pure in func totalSlots(): usize => this.len0Val + this.len1Val
+    export pure in func firstLen(): usize => this.len0Val
+    export pure in func secondLen(): usize => this.len1Val
+    export pure in func firstPtr(): T* => this.ptr0Val
+    export pure in func secondPtr(): T* => this.ptr1Val
+    export pure in func owner(): usize => this.ownerToken
+
+    export pure in func slotPtr(i: usize): T* {
+        if i < this.len0Val {
+            return raw { this.ptr0Val.wrappingAdd(i) }
+        }
+        return raw { this.ptr1Val.wrappingAdd(i - this.len0Val) }
+    }
+}
+
+export linear class DequeReadChunk<T> {
+    export ptr0Val: T ro*
+    export len0Val: usize
+    export ptr1Val: T ro*
+    export len1Val: usize
+    export startHeadVal: usize
+    export startCountVal: usize
+    export ownerToken: usize
+
+    export static pure func open(
+        p0: T ro*,
+        l0: usize,
+        p1: T ro*,
+        l1: usize,
+        startHead: usize,
+        startCount: usize,
+        ownerToken: usize
+    ): DequeReadChunk<T> => DequeReadChunk<T> {
+        ptr0Val: p0,
+        len0Val: l0,
+        ptr1Val: p1,
+        len1Val: l1,
+        startHeadVal: startHead,
+        startCountVal: startCount,
+        ownerToken: ownerToken
+    }
+
+    export pure in func totalItems(): usize => this.len0Val + this.len1Val
+    export pure in func firstLen(): usize => this.len0Val
+    export pure in func secondLen(): usize => this.len1Val
+    export pure in func firstPtr(): T ro* => this.ptr0Val
+    export pure in func secondPtr(): T ro* => this.ptr1Val
+    export pure in func owner(): usize => this.ownerToken
+
+    export pure in func itemPtr(i: usize): T ro* {
+        if i < this.len0Val {
+            return raw { this.ptr0Val.wrappingAdd(i) }
+        }
+        return raw { this.ptr1Val.wrappingAdd(i - this.len0Val) }
+    }
+}
+
+export linear class DrainCursor<T> {
+    export basePtrVal: T*
+    export capMaskVal: usize
+    export startHeadVal: usize
+    export startVal: usize
+    export endVal: usize
+    export ownerToken: usize
+
+    export static pure func open(
+        basePtr: T*,
+        capMask: usize,
+        startHead: usize,
+        start: usize,
+        end: usize,
+        ownerToken: usize
+    ): DrainCursor<T> => DrainCursor<T> {
+        basePtrVal: basePtr,
+        capMaskVal: capMask,
+        startHeadVal: startHead,
+        startVal: start,
+        endVal: end,
+        ownerToken: ownerToken
+    }
+
+    export pure in func start(): usize => this.startVal
+    export pure in func end(): usize => this.endVal
+    export pure in func len(): usize => this.endVal - this.startVal
+    export pure in func owner(): usize => this.ownerToken
+
+    export pure in func elementPtr(i: usize): T* {
+        const slot = (this.startHeadVal + this.startVal + i) & this.capMaskVal
+        return raw { this.basePtrVal.wrappingAdd(slot) }
+    }
+}
+
+export pure func roundDequeCap(want: usize): usize ! AllocErr {
+    if want == 0 {
+        return 0
+    }
+    if want > DEQUE_MAX_CAP {
+        throw AllocErr.CapacityOverflow
+    }
+    let c: usize = DEQUE_MIN_CAP
+    while c < want {
+        if c > DEQUE_MAX_CAP / 2 {
+            throw AllocErr.CapacityOverflow
+        }
+        c = c * 2
+    }
+    return c
+}
