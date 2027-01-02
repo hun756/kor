@@ -1,0 +1,69 @@
+module std.executor.combinators
+
+import std.context.core { Deadline }
+import std.executor.core {
+    ExecErr,
+    ExecutorPureRealm,
+    TaskId
+}
+
+// =============================================================================
+// `Either<A, B>` outcome for stack-resident racing combinators
+// =============================================================================
+
+export enum Either<A, B> {
+    First(A),
+    Second(B)
+}
+
+// =============================================================================
+// `linear class Nursery`: Structured Concurrency Scope (`E0303`)
+//   - Tracks child `TaskId`s on the stack (zero extra heap allocation).
+//   - Leaving scope without `cancelAllAndClose()` or `closeClean()` is E0303.
+// =============================================================================
+
+export meta const NURSERY_MAX_CHILDREN: usize = 32
+
+export linear class Nursery {
+    private childIds: TaskId[NURSERY_MAX_CHILDREN]
+    private childCount: u8
+    private scopeDeadline: Deadline
+    private failFast: bool
+
+    realm ExecutorPureRealm
+    export static pure func open(deadline: Deadline = Deadline.none(), failFast: bool = true): Nursery =>
+        Nursery {
+            childCount: 0,
+            scopeDeadline: deadline,
+            failFast: failFast
+        }
+
+    @inline(.always) export pure in func count(): u8 => this.childCount
+    @inline(.always) export pure in func deadline(): Deadline => this.scopeDeadline
+    @inline(.always) export pure in func isFailFast(): bool => this.failFast
+
+    export inout func track(id: TaskId): void ! ExecErr {
+        if this.childCount.toUsize() >= NURSERY_MAX_CHILDREN { throw ExecErr.QueueFull }
+        this.childIds[this.childCount.toUsize()] = id
+        this.childCount = this.childCount + 1
+    }
+
+    export pure in func childAt(i: usize): TaskId =>
+        if i < this.childCount.toUsize() { this.childIds[i] } else { TaskId.invalid() }
+
+    export move func cancelAllAndClose(execPtr: u8*, cancelFn: fn(u8*, TaskId): bool): u32 {
+        let cancelled: u32 = 0
+        for i in 0..this.childCount.toUsize() {
+            if raw { cancelFn }(execPtr, this.childIds[i]) { cancelled += 1 }
+        }
+        consume(move this)
+        return cancelled
+    }
+
+    export move func closeClean(execPtr: u8*, cancelFn: fn(u8*, TaskId): bool) {
+        for i in 0..this.childCount.toUsize() {
+            const _c = raw { cancelFn }(execPtr, this.childIds[i])
+        }
+        consume(move this)
+    }
+}
