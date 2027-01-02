@@ -1,0 +1,285 @@
+module std.compute.kernel
+
+import std.compute.buffer {
+    WorkgroupScratch,
+    WriteView
+}
+import std.compute.types {
+    ComputeErr,
+    ComputePureRealm,
+    ComputeRealm,
+    DeviceLimits,
+    Dim3,
+    DispatchIndirectArgs,
+    LaunchId,
+    ValidatedGrid,
+    gridFor1D,
+    gridFor2D
+}
+
+// =============================================================================
+// 1. Monomorphic Kernel Contracts (0 dyn, full effect projection)
+// =============================================================================
+
+export interface IKernel {
+    export inout func run(id: LaunchId)
+}
+
+// Multi-phase workgroup kernel: the dispatcher inserts a deterministic
+// workgroup barrier between every `phase = 0 .. phaseCount - 1`.
+export interface IPhasedKernel {
+    export pure in func phaseCount(): u32
+    export inout func initShared(inout shared: WorkgroupScratch): void ! ComputeErr
+    export inout func runPhase(phase: u32, id: LaunchId, inout shared: WorkgroupScratch)
+}
+
+// Deterministic local-thread execution order modes.
+export enum ExecOrder: u8 {
+    Canonical = 0,
+    ReverseLocal = 1,
+    AdversarialStride = 2
+}
+
+// =============================================================================
+// 2. Deterministic Workgroup Collectives (`WorkgroupOps`)
+// =============================================================================
+
+export struct WorkgroupOps {
+    // Deterministic pairwise-tree sum over a tile.
+    realm ComputePureRealm
+    export static pure func reduceSumU64(inout tile: WriteView<u64>, count: usize): u64 ! ComputeErr {
+        if count == 0 {
+            return 0
+        }
+        let n = count
+        while n > 1 {
+            const half = n >> 1
+            for i in 0..half {
+                const a = try tile.load(i)
+                const b = try tile.load(i + half)
+                try tile.store(i, a +% b)
+            }
+            if (n & 1) != 0 {
+                const last = try tile.load(n - 1)
+                const first = try tile.load(0)
+                try tile.store(0, first +% last)
+            }
+            n = half
+        }
+        return try tile.load(0)
+    }
+
+    // In-place exclusive prefix scan; returns the total sum (u32 wrapping).
+    realm ComputePureRealm
+    export static pure func scanExclusiveU32(inout tile: WriteView<u32>, count: usize): u32 ! ComputeErr {
+        let running: u32 = 0
+        for i in 0..count {
+            const v = try tile.load(i)
+            try tile.store(i, running)
+            running = running +% v
+        }
+        return running
+    }
+}
+
+// =============================================================================
+// 3. Zero-Vtable, Zero-Heap, Effect-Projected CPU Executors
+// =============================================================================
+
+@inline(.always)
+pure func buildLaunchId(
+    in vg: ValidatedGrid,
+    gx: u32, gy: u32, gz: u32,
+    lx: u32, ly: u32, lz: u32,
+    blockLinear: u64,
+    localIdx: u32
+): LaunchId {
+    const b = vg.block()
+    const sg = vg.subgroupSize()
+    return LaunchId {
+        groupId: Dim3.coord(gx, gy, gz),
+        localId: Dim3.coord(lx, ly, lz),
+        globalId: Dim3.coord(gx * b.x + lx, gy * b.y + ly, gz * b.z + lz),
+        localIndex: localIdx,
+        groupThreads: vg.groupThreads(),
+        subgroupId: localIdx / sg,
+        subgroupLane: localIdx % sg,
+        globalIndex: blockLinear * vg.groupThreads().toU64() + localIdx.toU64()
+    }
+}
+
+// Bijective permutation of local thread indices for adversarial testing.
+@inline(.always)
+pure func mapLocalIndex(rawIdx: u32, groupThreads: u32, order: ExecOrder): u32 {
+    switch order {
+        .Canonical => return rawIdx
+        .ReverseLocal => return (groupThreads - 1) - rawIdx
+        .AdversarialStride => {
+            const evens = (groupThreads + 1) >> 1
+            if (rawIdx & 1) == 0 {
+                return rawIdx >> 1
+            }
+            return evens + (rawIdx >> 1)
+        }
+    }
+}
+
+// 1) Generic 3D monomorphic executor (0 dyn, 0 heap, 0 per-thread validation).
+realm ComputeRealm
+export func dispatch<K: IKernel.{run}>(
+    in vg: ValidatedGrid,
+    inout kernel: K,
+    order: ExecOrder = .Canonical
+): u64 uses kernel.run {
+    const g = vg.grid()
+    const b = vg.block()
+    const groupThreads = vg.groupThreads()
+    const bx = b.x
+    const bxy = b.x * b.y
+
+    let blockLinear: u64 = 0
+    for gz in 0..g.z {
+        for gy in 0..g.y {
+            for gx in 0..g.x {
+                for step in 0..groupThreads {
+                    const localIdx = mapLocalIndex(step, groupThreads, order)
+                    const lz = localIdx / bxy
+                    const rem = localIdx - lz * bxy
+                    const ly = rem / bx
+                    const lx = rem - ly * bx
+                    const id = buildLaunchId(vg, gx, gy, gz, lx, ly, lz, blockLinear, localIdx)
+                    kernel.run(id)
+                }
+                blockLinear += 1
+            }
+        }
+    }
+    return vg.totalThreads()
+}
+
+// 2) Tail-clipped 1D executor (`globalId.x < count`).
+realm ComputeRealm
+export func dispatch1D<K: IKernel.{run}>(
+    count: u32,
+    blockSize: u32,
+    inout kernel: K,
+    order: ExecOrder = .Canonical,
+    limits: DeviceLimits?= null
+): u64 ! ComputeErr uses kernel.run {
+    const lim = limits ?? DeviceLimits.desktopGpu()
+    const vg = try gridFor1D(count, blockSize, lim)
+    const g = vg.grid()
+    const bx = vg.block().x
+    let blockLinear: u64 = 0
+    for gx in 0..g.x {
+        for step in 0..bx {
+            const lx = mapLocalIndex(step, bx, order)
+            const globalX = gx * bx + lx
+            if globalX < count {
+                const id = buildLaunchId(vg, gx, 0, 0, lx, 0, 0, blockLinear, lx)
+                kernel.run(id)
+            }
+        }
+        blockLinear += 1
+    }
+    return count.toU64()
+}
+
+// 3) 2D image / tile executor (`globalId.x < width && globalId.y < height`).
+realm ComputeRealm
+export func dispatch2D<K: IKernel.{run}>(
+    width: u32,
+    height: u32,
+    blockX: u32,
+    blockY: u32,
+    inout kernel: K,
+    order: ExecOrder = .Canonical,
+    limits: DeviceLimits?= null
+): u64 ! ComputeErr uses kernel.run {
+    const lim = limits ?? DeviceLimits.desktopGpu()
+    const vg = try gridFor2D(width, height, blockX, blockY, lim)
+    const g = vg.grid()
+    const b = vg.block()
+    const bx = b.x
+    const by = b.y
+    const groupThreads = vg.groupThreads()
+    let blockLinear: u64 = 0
+    for gy in 0..g.y {
+        for gx in 0..g.x {
+            for step in 0..groupThreads {
+                const localIdx = mapLocalIndex(step, groupThreads, order)
+                const ly = localIdx / bx
+                const lx = localIdx - ly * bx
+                if (gx * bx + lx) < width && (gy * by + ly) < height {
+                    const id = buildLaunchId(vg, gx, gy, 0, lx, ly, 0, blockLinear, localIdx)
+                    kernel.run(id)
+                }
+            }
+            blockLinear += 1
+        }
+    }
+    return width.toU64() * height.toU64()
+}
+
+// 4) GPU-driven indirect dispatch from a 12-byte DispatchIndirectArgs.
+realm ComputeRealm
+export func dispatchIndirect<K: IKernel.{run}>(
+    args: DispatchIndirectArgs,
+    block: Dim3,
+    inout kernel: K,
+    limits: DeviceLimits?= null
+): u64 ! ComputeErr uses kernel.run {
+    const lim = limits ?? DeviceLimits.desktopGpu()
+    const vg = try ValidatedGrid.checked(args.asDim3(), block, lim)
+    return dispatch(vg, inout kernel, .Canonical)
+}
+
+// 5) Real workgroup barrier + shared memory executor.
+//    Each workgroup gets an isolated WorkgroupScratch; every phase finishes for
+//    all threads in the workgroup before the next phase begins.
+realm ComputeRealm
+export func dispatchPhased<K: IPhasedKernel.{phaseCount, initShared, runPhase}>(
+    in vg: ValidatedGrid,
+    inout sharedBacking: u8[],
+    inout kernel: K,
+    order: ExecOrder = .Canonical,
+    poisonSharedBetweenGroups: bool = true,
+    limits: DeviceLimits?= null
+): u64 ! ComputeErr uses { kernel.initShared, kernel.runPhase } {
+    const lim = limits ?? DeviceLimits.desktopGpu()
+    const phases = kernel.phaseCount()
+    if phases == 0 {
+        throw ComputeErr.InvalidPhaseCount
+    }
+
+    let scratch = try WorkgroupScratch.over(inout sharedBacking, lim.maxSharedBytes.toUsize())
+    const g = vg.grid()
+    const b = vg.block()
+    const groupThreads = vg.groupThreads()
+    const bx = b.x
+    const bxy = b.x * b.y
+
+    let blockLinear: u64 = 0
+    for gz in 0..g.z {
+        for gy in 0..g.y {
+            for gx in 0..g.x {
+                scratch.resetForWorkgroup(poisonSharedBetweenGroups)
+                kernel.initShared(inout scratch)
+
+                for phase in 0..phases {
+                    for step in 0..groupThreads {
+                        const localIdx = mapLocalIndex(step, groupThreads, order)
+                        const lz = localIdx / bxy
+                        const rem = localIdx - lz * bxy
+                        const ly = rem / bx
+                        const lx = rem - ly * bx
+                        const id = buildLaunchId(vg, gx, gy, gz, lx, ly, lz, blockLinear, localIdx)
+                        kernel.runPhase(phase, id, inout scratch)
+                    }
+                }
+                blockLinear += 1
+            }
+        }
+    }
+    return vg.totalThreads()
+}
