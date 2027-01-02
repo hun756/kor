@@ -1,0 +1,116 @@
+// #expect_result(42)
+module conformance.std_io_v2_regressions_ok
+
+import std.io.buf { Utf8Step, Utf8StreamDecoder }
+import std.io.core { BorrowedBuf, IoErr }
+import std.io.policy { IoRateEngine, IoTunables }
+
+// 1. Cross-chunk Invalid must NOT swallow 'A'/'B' from the next chunk.
+func checkUtf8CrossChunkInvalid(): i32 {
+    let dec = Utf8StreamDecoder.new()
+    let c1: u8[2] = [0xF0, 0x9F] // incomplete 4-byte emoji
+    let off1: usize = 0
+    const s1 = dec.nextCodepoint(c1[0..2], inout off1)
+    let ok1 = false
+    switch s1 {
+        Utf8Step.NeedMore(n) => {
+            if n == 2 { ok1 = true }
+        }
+        _ => {}
+    }
+    if !ok1 { return 1 }
+
+    let c2: u8[2] = [0x41, 0x42] // "AB"
+    let off2: usize = 0
+    const s2 = dec.nextCodepoint(c2[0..2], inout off2)
+    let ok2 = false
+    switch s2 {
+        Utf8Step.Invalid(at, fromChunk, dropped) => {
+            if at == 0 && fromChunk == 0 && dropped == 2 { ok2 = true }
+        }
+        _ => {}
+    }
+    if !ok2 || off2 != 0 { return 2 }
+
+    const s3 = dec.nextCodepoint(c2[0..2], inout off2)
+    let ok3 = false
+    switch s3 {
+        Utf8Step.Codepoint(cp, n) => {
+            if cp == 0x41 && n == 1 { ok3 = true }
+        }
+        _ => {}
+    }
+    if !ok3 { return 3 }
+
+    const s4 = dec.nextCodepoint(c2[0..2], inout off2)
+    let ok4 = false
+    switch s4 {
+        Utf8Step.Codepoint(cp, n) => {
+            if cp == 0x42 && n == 1 { ok4 = true }
+        }
+        _ => {}
+    }
+    if !ok4 { return 4 }
+
+    // 0xE0 0x80 must be rejected immediately at byte 2 (no waiting for byte 3).
+    let d2 = Utf8StreamDecoder.new()
+    let ov: u8[2] = [0xE0, 0x80]
+    const out = d2.feedOutcome(ov[0..2])
+    if !out.isError || out.validUpTo != 0 || out.consumeFromChunk != 1 { return 5 }
+    return 0
+}
+
+// 2. Remainder-preserving token bucket (500 B/s, 500 ns steps = zero starvation).
+func checkRateEngineStarvationFree(): i32 {
+    let eng = IoRateEngine.new(0)
+    let t = IoTunables.defaults()
+    t.maxBytesPerSec = 500
+
+    // Drain initial burst (500 bytes).
+    const first = eng.allowRead(in t, 0, 500) catch (_) => return 1
+    if first != 500 { return 2 }
+    eng.commitRead(in t, 500)
+
+    // At 500 B/s, 4000 ticks * 500 ns = 2 ms = 1 full byte credit.
+    let nowNs: u64 = 0
+    let credited = false
+    for _ in 0..4000 {
+        nowNs = nowNs + 500
+        let got: usize = eng.allowRead(in t, nowNs, 1) catch (_) => 0.toUsize()
+        if got == 1 {
+            eng.commitRead(in t, 1)
+            credited = true
+            break
+        }
+    }
+    if !credited { return 3 }
+    return 0
+}
+
+// 3. BorrowedBuf + linear BorrowedCursor dual-watermark protocol.
+func checkBorrowedCursor(): i32 {
+    let rawBuf: u8[64] = [0; 64]
+    let view = rawBuf[0..64]
+    let bb = raw { BorrowedBuf.fromUninit(ptrAddrOf(inout view[0]), view.len) }
+    if bb.initLen() != 0 || bb.filledLen() != 0 { return 1 }
+
+    let cur = bb.beginCursor() catch (_) => return 2
+    let _sl = cur.ensureInit(16)
+    let msg: u8[3] = [75, 79, 82]
+    let appendOk = true
+    cur.append(msg[0..3]) catch (_) => { appendOk = false }
+    bb.commitCursor(move cur) catch (_) => return 4
+    if !appendOk { return 3 }
+    if bb.filledLen() != 3 || bb.initLen() != 16 { return 5 }
+
+    bb.clear() catch (_) => return 6
+    if bb.filledLen() != 0 || bb.initLen() != 16 { return 7 }
+    return 0
+}
+
+export func main(): i32 {
+    if checkUtf8CrossChunkInvalid() != 0 { return 1 }
+    if checkRateEngineStarvationFree() != 0 { return 2 }
+    if checkBorrowedCursor() != 0 { return 3 }
+    return 42
+}
