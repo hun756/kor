@@ -1,0 +1,412 @@
+module std.fmt.num
+
+import core.intrinsics { memCopy }
+import std.fmt.sink { IFmtSink }
+import std.fmt.spec { FmtAlign, FmtErr, FmtPureRealm, FmtSign, FmtSpec, FmtType }
+import std.str { Str }
+
+// 200-byte two-digit lookup table (`00..99`) stored as rodata str literal.
+meta const DIGIT_PAIRS: str = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
+meta const HEX_LOW: str = "0123456789abcdef"
+meta const HEX_UP: str  = "0123456789ABCDEF"
+
+// =============================================================================
+// 1. Shared Alignment & Sign-Aware Fill Emitter (`emitPartsAligned`)
+// =============================================================================
+
+export func emitPartsAligned<S: IFmtSink.{writeBytes, writeFill}>(
+    inout sink: S,
+    prefix: u8[],
+    body: u8[],
+    spec: FmtSpec,
+    defaultRight: bool
+): void ! FmtErr uses { sink.writeBytes, sink.writeFill } {
+    const total = prefix.len + body.len
+    const minW = spec.width.toUsize()
+    if minW <= total {
+        if prefix.len > 0 { sink.writeBytes(prefix) }
+        if body.len > 0   { sink.writeBytes(body) }
+        return
+    }
+    const pad = minW - total
+    const effAlign = if spec.align == .Default {
+        if defaultRight { FmtAlign.Right } else { FmtAlign.Left }
+    } else {
+        spec.align
+    }
+    switch effAlign {
+        case .Left => {
+            if prefix.len > 0 { sink.writeBytes(prefix) }
+            if body.len > 0   { sink.writeBytes(body) }
+            sink.writeFill(spec.fill, pad)
+        }
+        case .Right => {
+            sink.writeFill(spec.fill, pad)
+            if prefix.len > 0 { sink.writeBytes(prefix) }
+            if body.len > 0   { sink.writeBytes(body) }
+        }
+        case .Default => {
+            sink.writeFill(spec.fill, pad)
+            if prefix.len > 0 { sink.writeBytes(prefix) }
+            if body.len > 0   { sink.writeBytes(body) }
+        }
+        case .Center => {
+            const leftPad = pad >> 1
+            const rightPad = pad - leftPad
+            sink.writeFill(spec.fill, leftPad)
+            if prefix.len > 0 { sink.writeBytes(prefix) }
+            if body.len > 0   { sink.writeBytes(body) }
+            sink.writeFill(spec.fill, rightPad)
+        }
+        case .SignAware => {
+            if prefix.len > 0 { sink.writeBytes(prefix) }
+            sink.writeFill(spec.fill, pad)
+            if body.len > 0   { sink.writeBytes(body) }
+        }
+    }
+}
+
+// =============================================================================
+// 2. Non-Generic Fast Integer Cores (compiled once per binary)
+// =============================================================================
+
+realm FmtPureRealm
+export pure func u64DecBack(v0: u64, inout buf: u8[], endPos: usize): usize {
+    let pos = endPos
+    let v = v0
+    while v >= 100 {
+        const idx = ((v % 100) * 2).toUsize()
+        v = v / 100
+        pos -= 2
+        buf[pos]     = DIGIT_PAIRS[idx]
+        buf[pos + 1] = DIGIT_PAIRS[idx + 1]
+    }
+    if v >= 10 {
+        const idx = (v * 2).toUsize()
+        pos -= 2
+        buf[pos]     = DIGIT_PAIRS[idx]
+        buf[pos + 1] = DIGIT_PAIRS[idx + 1]
+    } else {
+        pos -= 1
+        buf[pos] = 48 + v.toU8()
+    }
+    return pos
+}
+
+realm FmtPureRealm
+export pure func u64Pow2BaseBack(v0: u64, shift: u32, upper: bool, inout buf: u8[], endPos: usize): usize {
+    let pos = endPos
+    if v0 == 0 {
+        pos -= 1
+        buf[pos] = 48
+        return pos
+    }
+    const sh64 = shift.toU64()
+    const mask: u64 = ((1 as u64) << sh64) - 1
+    let v = v0
+    while v > 0 {
+        const d = (v & mask).toUsize()
+        pos -= 1
+        buf[pos] = if upper { HEX_UP[d] } else { HEX_LOW[d] }
+        v = v >> sh64
+    }
+    return pos
+}
+
+realm FmtPureRealm
+export pure func applyGroupingBack(
+    digits: u8[],
+    groupSize: usize,
+    sep: u8,
+    inout dst: u8[],
+    endPos: usize
+): usize {
+    let pos = endPos
+    let count: usize = 0
+    let i = digits.len
+    while i > 0 {
+        i -= 1
+        if count == groupSize {
+            pos -= 1
+            dst[pos] = sep
+            count = 0
+        }
+        pos -= 1
+        dst[pos] = digits[i]
+        count += 1
+    }
+    return pos
+}
+
+realm FmtPureRealm
+export pure func buildIntPrefix(neg: bool, spec: FmtSpec, inout pbuf: u8[]): usize {
+    let n: usize = 0
+    if neg {
+        pbuf[n] = 45; n += 1 // '-'
+    } else if spec.sign == .Plus {
+        pbuf[n] = 43; n += 1 // '+'
+    } else if spec.sign == .Space {
+        pbuf[n] = 32; n += 1 // ' '
+    }
+    if spec.isAlternate() || spec.kind == .Pointer {
+        if spec.kind == .LowerHex || spec.kind == .Pointer {
+            pbuf[n] = 48; pbuf[n + 1] = 120; n += 2
+        } else if spec.kind == .UpperHex {
+            pbuf[n] = 48; pbuf[n + 1] = 88; n += 2
+        } else if spec.kind == .Binary {
+            pbuf[n] = 48; pbuf[n + 1] = 98; n += 2
+        } else if spec.kind == .Octal {
+            pbuf[n] = 48; pbuf[n + 1] = 111; n += 2
+        }
+    }
+    return n
+}
+
+@cold
+realm FmtPureRealm
+export pure func formatU64IntoRaw(v: u64, spec: FmtSpec, inout rawBuf: u8[]): usize {
+    let start: usize = 160
+    let groupSz: usize = 3
+    if spec.kind == .LowerHex || spec.kind == .Pointer {
+        start = u64Pow2BaseBack(v, 4, false, inout rawBuf, 160)
+        groupSz = 4
+    } else if spec.kind == .UpperHex {
+        start = u64Pow2BaseBack(v, 4, true, inout rawBuf, 160)
+        groupSz = 4
+    } else if spec.kind == .Binary {
+        start = u64Pow2BaseBack(v, 1, false, inout rawBuf, 160)
+        groupSz = 4
+    } else if spec.kind == .Octal {
+        start = u64Pow2BaseBack(v, 3, false, inout rawBuf, 160)
+        groupSz = 4
+    } else {
+        start = u64DecBack(v, inout rawBuf, 160)
+    }
+    if spec.grouping != 0 && (160 - start) > groupSz {
+        let tmp: u8[80] = [0; 80]
+        const dlen = 160 - start
+        for k in 0..dlen { tmp[k] = rawBuf[start + k] }
+        let tv = tmp[0..dlen]
+        start = applyGroupingBack(tv, groupSz, spec.grouping, inout rawBuf, 160)
+    }
+    return start
+}
+
+// 10^19 chunked `u128` decimal formatter (at most two `u128` divisions).
+meta const POW10_19: u128 = 10000000000000000000
+
+realm FmtPureRealm
+export pure func u128DecBack(v0: u128, inout buf: u8[], endPos: usize): usize {
+    if v0 <= 0xFFFFFFFFFFFFFFFF {
+        return u64DecBack(v0.toU64(), inout buf, endPos)
+    }
+    let pos = endPos
+    let v = v0
+    while v >= POW10_19 {
+        const chunk = (v % POW10_19).toU64()
+        v = v / POW10_19
+        const targetPos = pos - 19
+        let z = u64DecBack(chunk, inout buf, pos)
+        while z > targetPos {
+            z -= 1
+            buf[z] = 48
+        }
+        pos = targetPos
+    }
+    return u64DecBack(v.toU64(), inout buf, pos)
+}
+
+// --- Thin `E0276` Generic Facades (no nested `inout sink` forwarding) ---
+
+export func writeU64<S: IFmtSink.{writeBytes, writeFill}>(
+    inout sink: S,
+    v: u64,
+    spec: FmtSpec = FmtSpec.defaultSpec()
+): void ! FmtErr uses { sink.writeBytes, sink.writeFill } {
+    let pbuf: u8[4] = [0; 4]
+    let pv = pbuf[0..4]
+    const plen = buildIntPrefix(false, spec, inout pv)
+    let rawBuf: u8[160] = [0; 160]
+    let rv = rawBuf[0..160]
+    const start = formatU64IntoRaw(v, spec, inout rv)
+    const blen = 160 - start
+    const total = plen + blen
+    const minW = spec.width.toUsize()
+    if minW <= total {
+        if plen > 0 { sink.writeBytes(pbuf[0..plen]) }
+        if blen > 0 { sink.writeBytes(rawBuf[start..160]) }
+        return
+    }
+    const pad = minW - total
+    const effAlign = if spec.align == .Default { FmtAlign.Right } else { spec.align }
+    if effAlign == .Left {
+        if plen > 0 { sink.writeBytes(pbuf[0..plen]) }
+        if blen > 0 { sink.writeBytes(rawBuf[start..160]) }
+        sink.writeFill(spec.fill, pad)
+    } else if effAlign == .Center {
+        const leftPad = pad >> 1
+        sink.writeFill(spec.fill, leftPad)
+        if plen > 0 { sink.writeBytes(pbuf[0..plen]) }
+        if blen > 0 { sink.writeBytes(rawBuf[start..160]) }
+        sink.writeFill(spec.fill, pad - leftPad)
+    } else if effAlign == .SignAware {
+        if plen > 0 { sink.writeBytes(pbuf[0..plen]) }
+        sink.writeFill(spec.fill, pad)
+        if blen > 0 { sink.writeBytes(rawBuf[start..160]) }
+    } else {
+        sink.writeFill(spec.fill, pad)
+        if plen > 0 { sink.writeBytes(pbuf[0..plen]) }
+        if blen > 0 { sink.writeBytes(rawBuf[start..160]) }
+    }
+}
+
+export func writeI64<S: IFmtSink.{writeBytes, writeFill}>(
+    inout sink: S,
+    v: i64,
+    spec: FmtSpec = FmtSpec.defaultSpec()
+): void ! FmtErr uses { sink.writeBytes, sink.writeFill } {
+    const neg = v < 0
+    const mag: u64 = if neg { (0 as u64) -% v.toU64() } else { v.toU64() }
+    let pbuf: u8[4] = [0; 4]
+    let pv = pbuf[0..4]
+    const plen = buildIntPrefix(neg, spec, inout pv)
+    let rawBuf: u8[160] = [0; 160]
+    let rv = rawBuf[0..160]
+    const start = formatU64IntoRaw(mag, spec, inout rv)
+    const blen = 160 - start
+    const total = plen + blen
+    const minW = spec.width.toUsize()
+    if minW <= total {
+        if plen > 0 { sink.writeBytes(pbuf[0..plen]) }
+        if blen > 0 { sink.writeBytes(rawBuf[start..160]) }
+        return
+    }
+    const pad = minW - total
+    const effAlign = if spec.align == .Default { FmtAlign.Right } else { spec.align }
+    if effAlign == .Left {
+        if plen > 0 { sink.writeBytes(pbuf[0..plen]) }
+        if blen > 0 { sink.writeBytes(rawBuf[start..160]) }
+        sink.writeFill(spec.fill, pad)
+    } else if effAlign == .Center {
+        const leftPad = pad >> 1
+        sink.writeFill(spec.fill, leftPad)
+        if plen > 0 { sink.writeBytes(pbuf[0..plen]) }
+        if blen > 0 { sink.writeBytes(rawBuf[start..160]) }
+        sink.writeFill(spec.fill, pad - leftPad)
+    } else if effAlign == .SignAware {
+        if plen > 0 { sink.writeBytes(pbuf[0..plen]) }
+        sink.writeFill(spec.fill, pad)
+        if blen > 0 { sink.writeBytes(rawBuf[start..160]) }
+    } else {
+        sink.writeFill(spec.fill, pad)
+        if plen > 0 { sink.writeBytes(pbuf[0..plen]) }
+        if blen > 0 { sink.writeBytes(rawBuf[start..160]) }
+    }
+}
+
+export func writeU128<S: IFmtSink.{writeBytes, writeFill}>(
+    inout sink: S,
+    v: u128,
+    spec: FmtSpec = FmtSpec.defaultSpec()
+): void ! FmtErr uses { sink.writeBytes, sink.writeFill } {
+    let pbuf: u8[4] = [0; 4]
+    let pv = pbuf[0..4]
+    const plen = buildIntPrefix(false, spec, inout pv)
+    let rawBuf: u8[160] = [0; 160]
+    let rv = rawBuf[0..160]
+    const start = u128DecBack(v, inout rv, 160)
+    const blen = 160 - start
+    const total = plen + blen
+    const minW = spec.width.toUsize()
+    if minW <= total {
+        if plen > 0 { sink.writeBytes(pbuf[0..plen]) }
+        if blen > 0 { sink.writeBytes(rawBuf[start..160]) }
+        return
+    }
+    const pad = minW - total
+    const effAlign = if spec.align == .Default { FmtAlign.Right } else { spec.align }
+    if effAlign == .Left {
+        if plen > 0 { sink.writeBytes(pbuf[0..plen]) }
+        if blen > 0 { sink.writeBytes(rawBuf[start..160]) }
+        sink.writeFill(spec.fill, pad)
+    } else if effAlign == .Center {
+        const leftPad = pad >> 1
+        sink.writeFill(spec.fill, leftPad)
+        if plen > 0 { sink.writeBytes(pbuf[0..plen]) }
+        if blen > 0 { sink.writeBytes(rawBuf[start..160]) }
+        sink.writeFill(spec.fill, pad - leftPad)
+    } else if effAlign == .SignAware {
+        if plen > 0 { sink.writeBytes(pbuf[0..plen]) }
+        sink.writeFill(spec.fill, pad)
+        if blen > 0 { sink.writeBytes(rawBuf[start..160]) }
+    } else {
+        sink.writeFill(spec.fill, pad)
+        if plen > 0 { sink.writeBytes(pbuf[0..plen]) }
+        if blen > 0 { sink.writeBytes(rawBuf[start..160]) }
+    }
+}
+
+// =============================================================================
+// 3. Diagnostic Formatters: `writeEscapedStr` & `writeHexDump`
+// =============================================================================
+
+export func writeEscapedStr<S: IFmtSink.{writeBytes}>(
+    inout sink: S,
+    s: Str,
+    quoted: bool = true
+): void ! FmtErr uses sink.writeBytes {
+    const q: u8[1] = [34]
+    if quoted { sink.writeBytes(q[0..1]) }
+    let segStart: usize = 0
+    for i in 0..s.len {
+        const b = s[i]
+        const needsEsc = b == 34 || b == 92 || b < 32 || b == 127
+        if !needsEsc { continue }
+        if i > segStart { sink.writeBytes(s[segStart..i]) }
+        if b == 10      { sink.writeBytes("\\n") }
+        else if b == 13 { sink.writeBytes("\\r") }
+        else if b == 9  { sink.writeBytes("\\t") }
+        else if b == 34 { sink.writeBytes("\\\"") }
+        else if b == 92 { sink.writeBytes("\\\\") }
+        else {
+            let esc: u8[4] = [92, 120, HEX_LOW[(b >> 4).toUsize()], HEX_LOW[(b & 0xF).toUsize()]]
+            sink.writeBytes(esc[0..4])
+        }
+        segStart = i + 1
+    }
+    if segStart < s.len { sink.writeBytes(s[segStart..s.len]) }
+    if quoted { sink.writeBytes(q[0..1]) }
+}
+
+// Canonical 16-byte `offset: hex |ASCII|` dump (0 Heap, `FmtPureRealm`).
+export func writeHexDump<S: IFmtSink.{writeBytes}>(
+    inout sink: S,
+    data: u8[],
+    baseOffset: usize = 0
+): void ! FmtErr uses sink.writeBytes {
+    let line: u8[80] = [32; 80]
+    let off: usize = 0
+    while off < data.len {
+        for k in 0..78 { line[k] = 32 }
+        const addr = baseOffset + off
+        for d in 0..8 {
+            const nib = ((addr >> ((7 - d) * 4)) & 0xF).toUsize()
+            line[d] = HEX_LOW[nib]
+        }
+        line[8] = 58 // ':'
+        const rowLen = if data.len - off < 16 { data.len - off } else { 16 }
+        line[60] = 124 // '|'
+        for j in 0..rowLen {
+            const b = data[off + j]
+            const hx = 10 + j * 3 + (if j >= 8 { 1 } else { 0 })
+            line[hx]     = HEX_LOW[(b >> 4).toUsize()]
+            line[hx + 1] = HEX_LOW[(b & 0xF).toUsize()]
+            line[61 + j] = if b >= 32 && b < 127 { b } else { 46 }
+        }
+        line[61 + rowLen] = 124
+        line[62 + rowLen] = 10
+        sink.writeBytes(line[0..(63 + rowLen)])
+        off += 16
+    }
+}
