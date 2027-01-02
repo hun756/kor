@@ -1,0 +1,122 @@
+module std.io.policy
+
+import std.io.core { IReader, IVectoredWriter, IWriter, IoErr, IoPureRealm, IoSlice }
+import std.policy.traits { CAP_BLOCKING, CAP_DETERMINISTIC, CAP_LOCK_FREE, PolicyPhase, PolicyTraits }
+
+export meta const IO_DOMAIN_ID: u32        = 0x494F5632 // "IOV2"
+export meta const CAP_IO_NONBLOCKING: u64  = 1 << 32
+export meta const CAP_IO_RATE_LIMITED: u64 = 1 << 33
+
+export meta func verifyIoSat(caps: u64, banned: u64): u64 {
+    if (caps & CAP_IO_NONBLOCKING) != 0 && (caps & CAP_BLOCKING) != 0 {
+        return 1 / 0 // E0261: Non-blocking I/O conflicts with Blocking policy
+    }
+    if (caps & banned) != 0 {
+        return 1 / 0
+    }
+    return caps
+}
+
+realm IoPureRealm
+export pure func ioPolicyTraits(): PolicyTraits =>
+    PolicyTraits {
+        phase: PolicyPhase.Rate,
+        domainId: IO_DOMAIN_ID,
+        provides: CAP_IO_NONBLOCKING | CAP_IO_RATE_LIMITED | CAP_DETERMINISTIC | CAP_LOCK_FREE,
+        requires: 0,
+        conflicts: CAP_BLOCKING
+    }
+
+@layout(.c)
+export struct IoTunables {
+    export maxReadTotalBytes: u64
+    export maxWriteTotalBytes: u64
+    export maxBytesPerSec: u64
+    export killSwitch: bool
+    export pad0: u8
+    export pad1: u16
+    export pad2: u32
+
+    realm IoPureRealm
+    export static pure func defaults(): IoTunables =>
+        IoTunables {
+            maxReadTotalBytes: 0,
+            maxWriteTotalBytes: 0,
+            maxBytesPerSec: 0,
+            killSwitch: false,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0
+        }
+}
+
+// `FaultyIo`: deterministic chaos injector for short reads/writes, mid-iovec
+// splits, `EINTR`, `WouldBlock`, and hard failures at exact operation numbers.
+export struct FaultyIo<Inner: IReader + IWriter> : IReader, IWriter, IVectoredWriter {
+    export inner: Inner
+    private rng: u64
+    export maxChunk: usize
+    export eintrEvery: u32
+    export wouldBlockEvery: u32
+    export failAtOp: u32
+    export failErr: IoErr
+    export ops: u32
+
+    realm IoPureRealm
+    export static pure func chaotic(
+        move inner: Inner,
+        seed: u64,
+        maxChunk: usize = 3,
+        eintrEvery: u32 = 4,
+        wouldBlockEvery: u32 = 0,
+        failAtOp: u32 = 0,
+        failErr: IoErr = IoErr.BrokenPipe
+    ): FaultyIo<Inner> =>
+        FaultyIo<Inner> {
+            inner: move inner,
+            rng: if seed == 0 { 1 } else { seed },
+            maxChunk: maxChunk,
+            eintrEvery: eintrEvery,
+            wouldBlockEvery: wouldBlockEvery,
+            failAtOp: failAtOp,
+            failErr: failErr,
+            ops: 0
+        }
+
+    private inout func nextLimit(want: usize): usize ! IoErr {
+        this.ops += 1
+        if this.failAtOp > 0 && this.ops == this.failAtOp { throw this.failErr }
+        if this.eintrEvery > 0 && (this.ops % this.eintrEvery) == 0 { throw IoErr.Interrupted }
+        if this.wouldBlockEvery > 0 && (this.ops % this.wouldBlockEvery) == 0 { throw IoErr.WouldBlock }
+        if this.maxChunk == 0 || want <= 1 { return want }
+        this.rng = (this.rng ^ (this.rng >> 12.toU64())) *% 2685821657736338717
+        const lim = ((this.rng % this.maxChunk.toU64()) + 1).toUsize()
+        return if lim < want { lim } else { want }
+    }
+
+    export inout func read(inout dst: u8[]): usize ! IoErr uses this.inner.read {
+        const cap = try this.nextLimit(dst.len)
+        return this.inner.read(inout dst[0..cap])
+    }
+
+    export inout func write(data: u8[]): usize ! IoErr uses this.inner.write {
+        const cap = try this.nextLimit(data.len)
+        return this.inner.write(data[0..cap])
+    }
+
+    export inout func writeVectored(bufs: IoSlice[]): usize ! IoErr uses this.inner.write {
+        for i in 0..bufs.len {
+            const sl = bufs[i].asSlice()
+            if sl.len == 0 { continue }
+            const cap = try this.nextLimit(sl.len)
+            return this.inner.write(sl[0..cap])
+        }
+        return 0
+    }
+
+    export inout func flush(): void ! IoErr uses this.inner.flush {
+        this.ops += 1
+        if this.failAtOp > 0 && this.ops == this.failAtOp { throw this.failErr }
+        this.inner.flush()
+    }
+}
