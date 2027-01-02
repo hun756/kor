@@ -397,12 +397,119 @@ export interface IModelHarness {
     export in    func checkInvariants(): bool
 }
 
+func evalModelCandidate<M: IModelHarness.{reset, applyStep, checkInvariants}>(
+    cand: u64[],
+    maxStepsPerTrial: u32,
+    inout model: M,
+    inout usedLen: usize
+): bool uses { Alloc.Heap, model.reset, model.applyStep, model.checkInvariants } {
+    let tape = ChoiceTape.replayFrom(cand)
+    defer { (move tape).free() }
+    model.reset()
+    const stepCount = tape.drawRange(maxStepsPerTrial.toU64() + 1).toU32()
+    if tape.isOverrun() { return false }
+    for _ in 0..stepCount {
+        if tape.isOverrun() { return false }
+        const r = model.applyStep(inout tape)
+        if r == CheckOutcome.Discard || tape.isOverrun() { return false }
+        if r == CheckOutcome.Fail || !model.checkInvariants() {
+            usedLen = tape.consumed()
+            return true
+        }
+    }
+    return false
+}
+
+func shrinkModelTape<M: IModelHarness.{reset, applyStep, checkInvariants}>(
+    inout best: List<u64>,
+    maxStepsPerTrial: u32,
+    inout model: M,
+    inout report: TapeShrinkReport,
+    maxTrials: u32 = 2000
+) uses { Alloc.Heap, model.reset, model.applyStep, model.checkInvariants } {
+    const origLen = best.len()
+    let steps: u32 = 0
+    let trials: u32 = 0
+    let scratch = List<u64>.withCapacity(origLen)
+    defer { (move scratch).free() }
+
+    // Phase 1 & 2: Delta-debugging chunk deletion + consumed-tail trimming.
+    let chunk = best.len() >> 1.toUsize()
+    if chunk == 0 && best.len() > 0 { chunk = 1 }
+    while chunk > 0 && trials < maxTrials {
+        let pos: usize = 0
+        let improved = false
+        while pos < best.len() && trials < maxTrials {
+            const curLen = best.len()
+            const end = if pos + chunk < curLen { pos + chunk } else { curLen }
+            scratch.clear()
+            for i in 0..pos { scratch.push(best.asSlice()[i]) }
+            for i in end..curLen { scratch.push(best.asSlice()[i]) }
+            trials += 1
+            let used: usize = 0
+            if evalModelCandidate(scratch.asSlice(), maxStepsPerTrial, inout model, inout used) {
+                best.clear()
+                const sc = scratch.asSlice()
+                const keep = if used < sc.len { used } else { sc.len }
+                for k in 0..keep { best.push(sc[k]) }
+                steps += 1
+                improved = true
+                continue
+            }
+            pos += chunk
+        }
+        if !improved { chunk = chunk >> 1.toUsize() }
+    }
+
+    // Phase 3 & 4: Zeroing then binary minimization per decision slot.
+    let idx: usize = 0
+    while idx < best.len() && trials < maxTrials {
+        const cur = best.asSlice()[idx]
+        if cur == 0 {
+            idx += 1
+            continue
+        }
+        const _ = best.set(idx, 0)
+        trials += 1
+        let used0: usize = 0
+        if evalModelCandidate(best.asSlice(), maxStepsPerTrial, inout model, inout used0) {
+            steps += 1
+            idx += 1
+            continue
+        }
+        const _ = best.set(idx, cur)
+
+        let lo: u64 = 0
+        let hi: u64 = cur
+        while lo + 1 < hi && trials < maxTrials {
+            const mid = lo + ((hi - lo) >> 1.toU64())
+            const _ = best.set(idx, mid)
+            trials += 1
+            let usedM: usize = 0
+            if evalModelCandidate(best.asSlice(), maxStepsPerTrial, inout model, inout usedM) {
+                hi = mid
+                steps += 1
+            } else {
+                lo = mid
+            }
+        }
+        const _ = best.set(idx, hi)
+        idx += 1
+    }
+
+    report.originalChoices = origLen
+    report.shrunkChoices = best.len()
+    report.shrinkSteps = steps
+    report.shrinkTrials = trials
+}
+
 export func runModelCheck<M: IModelHarness.{reset, applyStep, checkInvariants}>(
     seed: u64,
     trials: u32,
     maxStepsPerTrial: u32,
     inout model: M,
-    inout out: TapeFuzzReport
+    inout out: TapeFuzzReport,
+    maxShrinkTrials: u32 = 2000
 ) uses { Alloc.Heap, model.reset, model.applyStep, model.checkInvariants } {
     out.minimalTape.clear()
     let discarded: u32 = 0
@@ -442,17 +549,12 @@ export func runModelCheck<M: IModelHarness.{reset, applyStep, checkInvariants}>(
             const rawSlice = tape.asSlice()
             for k in 0..used { out.minimalTape.push(rawSlice[k]) }
             (move tape).free()
+            shrinkModelTape(inout out.minimalTape, maxStepsPerTrial, inout model, inout out.shrink, maxShrinkTrials)
             out.passed = false
             out.iterations = i + 1
             out.discarded = discarded
             out.seed = seed
             out.failIter = i
-            out.shrink = TapeShrinkReport {
-                originalChoices: used,
-                shrunkChoices: used,
-                shrinkSteps: 0,
-                shrinkTrials: 0
-            }
             return
         }
         (move tape).free()
