@@ -1,0 +1,135 @@
+module std.env.os
+
+import std.env.core {
+    EnvErr,
+    EnvPureRealm,
+    EnvReadRealm,
+    IEnvProvider,
+    PlatformConventions,
+    validateEnvKey
+}
+import std.env.dirs { getVarString }
+import std.fs { FsErr }
+import std.list { List }
+import std.string { String }
+import sys.pal { argc, argvLen, argvRead, cwd, envRead }
+
+export meta const ENV_STACK_FAST_BYTES: usize = 1024
+
+// =============================================================================
+// 1. `OsEnv`: Host Operating System Environment Provider (`IEnvProvider`)
+//    Wraps `sys.pal.envRead`; ready for direct `envLen` probe hook when PAL adds it.
+// =============================================================================
+
+export struct OsEnv : IEnvProvider {
+    private conv: PlatformConventions
+
+    export static pure func host(): OsEnv => OsEnv { conv: PlatformConventions.posix() }
+
+    realm EnvPureRealm
+    export pure in func conventions(): PlatformConventions => this.conv
+
+    export in func valueLen(key: str): usize? ! EnvErr uses { Env } {
+        try validateEnvKey(key)
+        let probe: u8[1024] = [0; 1024]
+        let view = probe[0..1024]
+        const n = envRead(key.bytes, inout view) catch (_) => return null
+        return n
+    }
+
+    export in func readInto(key: str, inout dst: u8[]): usize ! EnvErr uses { Env } {
+        try validateEnvKey(key)
+        return envRead(key.bytes, inout dst) catch (_) => throw EnvErr.NotFound
+    }
+}
+
+// =============================================================================
+// 2. 0-Heap `ArgsCursor`: Command-line arguments with arbitrary length support
+// =============================================================================
+
+export struct ArgsCursor {
+    private index: usize
+    private total: usize
+
+    export static func open(): ArgsCursor uses { Env } =>
+        ArgsCursor { index: 0, total: argc() }
+
+    @inline(.always)
+    export pure in func len(): usize => this.total
+
+    @inline(.always)
+    export pure in func remaining(): usize =>
+        if this.index < this.total { this.total - this.index } else { 0 }
+
+    // Zero-heap read into caller buffer (`BufferTooSmall` never conflated with EOF).
+    export inout func nextInto(inout dst: u8[]): usize? ! EnvErr uses { Env } {
+        if this.index >= this.total { return null }
+        const need = argvLen(this.index)
+        if need > dst.len { throw EnvErr.BufferTooSmall }
+        const got = argvRead(this.index, inout dst) catch (_) => throw EnvErr.IoFailure
+        this.index = this.index + 1
+        return got
+    }
+
+    // Arbitrary-length String read (stack fast path up to 1024 bytes, dynamic beyond).
+    export inout func nextString(): String? ! EnvErr uses { Env, Alloc.Heap } {
+        if this.index >= this.total { return null }
+        const i = this.index
+        const need = argvLen(i)
+        this.index = this.index + 1
+        if need == 0 { return String.fromStr("") }
+        if need <= ENV_STACK_FAST_BYTES {
+            let buf: u8[1024] = [0; 1024]
+            let view = buf[0..1024]
+            const got = argvRead(i, inout view) catch (_) => throw EnvErr.IoFailure
+            return String.fromStr(buf[0..got])
+        }
+        let dynBuf = List<u8>.withCapacity(need)
+        defer { (move dynBuf).free() }
+        for _ in 0..need { dynBuf.push(0) }
+        let sl = dynBuf.asMutSlice()
+        const got = argvRead(i, inout sl) catch (_) => throw EnvErr.IoFailure
+        return String.fromStr(sl[0..got])
+    }
+}
+
+// =============================================================================
+// 3. Ergonomic top-level helpers
+// =============================================================================
+
+export func argCount(): usize uses { Env } => argc()
+
+export func argAt(index: usize): String? uses { Env, Alloc.Heap } {
+    if index >= argc() { return null }
+    const need = argvLen(index)
+    if need == 0 { return String.fromStr("") }
+    if need <= ENV_STACK_FAST_BYTES {
+        let buf: u8[1024] = [0; 1024]
+        let view = buf[0..1024]
+        const got = argvRead(index, inout view) catch (_) => return null
+        return String.fromStr(buf[0..got])
+    }
+    let dynBuf = List<u8>.withCapacity(need)
+    defer { (move dynBuf).free() }
+    for _ in 0..need { dynBuf.push(0) }
+    let sl = dynBuf.asMutSlice()
+    const got = argvRead(index, inout sl) catch (_) => return null
+    return String.fromStr(sl[0..got])
+}
+
+export func getVar(name: str): String? uses { Env, Alloc.Heap } {
+    const os = OsEnv.host()
+    return getVarString(os, name) catch (_) => null
+}
+
+export func tryGetVar(name: str): String? ! EnvErr uses { Env, Alloc.Heap } {
+    const os = OsEnv.host()
+    return try getVarString(os, name)
+}
+
+export func currentDir(): String ! FsErr uses { Fs.Read, Alloc.Heap } {
+    let buf: u8[1024] = [0; 1024]
+    let view = buf[0..1024]
+    const got = cwd(inout view) catch (_) => throw FsErr.IoFailure
+    return String.fromStr(buf[0..got])
+}
