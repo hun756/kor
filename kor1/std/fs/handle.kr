@@ -1,0 +1,160 @@
+module std.fs.handle
+
+import std.fs.core {
+    DirEntry,
+    DirId,
+    DurabilityMode,
+    FileId,
+    FsErr,
+    FsPureRealm,
+    IVfsEngine,
+    LockMode,
+    Metadata
+}
+import std.fs.path { SafeRelPath }
+import std.list { List }
+import std.string { String }
+
+// =============================================================================
+// 1. Streaming CRC32C (Castagnoli) Checksum (0 Heap, `FsPureRealm`)
+// =============================================================================
+
+export struct Crc32c {
+    private state: u32
+
+    realm FsPureRealm
+    export static pure func new(): Crc32c => Crc32c { state: 0xFFFFFFFF }
+
+    realm FsPureRealm
+    export pure inout func update(bytes: u8[]) {
+        let crc = this.state
+        for i in 0..bytes.len {
+            crc = crc ^ bytes[i].toU32()
+            for _ in 0..8 {
+                const mask: u32 = (0 as u32) -% (crc & 1)
+                crc = (crc >> (1 as u32)) ^ (0x82F63B78 & mask)
+            }
+        }
+        this.state = crc
+    }
+
+    @inline(.always)
+    export pure in func finish(): u32 => ~this.state
+}
+
+// =============================================================================
+// 2. `linear class FileLock`: Mandatory `unlock` (`E0303`)
+// =============================================================================
+
+export linear class FileLock {
+    private fileId: FileId
+    private modeVal: LockMode
+
+    export static pure func wrap(file: FileId, mode: LockMode): FileLock =>
+        FileLock { fileId: file, modeVal: mode }
+
+    @inline(.always) export pure in func file(): FileId => this.fileId
+    @inline(.always) export pure in func mode(): LockMode => this.modeVal
+
+    export move func release(): FileId {
+        const fid = this.fileId
+        consume(move this)
+        return fid
+    }
+}
+
+// =============================================================================
+// 3. `linear class File`: Positional, Non-Swallowing Close (`E0303`)
+// =============================================================================
+
+export linear class File {
+    private idVal: FileId
+    private cursorVal: u64
+    private writable: bool
+
+    export static pure func wrap(id: FileId, writable: bool): File =>
+        File { idVal: id, cursorVal: 0, writable: writable }
+
+    @inline(.always) export pure in func id(): FileId => this.idVal
+    @inline(.always) export pure in func cursor(): u64 => this.cursorVal
+    @inline(.always) export pure in func isWritable(): bool => this.writable
+    export inout func seekTo(offset: u64) { this.cursorVal = offset }
+    export inout func advance(delta: u64) { this.cursorVal += delta }
+
+    export move func takeId(): FileId {
+        const fid = this.idVal
+        consume(move this)
+        return fid
+    }
+}
+
+// =============================================================================
+// 4. O(1)-RAM `linear class AtomicStream`: Crash-Safe Streaming Handle (`E0303`)
+// =============================================================================
+
+export struct AtomicCommitReceipt {
+    export bytesWritten: u64
+    export crc32c: u32
+}
+
+export linear class AtomicStream {
+    private parentDir: DirId
+    private targetRel: String
+    private tmpRel: String
+    private tmpFile: File
+    private crc: Crc32c
+    private bytesVal: u64
+    private durability: DurabilityMode
+
+    export static pure func create(
+        parentDir: DirId,
+        targetRel: String,
+        tmpRel: String,
+        tmpFileId: FileId,
+        durability: DurabilityMode
+    ): AtomicStream =>
+        AtomicStream {
+            parentDir: parentDir,
+            targetRel: move targetRel,
+            tmpRel: move tmpRel,
+            tmpFile: File.wrap(tmpFileId, true),
+            crc: Crc32c.new(),
+            bytesVal: 0,
+            durability: durability
+        }
+
+    @inline(.always) export pure in func bytesWritten(): u64 => this.bytesVal
+    @inline(.always) export pure in func checksum(): u32 => this.crc.finish()
+    @inline(.always) export pure in func fileId(): FileId => this.tmpFile.id()
+    @inline(.always) export pure in func parent(): DirId => this.parentDir
+
+    export inout func recordChunk(chunk: u8[]) {
+        if chunk.len == 0 { return }
+        this.crc.update(chunk)
+        this.bytesVal += chunk.len.toU64()
+    }
+
+    export move func finishReceipt(): AtomicCommitReceipt {
+        const r = AtomicCommitReceipt { bytesWritten: this.bytesVal, crc32c: this.crc.finish() }
+        const _fid = (move this.tmpFile).takeId()
+        consume(move this)
+        return r
+    }
+}
+
+// =============================================================================
+// 5. `linear class ReadDirCap`: FD-Anchored Read-Only Directory Capability
+// =============================================================================
+
+export linear class ReadDirCap {
+    private dirId: DirId
+
+    export static pure func fromRoot(rootDir: DirId): ReadDirCap => ReadDirCap { dirId: rootDir }
+    @inline(.always) export pure in func id(): DirId => this.dirId
+
+    export move func takeId(): DirId {
+        const d = this.dirId
+        consume(move this)
+        return d
+    }
+}

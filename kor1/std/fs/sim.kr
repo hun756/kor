@@ -1,0 +1,472 @@
+module std.fs.sim
+
+import std.fs.core {
+    DirEntry,
+    DirId,
+    DurabilityMode,
+    FileId,
+    FileType,
+    FsErr,
+    IoCqe,
+    IoOp,
+    IoSqe,
+    LockMode,
+    Metadata,
+    OPEN_CREATE,
+    OPEN_CREATE_NEW,
+    OPEN_DIRECT_IO,
+    OPEN_NO_FOLLOW,
+    OPEN_READ,
+    OPEN_TRUNCATE,
+    OPEN_WRITE,
+    SECTOR_MASK,
+    SECTOR_SIZE,
+    SQE_FLAG_LINK
+}
+import std.list { List }
+import std.string { String }
+
+struct SimSector {
+    staged: u8[4096]
+    durable: u8[4096]
+    dirty: bool
+    hasDurable: bool
+}
+
+class SimDirLink {
+    name: String
+    inodeIdx: u32
+}
+
+class SimInode {
+    fileType: FileType
+    inodeNum: u64
+    stagedSize: u64
+    durableSize: u64
+    modifiedNs: u64
+    sectors: List<SimSector>
+    stagedLinks: List<SimDirLink>
+    durableLinks: List<SimDirLink>
+    dirDirty: bool
+    sharedLocks: u32
+    exclusiveLocked: bool
+}
+
+struct OpenFileEntry {
+    alive: bool
+    gen: u32
+    inodeIdx: u32
+    flags: u32
+    holdsLock: u8
+}
+
+struct OpenDirEntry {
+    alive: bool
+    gen: u32
+    inodeIdx: u32
+}
+
+pure func simNextRand(inout state: u64): u64 {
+    state = (state ^ (state >> (12 as u64))) *% 2685821657736338717
+    return state ^ (state >> (27 as u64))
+}
+
+// TigerBeetle-class 4 KiB sector-level crash-consistency simulator.
+export class SimFs {
+    private inodes: List<SimInode>
+    private openFiles: List<OpenFileEntry>
+    private openDirs: List<OpenDirEntry>
+    private rootDirId: DirId
+    private nextInodeNum: u64
+    private usedBytes: u64
+    export virtualClockNs: u64
+    export quotaBytes: u64
+    export hasInjectedErr: bool
+    export injectedErr: FsErr
+    export reorderBatchSeed: u64
+
+    export static func new(quotaBytes: u64 = 0): SimFs uses { Alloc.Heap } {
+        let sim = SimFs {
+            inodes: List<SimInode>.new(),
+            openFiles: List<OpenFileEntry>.new(),
+            openDirs: List<OpenDirEntry>.new(),
+            rootDirId: DirId.pack(0, 1),
+            nextInodeNum: 2,
+            usedBytes: 0,
+            virtualClockNs: 1,
+            quotaBytes: quotaBytes,
+            hasInjectedErr: false,
+            injectedErr: FsErr.IoFailure,
+            reorderBatchSeed: 0
+        }
+        sim.inodes.push(SimInode {
+            fileType: FileType.Directory,
+            inodeNum: 1,
+            stagedSize: 0,
+            durableSize: 0,
+            modifiedNs: 0,
+            sectors: List<SimSector>.new(),
+            stagedLinks: List<SimDirLink>.new(),
+            durableLinks: List<SimDirLink>.new(),
+            dirDirty: false,
+            sharedLocks: 0,
+            exclusiveLocked: false
+        })
+        sim.openDirs.push(OpenDirEntry { alive: true, gen: 1, inodeIdx: 0 })
+        return move sim
+    }
+
+    export pure in func root(): DirId => this.rootDirId
+
+    export inout func injectFault(err: FsErr) {
+        this.hasInjectedErr = true
+        this.injectedErr = err
+    }
+
+    private inout func maybeFault(): void ! FsErr {
+        if this.hasInjectedErr {
+            this.hasInjectedErr = false
+            throw this.injectedErr
+        }
+    }
+
+    private in func resolveDir(id: DirId): u32 ! FsErr {
+        if !id.isValid() || id.slot().toUsize() >= this.openDirs.len() {
+            throw FsErr.InvalidHandle
+        }
+        const e = this.openDirs.asSlice()[id.slot().toUsize()]
+        if !e.alive || e.gen != id.gen() { throw FsErr.InvalidHandle }
+        return e.inodeIdx
+    }
+
+    private in func resolveFile(id: FileId): usize ! FsErr {
+        if !id.isValid() || id.slot().toUsize() >= this.openFiles.len() {
+            throw FsErr.InvalidHandle
+        }
+        const e = this.openFiles.asSlice()[id.slot().toUsize()]
+        if !e.alive || e.gen != id.gen() { throw FsErr.InvalidHandle }
+        return id.slot().toUsize()
+    }
+
+    private in func lookupLink(dirIno: u32, name: str): u32? {
+        const links = this.inodes.asSlice()[dirIno.toUsize()].stagedLinks.asSlice()
+        for i in 0..links.len {
+            if links[i].name.asStr() == name {
+                return links[i].inodeIdx
+            }
+        }
+        return null
+    }
+
+    export inout func createSymlink(parent: DirId, name: str): void ! FsErr uses { Alloc.Heap } {
+        const pIdx = try this.resolveDir(parent)
+        const inoIdx = this.inodes.len().toU32()
+        const num = this.nextInodeNum
+        this.nextInodeNum += 1
+        this.inodes.push(SimInode {
+            fileType: FileType.Symlink,
+            inodeNum: num,
+            stagedSize: 0,
+            durableSize: 0,
+            modifiedNs: this.virtualClockNs,
+            sectors: List<SimSector>.new(),
+            stagedLinks: List<SimDirLink>.new(),
+            durableLinks: List<SimDirLink>.new(),
+            dirDirty: false,
+            sharedLocks: 0,
+            exclusiveLocked: false
+        })
+        let p = inout this.inodes.asMutSlice()[pIdx.toUsize()]
+        p.stagedLinks.push(SimDirLink { name: String.fromStr(name), inodeIdx: inoIdx })
+        p.dirDirty = true
+    }
+
+    export inout func openFileAt(parent: DirId, relPath: str, flags: u32): FileId ! FsErr uses { Alloc.Heap } {
+        this.maybeFault()
+        const pIdx = try this.resolveDir(parent)
+        let targetIdx: u32 = 0
+        let found = false
+        if const existing = this.lookupLink(pIdx, relPath) {
+            if (flags & OPEN_CREATE_NEW) != 0 { throw FsErr.AlreadyExists }
+            const ft = this.inodes.asSlice()[existing.toUsize()].fileType
+            if ft == FileType.Symlink && (flags & OPEN_NO_FOLLOW) != 0 { throw FsErr.SymlinkEscape }
+            if ft == FileType.Directory { throw FsErr.IsDirectory }
+            targetIdx = existing
+            found = true
+            if (flags & OPEN_TRUNCATE) != 0 {
+                this.inodes.asMutSlice()[existing.toUsize()].stagedSize = 0
+            }
+        }
+        if !found {
+            if (flags & (OPEN_CREATE | OPEN_CREATE_NEW)) == 0 { throw FsErr.NotFound }
+            const inoIdx = this.inodes.len().toU32()
+            const num = this.nextInodeNum
+            this.nextInodeNum += 1
+            this.inodes.push(SimInode {
+                fileType: FileType.File,
+                inodeNum: num,
+                stagedSize: 0,
+                durableSize: 0,
+                modifiedNs: this.virtualClockNs,
+                sectors: List<SimSector>.new(),
+                stagedLinks: List<SimDirLink>.new(),
+                durableLinks: List<SimDirLink>.new(),
+                dirDirty: false,
+                sharedLocks: 0,
+                exclusiveLocked: false
+            })
+            let p = inout this.inodes.asMutSlice()[pIdx.toUsize()]
+            p.stagedLinks.push(SimDirLink { name: String.fromStr(relPath), inodeIdx: inoIdx })
+            p.dirDirty = true
+            targetIdx = inoIdx
+        }
+        const fSlot = this.openFiles.len().toU32()
+        this.openFiles.push(OpenFileEntry {
+            alive: true,
+            gen: 1,
+            inodeIdx: targetIdx,
+            flags: flags,
+            holdsLock: 0
+        })
+        return FileId.pack(fSlot, 1)
+    }
+
+    export inout func closeFile(file: FileId): void ! FsErr {
+        this.maybeFault()
+        const slot = try this.resolveFile(file)
+        const entry = this.openFiles.asSlice()[slot]
+        if entry.holdsLock != 0 {
+            let ino = inout this.inodes.asMutSlice()[entry.inodeIdx.toUsize()]
+            if entry.holdsLock == 2 { ino.exclusiveLocked = false }
+            else if ino.sharedLocks > 0 { ino.sharedLocks -= 1 }
+        }
+        this.openFiles.asMutSlice()[slot].alive = false
+        this.openFiles.asMutSlice()[slot].holdsLock = 0
+    }
+
+    export in func fileInode(file: FileId): u64 ! FsErr {
+        const slot = try this.resolveFile(file)
+        const inoIdx = this.openFiles.asSlice()[slot].inodeIdx
+        return this.inodes.asSlice()[inoIdx.toUsize()].inodeNum
+    }
+
+    export inout func writeAt(file: FileId, offset: u64, src: u8[]): usize ! FsErr uses { Alloc.Heap } {
+        this.maybeFault()
+        const slot = try this.resolveFile(file)
+        const f = this.openFiles.asSlice()[slot]
+        if (f.flags & OPEN_WRITE) == 0 { throw FsErr.ReadOnlyFs }
+        if (f.flags & OPEN_DIRECT_IO) != 0 {
+            if ((offset.toUsize() | src.len) & SECTOR_MASK) != 0 {
+                throw FsErr.SectorUnaligned
+            }
+        }
+        const endOff = offset + src.len.toU64()
+        let ino = inout this.inodes.asMutSlice()[f.inodeIdx.toUsize()]
+        if this.quotaBytes > 0 && endOff > ino.stagedSize {
+            const grow = endOff - ino.stagedSize
+            if this.usedBytes + grow > this.quotaBytes { throw FsErr.NoSpace }
+            this.usedBytes += grow
+        }
+        const needSectors = if endOff == 0 { 0 } else { ((endOff - 1) / SECTOR_SIZE.toU64() + 1).toUsize() }
+        while ino.sectors.len() < needSectors {
+            ino.sectors.push(SimSector { dirty: true, hasDurable: false })
+        }
+        let done: usize = 0
+        while done < src.len {
+            const absPos = offset.toUsize() + done
+            const secIdx = absPos / SECTOR_SIZE
+            const secOff = absPos & SECTOR_MASK
+            const chunk = if (src.len - done) < (SECTOR_SIZE - secOff) { src.len - done } else { SECTOR_SIZE - secOff }
+            let sec = inout ino.sectors.asMutSlice()[secIdx]
+            for k in 0..chunk { sec.staged[secOff + k] = src[done + k] }
+            sec.dirty = true
+            done += chunk
+        }
+        if endOff > ino.stagedSize { ino.stagedSize = endOff }
+        ino.modifiedNs = this.virtualClockNs
+        return src.len
+    }
+
+    export inout func readAt(file: FileId, offset: u64, inout dst: u8[]): usize ! FsErr {
+        const slot = try this.resolveFile(file)
+        const f = this.openFiles.asSlice()[slot]
+        if (f.flags & OPEN_DIRECT_IO) != 0 {
+            if ((offset.toUsize() | dst.len) & SECTOR_MASK) != 0 {
+                throw FsErr.SectorUnaligned
+            }
+        }
+        const ino = this.inodes.asSlice()[f.inodeIdx.toUsize()]
+        if offset >= ino.stagedSize || dst.len == 0 { return 0 }
+        const avail = (ino.stagedSize - offset).toUsize()
+        const toRead = if dst.len < avail { dst.len } else { avail }
+        let done: usize = 0
+        while done < toRead {
+            const absPos = offset.toUsize() + done
+            const secIdx = absPos / SECTOR_SIZE
+            const secOff = absPos & SECTOR_MASK
+            const chunk = if (toRead - done) < (SECTOR_SIZE - secOff) { toRead - done } else { SECTOR_SIZE - secOff }
+            if secIdx < ino.sectors.len() {
+                const sec = ino.sectors.asSlice()[secIdx]
+                for k in 0..chunk { dst[done + k] = sec.staged[secOff + k] }
+            } else {
+                for k in 0..chunk { dst[done + k] = 0 }
+            }
+            done += chunk
+        }
+        return toRead
+    }
+
+    export inout func syncFile(file: FileId, mode: DurabilityMode): void ! FsErr {
+        this.maybeFault()
+        if mode == DurabilityMode.Buffered { return }
+        const slot = try this.resolveFile(file)
+        let ino = inout this.inodes.asMutSlice()[this.openFiles.asSlice()[slot].inodeIdx.toUsize()]
+        let secs = ino.sectors.asMutSlice()
+        for i in 0..secs.len {
+            if secs[i].dirty {
+                for b in 0..SECTOR_SIZE { secs[i].durable[b] = secs[i].staged[b] }
+                secs[i].dirty = false
+                secs[i].hasDurable = true
+            }
+        }
+        ino.durableSize = ino.stagedSize
+    }
+
+    export inout func syncDir(dir: DirId): void ! FsErr uses { Alloc.Heap } {
+        this.maybeFault()
+        const dIdx = try this.resolveDir(dir)
+        let ino = inout this.inodes.asMutSlice()[dIdx.toUsize()]
+        ino.durableLinks.clear()
+        const sl = ino.stagedLinks.asSlice()
+        for i in 0..sl.len {
+            ino.durableLinks.push(SimDirLink {
+                name: String.fromStr(sl[i].name.asStr()),
+                inodeIdx: sl[i].inodeIdx
+            })
+        }
+        ino.dirDirty = false
+    }
+
+    export inout func tryLock(file: FileId, mode: LockMode): void ! FsErr {
+        const slot = try this.resolveFile(file)
+        const inoIdx = this.openFiles.asSlice()[slot].inodeIdx
+        let ino = inout this.inodes.asMutSlice()[inoIdx.toUsize()]
+        if mode == LockMode.Exclusive {
+            if ino.exclusiveLocked || ino.sharedLocks > 0 { throw FsErr.LockContention }
+            ino.exclusiveLocked = true
+            this.openFiles.asMutSlice()[slot].holdsLock = 2
+        } else {
+            if ino.exclusiveLocked { throw FsErr.LockContention }
+            ino.sharedLocks += 1
+            this.openFiles.asMutSlice()[slot].holdsLock = 1
+        }
+    }
+
+    export inout func unlock(file: FileId): void ! FsErr {
+        const slot = try this.resolveFile(file)
+        const hl = this.openFiles.asSlice()[slot].holdsLock
+        if hl == 0 { return }
+        let ino = inout this.inodes.asMutSlice()[this.openFiles.asSlice()[slot].inodeIdx.toUsize()]
+        if hl == 2 { ino.exclusiveLocked = false }
+        else if ino.sharedLocks > 0 { ino.sharedLocks -= 1 }
+        this.openFiles.asMutSlice()[slot].holdsLock = 0
+    }
+
+    export inout func injectBitRot(
+        inodeNum: u64,
+        sectorIdx: usize,
+        byteOffset: usize,
+        xorMask: u8
+    ): void ! FsErr {
+        if byteOffset >= SECTOR_SIZE { throw FsErr.BufferTooSmall }
+        let s = this.inodes.asMutSlice()
+        for i in 0..s.len {
+            if s[i].inodeNum == inodeNum {
+                if sectorIdx >= s[i].sectors.len() { throw FsErr.NotFound }
+                let sec = inout s[i].sectors.asMutSlice()[sectorIdx]
+                sec.staged[byteOffset]  = sec.staged[byteOffset] ^ xorMask
+                sec.durable[byteOffset] = sec.durable[byteOffset] ^ xorMask
+                return
+            }
+        }
+        throw FsErr.NotFound
+    }
+
+    // Simulated power loss: drops open handles/locks, rolls back unsynced dir links,
+    // and simulates torn/reordered writes on dirty 4 KiB sectors.
+    export inout func crashPowerLoss(crashSeed: u64, allowTornWrites: bool = true) uses { Alloc.Heap } {
+        let rng = if crashSeed == 0 { 0xCAFEBABE12345678 } else { crashSeed }
+        for i in 0..this.openFiles.len() {
+            this.openFiles.asMutSlice()[i].alive = false
+            this.openFiles.asMutSlice()[i].holdsLock = 0
+        }
+        for d in 1..this.openDirs.len() {
+            this.openDirs.asMutSlice()[d].alive = false
+        }
+        let inoSlice = this.inodes.asMutSlice()
+        for idx in 0..inoSlice.len {
+            let ino = inout inoSlice[idx]
+            ino.sharedLocks = 0
+            ino.exclusiveLocked = false
+            if ino.fileType == FileType.Directory {
+                if ino.dirDirty {
+                    ino.stagedLinks.clear()
+                    const dl = ino.durableLinks.asSlice()
+                    for k in 0..dl.len {
+                        ino.stagedLinks.push(SimDirLink {
+                            name: String.fromStr(dl[k].name.asStr()),
+                            inodeIdx: dl[k].inodeIdx
+                        })
+                    }
+                    ino.dirDirty = false
+                }
+            } else if ino.fileType == FileType.File {
+                let secs = ino.sectors.asMutSlice()
+                for s in 0..secs.len {
+                    if !secs[s].dirty { continue }
+                    const r = simNextRand(inout rng)
+                    if allowTornWrites && (r & 3) == 1 {
+                        const cut = ((r >> (8 as u64)) % SECTOR_SIZE.toU64()).toUsize()
+                        for b in 0..cut { secs[s].durable[b] = secs[s].staged[b] }
+                        for b in 0..SECTOR_SIZE { secs[s].staged[b] = secs[s].durable[b] }
+                        secs[s].hasDurable = true
+                    } else if allowTornWrites && (r & 3) == 2 {
+                        for b in 0..SECTOR_SIZE { secs[s].durable[b] = secs[s].staged[b] }
+                        secs[s].hasDurable = true
+                    } else if secs[s].hasDurable {
+                        for b in 0..SECTOR_SIZE { secs[s].staged[b] = secs[s].durable[b] }
+                    } else {
+                        for b in 0..SECTOR_SIZE { secs[s].staged[b] = 0 }
+                    }
+                    secs[s].dirty = false
+                }
+                ino.stagedSize = ino.durableSize
+            }
+        }
+    }
+
+    export pure in func durableDigest(): u64 {
+        let h: u64 = 14695981039346656037
+        const s = this.inodes.asSlice()
+        for i in 0..s.len {
+            h = (h ^ s[i].inodeNum ^ s[i].durableSize) *% 1099511628211
+            const dl = s[i].durableLinks.asSlice()
+            for j in 0..dl.len {
+                const nm = dl[j].name.asStr()
+                for c in 0..nm.len { h = (h ^ nm[c].toU64()) *% 1099511628211 }
+                h = (h ^ dl[j].inodeIdx.toU64()) *% 1099511628211
+            }
+            const secs = s[i].sectors.asSlice()
+            for k in 0..secs.len {
+                if secs[k].hasDurable {
+                    for b in 0..SECTOR_SIZE {
+                        if secs[k].durable[b] != 0 {
+                            h = (h ^ (b.toU64() << (8 as u64)) ^ secs[k].durable[b].toU64()) *% 1099511628211
+                        }
+                    }
+                }
+            }
+        }
+        return h
+    }
+}
