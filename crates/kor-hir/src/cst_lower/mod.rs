@@ -531,10 +531,20 @@ pub(super) fn effect_row(
                     continue;
                 };
                 for atom in constraint.constraint_atoms() {
-                    let Some(name) = atom.qual_ident() else {
+                    if atom.qual_ident().is_none() {
                         continue;
-                    };
-                    let symbol = interner.intern(name.syntax().text().to_string().trim());
+                    }
+                    let text: String = atom
+                        .syntax()
+                        .text()
+                        .to_string()
+                        .chars()
+                        .filter(|ch| !ch.is_whitespace())
+                        .collect();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let symbol = interner.intern(&text);
                     if positive {
                         row.allowed.insert(symbol);
                     } else {

@@ -3384,6 +3384,14 @@ impl ConstraintAtom {
         self.syntax.children().find_map(QualIdent::cast)
     }
 
+    pub fn colon_colon(&self) -> Option<SyntaxToken<KorLanguage>> {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::ColonColon))
+    }
+
+    pub fn ident(&self) -> Option<SyntaxToken<KorLanguage>> {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::Ident))
+    }
+
 }
 
 #[rustfmt::skip]

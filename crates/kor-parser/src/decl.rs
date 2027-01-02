@@ -2065,6 +2065,12 @@ impl Parser<'_> {
         self.consume_trivia();
         self.builder.start_node(SyntaxKind::ConstraintAtom.into());
         self.parse_qual_ident();
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::ColonColon {
+            self.bump();
+            self.consume_trivia();
+            self.expect(SyntaxKind::Ident);
+        }
         self.builder.finish_node();
     }
 

@@ -1349,7 +1349,15 @@ impl Checker<'_> {
                     );
                 }
             }
-            if non_error_allowed.difference(&self.allowed).next().is_some() {
+            let caller_has_type_projection = self
+                .allowed
+                .iter()
+                .any(|symbol| self.interner.resolve(*symbol, |text| text.contains("::")));
+            let missing_effect = non_error_allowed.difference(&self.allowed).any(|symbol| {
+                let is_wildcard = self.interner.resolve(*symbol, |text| text == "_");
+                !(is_wildcard && caller_has_type_projection)
+            });
+            if missing_effect {
                 self.error(
                     DiagCode::UnhandledEffect,
                     span,

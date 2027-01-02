@@ -1729,3 +1729,38 @@ fn held_binding_escape_through_if_and_method_receiver_is_rejected() {
     );
     assert!(has_code(&diagnostics, DiagCode::RegionEscapeViolation));
 }
+
+#[test]
+fn uses_type_method_projection_parses_and_checks() {
+    let source = concat!(
+        "module main\n",
+        "interface IReader {\n",
+        "    inout func read(inout dst: u8[]): usize uses _\n",
+        "}\n",
+        "interface IAllocator {\n",
+        "    in func allocate(size: usize): u8[*] uses _\n",
+        "    in func deallocate(ptr: u8[*], size: usize): void uses _\n",
+        "}\n",
+        "struct BufReader<R: IReader> {\n",
+        "    inner: R\n",
+        "    inout func read(inout dst: u8[]): usize uses R::read {\n",
+        "        return this.inner.read(inout dst)\n",
+        "    }\n",
+        "}\n",
+        "struct Cursor<A: IAllocator> {\n",
+        "    alloc: A\n",
+        "    in func reserve(size: usize): u8[*] uses { A::allocate, A::deallocate } {\n",
+        "        const p = this.alloc.allocate(size)\n",
+        "        this.alloc.deallocate(p, size)\n",
+        "        return p\n",
+        "    }\n",
+        "}\n",
+    );
+    let (module, diagnostics) = check(source);
+    assert!(
+        diagnostics.items().is_empty(),
+        "expected no diagnostics for uses R::method projection, got {:?}",
+        diagnostics.items()
+    );
+    assert!(!module.functions.is_empty());
+}
