@@ -1,92 +1,149 @@
 module std.io
 
-import sys.pal { stdoutWrite }
-import std.str { Str }
-import std.fmt.sink { Writer }
-
-// Zero-allocation text sink (RFC-0001): interpolation passed to
-// `writeFmt` streams straight into `writeStr` without an intermediate
-// String or heap allocation.
-export interface IStringSink<Err: error = never, E: effects = {}> {
-    export inout func writeStr(s: str): void ! Err uses E
+import std.io.core {
+    IReader,
+    IStringSink,
+    IWriter,
+    IoConsoleRealm,
+    IoErr,
+    IoPureRealm,
+    writeAll
 }
+import std.str { Str }
+import sys.pal { stderrWrite, stdinRead, stdoutWrite }
 
-// Stack-resident bounded sink: stores up to FIXED_SINK_CAP bytes inline,
-// never allocates, and satisfies fail-closed RFC-0017 realms without `Alloc.Heap`.
 export meta const FIXED_SINK_CAP: usize = 256
 
-export struct FixedStringSink: IStringSink<never, {}> {
-    buf: u8[256]
-    used: usize
+export struct FixedStringSink<meta CAP: usize = FIXED_SINK_CAP> : IStringSink, IWriter {
+    private buf: u8[CAP]
+    private used: usize
+    private truncatedVal: bool
+    private strict: bool
 
-    export static func new(): FixedStringSink {
-        return FixedStringSink { used: 0 }
-    }
+    realm IoPureRealm
+    export static pure func new(): FixedStringSink<CAP> =>
+        FixedStringSink<CAP> { used: 0, truncatedVal: false, strict: false }
 
-    export inout func writeStr(s: str) {
-        this.writeBytes(s.bytes)
-    }
+    realm IoPureRealm
+    export static pure func strict(): FixedStringSink<CAP> =>
+        FixedStringSink<CAP> { used: 0, truncatedVal: false, strict: true }
 
-    export inout func writeBytes(bytes: u8[]) {
-        const cap = FIXED_SINK_CAP
-        let room = if this.used < cap {
-            cap - this.used
-        } else {
-            0
-        }
-        let take = if bytes.len < room {
-            bytes.len
-        } else {
-            room
-        }
-        for i in 0..take {
-            this.buf[this.used + i] = bytes[i]
-        }
-        this.used += take
-    }
+    @inline(.always) export pure in func len(): usize        => this.used
+    @inline(.always) export pure in func capacity(): usize   => CAP
+    @inline(.always) export pure in func isTruncated(): bool => this.truncatedVal
+    @inline(.always) export pure in func asStr(): Str        => this.buf[0..this.used]
 
-    export inout func writeFmt(s: str) {
-        this.writeStr(s)
-    }
-
-    export func asStr(): Str => this.buf[0..this.used]
-
-    export func len(): usize => this.used
-
+    realm IoPureRealm
     export inout func reset() {
         this.used = 0
+        this.truncatedVal = false
+    }
+
+    realm IoPureRealm
+    export inout func write(data: u8[]): usize ! IoErr {
+        if data.len == 0 { return 0 }
+        const avail = CAP - this.used
+        if data.len > avail {
+            if this.strict { throw IoErr.BufferFull }
+            for i in 0..avail {
+                this.buf[this.used + i] = data[i]
+            }
+            this.used = CAP
+            this.truncatedVal = true
+            return avail
+        }
+        for i in 0..data.len {
+            this.buf[this.used + i] = data[i]
+        }
+        this.used += data.len
+        return data.len
+    }
+
+    realm IoPureRealm
+    export inout func flush(): void ! IoErr {}
+
+    realm IoPureRealm
+    export inout func writeStr(s: Str): void ! IoErr {
+        const _ = try this.write(s.bytes)
+    }
+
+    realm IoPureRealm
+    export inout func writeFmt(s: Str): void ! IoErr =>
+        try this.writeStr(s)
+}
+
+export struct StdoutWriter : IWriter, IStringSink {
+    export static pure func new(): StdoutWriter => StdoutWriter {}
+
+    realm IoConsoleRealm
+    export inout func write(data: u8[]): usize ! IoErr uses { Io.Console } {
+        if data.len == 0 { return 0 }
+        return stdoutWrite(data) catch (_) => throw IoErr.BrokenPipe
+    }
+
+    realm IoConsoleRealm
+    export inout func flush(): void ! IoErr uses { Io.Console } {}
+
+    realm IoConsoleRealm
+    export inout func writeStr(s: Str): void ! IoErr uses { Io.Console } {
+        try writeAll(inout this, s.bytes)
     }
 }
 
-// Sprint 53: byte writer contract with explicit error channel and
-// effect ceiling, plus the console implementation over sys.pal.
-export interface IWriter<Err: error = never, E: effects = {}> {
-    export inout func writeBytes(data: u8[]): void ! Err uses E
-}
+export struct StderrWriter : IWriter, IStringSink {
+    export static pure func new(): StderrWriter => StderrWriter {}
 
-export class StdoutWriter: IWriter<never, { Io.Console }> {
-    export static func new(): StdoutWriter {
-        return StdoutWriter {}
+    realm IoConsoleRealm
+    export inout func write(data: u8[]): usize ! IoErr uses { Io.Console } {
+        if data.len == 0 { return 0 }
+        return stderrWrite(data) catch (_) => throw IoErr.BrokenPipe
     }
 
-    export inout func writeBytes(data: u8[]): void uses { Io.Console } {
-        const _written = stdoutWrite(data) catch 0.toUsize()
-    }
+    realm IoConsoleRealm
+    export inout func flush(): void ! IoErr uses { Io.Console } {}
 
-    export inout func writeStr(s: str): void uses { Io.Console } {
-        this.writeBytes(s.bytes)
+    realm IoConsoleRealm
+    export inout func writeStr(s: Str): void ! IoErr uses { Io.Console } {
+        try writeAll(inout this, s.bytes)
     }
 }
 
-// Console text helpers layered on StdoutWriter. `$"..."` at these call
-// sites streams straight to stdout through the print intercept.
-export func print(s: str): void uses { Io.Console } {
-    let w: StdoutWriter = StdoutWriter.new()
-    w.writeStr(s)
+export struct StdinReader : IReader {
+    export static pure func new(): StdinReader => StdinReader {}
+
+    realm IoConsoleRealm
+    export inout func read(inout dst: u8[]): usize ! IoErr uses { Io.Console } {
+        if dst.len == 0 { return 0 }
+        return stdinRead(inout dst) catch (_) => throw IoErr.IoFailure
+    }
 }
 
-export func println(s: str): void uses { Io.Console } {
-    let w: StdoutWriter = StdoutWriter.new()
-    w.writeStr(s)
-    w.writeBytes("\n".bytes)
+export func tryPrint(s: Str): void ! IoErr uses { Io.Console } {
+    let w = StdoutWriter.new()
+    try writeAll(inout w, s.bytes)
+}
+
+// Lines <= 511 B are coalesced with `\n` into a single `stdoutWrite` syscall.
+export func tryPrintln(s: Str): void ! IoErr uses { Io.Console } {
+    let w = StdoutWriter.new()
+    if s.len < 512 {
+        let line: u8[512] = [0; 512]
+        for i in 0..s.len {
+            line[i] = s.bytes[i]
+        }
+        line[s.len] = 10
+        try writeAll(inout w, line[0..(s.len + 1)])
+        return
+    }
+    try writeAll(inout w, s.bytes)
+    let nl: u8[1] = [10]
+    try writeAll(inout w, nl[0..1])
+}
+
+export func print(s: Str): void uses { Io.Console } {
+    tryPrint(s) catch (_) => {}
+}
+
+export func println(s: Str): void uses { Io.Console } {
+    tryPrintln(s) catch (_) => {}
 }
