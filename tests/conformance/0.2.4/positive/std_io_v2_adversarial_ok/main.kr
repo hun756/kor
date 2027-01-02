@@ -1,0 +1,223 @@
+// #expect_result(42)
+module conformance.std_io_v2_adversarial_ok
+
+import std.io.adapt { SliceReader, SliceWriter }
+import std.io.buf { Utf8StreamDecoder }
+import std.io.core {
+    BorrowedBuf,
+    IoErr,
+    IoSlice,
+    writeAllVectored
+}
+import std.io.pipe { BytePipe, PipeOptions }
+import std.io.wire {
+    ByteOrder,
+    FrameProbe,
+    FrameStatus,
+    probeLengthPrefixedU32,
+    readU32,
+    readVarintU64,
+    writeU32,
+    writeVarintU64,
+    zigzagDecodeI64,
+    zigzagEncodeI64
+}
+
+// 1. BytePipe consumed vs examined (0 busy-spin)
+func checkPipeConsumedExamined(): i32 uses { Alloc.Heap, Atomic } {
+    let opts = PipeOptions { capacity: 64, pauseWriterAt: 48, resumeWriterAt: 32 }
+    let pipe = BytePipe.tryCreate(opts) catch (_) => return 1
+
+    // Write 3 bytes (incomplete 4-byte length header).
+    let w1 = pipe.tryAcquireWrite(3) catch (_) => return 2
+    let p3: u8[3] = [0, 0, 0]
+    const n1 = w1.copyFrom(p3[0..3])
+    if n1 != 3 {
+        pipe.commitWrite(move w1, n1) catch (_) => {}
+        return 3
+    }
+    pipe.commitWrite(move w1, n1) catch (_) => return 4
+
+    let r1 = pipe.tryAcquireRead() catch (_) => return 5
+    let probeErr = false
+    const pr1 = probeLengthPrefixedU32(in r1, 1024) catch (_) => {
+        probeErr = true
+        FrameProbe { status: FrameStatus.EofClean, payloadOffset: 0, payloadLen: 0, totalFrameBytes: 0, examinedBytes: 0 }
+    }
+    if probeErr {
+        pipe.advanceTo(move r1, 0, 0) catch (_) => {}
+        return 6
+    }
+    if pr1.status != FrameStatus.NeedMore || pr1.examinedBytes != 3 {
+        pipe.advanceTo(move r1, 0, 0) catch (_) => {}
+        return 7
+    }
+    pipe.advanceTo(move r1, 0, pr1.examinedBytes) catch (_) => return 8
+    if pipe.hasFreshData() {
+        return 9
+    }
+
+    // Second read must return WouldBlock (zero busy-spin).
+    let blocked = false
+    let r2 = pipe.tryAcquireRead() catch (e) => {
+        if e == IoErr.WouldBlock { blocked = true }
+        return if blocked { 0 } else { 10 }
+    }
+    pipe.advanceTo(move r2, 0, 0) catch (_) => {}
+    if !blocked {
+        return 10
+    }
+    return 0
+}
+
+// 2. BytePipe hysteresis backpressure
+func checkPipeBackpressure(): i32 uses { Alloc.Heap, Atomic } {
+    let opts = PipeOptions { capacity: 64, pauseWriterAt: 48, resumeWriterAt: 32 }
+    let pipe = BytePipe.tryCreate(opts) catch (_) => return 1
+
+    let w = pipe.tryAcquireWrite(50) catch (_) => return 2
+    let chunk: u8[50] = [65; 50]
+    const wn = w.copyFrom(chunk[0..50])
+    pipe.commitWrite(move w, wn) catch (_) => return 3
+    if !pipe.isWriterPaused() {
+        return 4
+    }
+
+    // Drain 10 bytes -> len = 40 (> 32): writer MUST stay paused!
+    let r1 = pipe.tryAcquireRead() catch (_) => return 5
+    pipe.advanceTo(move r1, 10, 10) catch (_) => return 6
+    if !pipe.isWriterPaused() {
+        return 7
+    }
+
+    // Drain 10 more -> len = 30 (<= 32): writer resumes!
+    let r2 = pipe.tryAcquireRead() catch (_) => return 8
+    pipe.advanceTo(move r2, 10, 10) catch (_) => return 9
+    if pipe.isWriterPaused() {
+        return 10
+    }
+    return 0
+}
+
+// 3. RFC-3629 Utf8StreamDecoder (split emoji, incomplete EOF, overlong, surrogate, >U+10FFFF)
+func checkUtf8Decoder(): i32 {
+    let d = Utf8StreamDecoder.new()
+    let s1: u8[1] = [0xF0]
+    let s2: u8[2] = [0x9F, 0x9A]
+    let s3: u8[1] = [0x80]
+    d.feed(s1[0..1]) catch (_) => return 1
+    if !d.hasIncompleteTrail() { return 2 }
+    let eofErr = false
+    d.finishEof() catch (e) => { if e == IoErr.InvalidUtf8 { eofErr = true } }
+    if !eofErr { return 3 }
+    d.feed(s2[0..2]) catch (_) => return 4
+    d.feed(s3[0..1]) catch (_) => return 5
+    if d.hasIncompleteTrail() { return 6 }
+    d.finishEof() catch (_) => return 7
+
+    // Overlong C0 80
+    let ov: u8[2] = [0xC0, 0x80]
+    let d2 = Utf8StreamDecoder.new()
+    let ovErr = false
+    d2.feed(ov[0..2]) catch (e) => { if e == IoErr.InvalidUtf8 { ovErr = true } }
+    if !ovErr { return 8 }
+
+    // Surrogate ED A0 80 (U+D800)
+    let sur: u8[3] = [0xED, 0xA0, 0x80]
+    let d3 = Utf8StreamDecoder.new()
+    let surErr = false
+    d3.feed(sur[0..3]) catch (e) => { if e == IoErr.InvalidUtf8 { surErr = true } }
+    if !surErr { return 9 }
+
+    // Above U+10FFFF: F4 90 80 80
+    let hi: u8[4] = [0xF4, 0x90, 0x80, 0x80]
+    let d4 = Utf8StreamDecoder.new()
+    let hiErr = false
+    d4.feed(hi[0..4]) catch (e) => { if e == IoErr.InvalidUtf8 { hiErr = true } }
+    if !hiErr { return 10 }
+    return 0
+}
+
+// 4. Dual-watermark BorrowedBuf
+func checkBorrowedBuf(): i32 {
+    let rawBuf: u8[64] = [0; 64]
+    let view = rawBuf[0..64]
+    let bb = unsafeFromUninit(inout view)
+    if bb.initLen() != 0 || bb.filledLen() != 0 { return 1 }
+    let _sl = bb.ensureInit(16)
+    if bb.initLen() != 16 || bb.filledLen() != 0 { return 2 }
+    let msg: u8[4] = [75, 79, 82, 33]
+    bb.appendSlice(msg[0..4]) catch (_) => return 3
+    if bb.filledLen() != 4 || bb.initLen() != 16 { return 4 }
+    bb.clear()
+    if bb.filledLen() != 0 || bb.initLen() != 16 { return 5 }
+    return 0
+}
+
+func unsafeFromUninit(inout backing: u8[]): BorrowedBuf =>
+    raw { BorrowedBuf.fromUninit(ptrAddrOf(inout backing[0]), backing.len) }
+
+// 5. ZigZag + LEB128 varint + BigEndian u32 roundtrip + overflow rejection
+func checkWire(): i32 {
+    const i64Min: i64 = -9223372036854775807 - 1
+    const i64Max: i64 = 9223372036854775807
+    if zigzagDecodeI64(zigzagEncodeI64(0)) != 0 { return 1 }
+    if zigzagDecodeI64(zigzagEncodeI64(-1)) != -1 { return 2 }
+    if zigzagDecodeI64(zigzagEncodeI64(1)) != 1 { return 3 }
+    if zigzagDecodeI64(zigzagEncodeI64(i64Min)) != i64Min { return 4 }
+    if zigzagDecodeI64(zigzagEncodeI64(i64Max)) != i64Max { return 5 }
+
+    let backing: u8[32] = [0; 32]
+    let bv = backing[0..32]
+    let sw = SliceWriter.over(inout bv)
+    writeU32(inout sw, 0x12345678, ByteOrder.BigEndian) catch (_) => return 6
+    const _wn = writeVarintU64(inout sw, 300_000) catch (_) => return 7
+    let sr = SliceReader.over(sw.written())
+    const u = readU32(inout sr, ByteOrder.BigEndian) catch (_) => return 8
+    const vv = readVarintU64(inout sr) catch (_) => return 9
+    if u != 0x12345678 || vv != 300_000 { return 10 }
+
+    // Overflowing 10-byte varint (10th byte == 0x02) must fail with InvalidInput.
+    let bad: u8[10] = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02]
+    let br = SliceReader.over(bad[0..10])
+    let ovErr = false
+    const _x = readVarintU64(inout br) catch (e) => {
+        if e == IoErr.InvalidInput { ovErr = true }
+        0.toU64()
+    }
+    if !ovErr { return 11 }
+    return 0
+}
+
+// 6. Mid-slice writeAllVectored with empty middle slice
+func checkVectored(): i32 {
+    let out: u8[32] = [0; 32]
+    let ov = out[0..32]
+    let sw = SliceWriter.over(inout ov)
+    let p0: u8[3] = [104, 101, 108] // "hel"
+    let p1: u8[0] = [0; 0]          // ""
+    let p2: u8[3] = [108, 111, 32]  // "lo "
+    let p3: u8[5] = [119, 111, 114, 108, 100] // "world"
+    let iovs: IoSlice[4] = [
+        IoSlice.of(p0[0..3]),
+        IoSlice.of(p1[0..0]),
+        IoSlice.of(p2[0..3]),
+        IoSlice.of(p3[0..5])
+    ]
+    let iv = iovs[0..4]
+    const total = writeAllVectored(inout sw, inout iv) catch (_) => return 1
+    if total != 11 || sw.len() != 11 { return 2 }
+    const w = sw.written()
+    if w[0] != 104 || w[5] != 32 || w[10] != 100 { return 3 }
+    return 0
+}
+
+export func main(): i32 uses { Alloc.Heap, Atomic } {
+    if checkPipeConsumedExamined() != 0 { return 1 }
+    if checkPipeBackpressure() != 0 { return 2 }
+    if checkUtf8Decoder() != 0 { return 3 }
+    if checkBorrowedBuf() != 0 { return 4 }
+    if checkWire() != 0 { return 5 }
+    if checkVectored() != 0 { return 6 }
+    return 42
+}
