@@ -1,0 +1,244 @@
+module std.assurance.tape
+
+import std.assurance.rng { AssurancePureRealm, AssuranceRng }
+import std.list { List }
+import std.sim.types { mixDigest }
+
+export meta const TAPE_MAX_CHOICES: usize = 4096
+
+// Three-valued Hypothesis-style check outcome:
+//   Pass    - property held
+//   Fail    - real counterexample discovered
+//   Discard - precondition violated / tape exhausted (never treated as a bug)
+export enum CheckOutcome: u8 {
+    Pass    = 0,
+    Fail    = 1,
+    Discard = 2
+}
+
+// =============================================================================
+// 1. `ChoiceTape`: Record / Replay Decision Tape
+// =============================================================================
+
+export class ChoiceTape {
+    private choices: List<u64>
+    private cursor: usize
+    private rng: AssuranceRng
+    private recording: bool
+    private overrunVal: bool
+
+    export static func recordingFrom(seed: u64): ChoiceTape uses { Alloc.Heap } =>
+        ChoiceTape {
+            choices: List<u64>.withCapacity(64),
+            cursor: 0,
+            rng: AssuranceRng.seeded(seed),
+            recording: true,
+            overrunVal: false
+        }
+
+    export static func replayFrom(recorded: u64[]): ChoiceTape uses { Alloc.Heap } {
+        let copy = List<u64>.withCapacity(recorded.len)
+        for i in 0..recorded.len { copy.push(recorded[i]) }
+        return ChoiceTape {
+            choices: move copy,
+            cursor: 0,
+            rng: AssuranceRng.seeded(0),
+            recording: false,
+            overrunVal: false
+        }
+    }
+
+    @inline(.always) export pure in func len(): usize      => this.choices.len()
+    @inline(.always) export pure in func consumed(): usize => this.cursor
+    @inline(.always) export pure in func isOverrun(): bool => this.overrunVal
+    @inline(.always) export in func asSlice(): u64[]       => this.choices.asSlice()
+
+    export pure in func digest(): u64 {
+        let h: u64 = 14695981039346656037
+        const s = this.choices.asSlice()
+        for i in 0..this.cursor {
+            if i < s.len { h = mixDigest(h, s[i]) }
+        }
+        return h
+    }
+
+    // Draws an inclusive decision in `0..=maxVal`.
+    export inout func drawForcedMax(maxVal: u64): u64 uses { Alloc.Heap } {
+        if this.recording {
+            if this.choices.len() >= TAPE_MAX_CHOICES {
+                this.overrunVal = true
+                return 0
+            }
+            const rawV = if maxVal == 0xFFFFFFFFFFFFFFFF {
+                this.rng.nextEdgeBiasedU64()
+            } else {
+                this.rng.nextU64Inclusive(0, maxVal)
+            }
+            this.choices.push(rawV)
+            this.cursor += 1
+            return rawV
+        }
+        if this.cursor >= this.choices.len() {
+            this.overrunVal = true
+            return 0
+        }
+        let v = this.choices.asSlice()[this.cursor]
+        this.cursor += 1
+        if v > maxVal {
+            v = v % (maxVal + 1)
+        }
+        return v
+    }
+
+    export inout func drawU64(): u64 uses { Alloc.Heap } =>
+        this.drawForcedMax(0xFFFFFFFFFFFFFFFF)
+
+    export inout func drawRange(bound: u64): u64 uses { Alloc.Heap } =>
+        if bound <= 1 { 0 } else { this.drawForcedMax(bound - 1) }
+
+    export inout func drawI64Range(lo: i64, hi: i64): i64 uses { Alloc.Heap } {
+        if hi <= lo { return lo }
+        const span = hi.toU64() -% lo.toU64()
+        const off = this.drawForcedMax(span)
+        return (lo.toU64() +% off).toI64()
+    }
+
+    export inout func drawBool(): bool uses { Alloc.Heap } =>
+        this.drawForcedMax(1) != 0
+
+    // Variable-length byte slice: both length and byte contents shrink cleanly.
+    export inout func drawBytesInto(maxLen: usize, inout out: List<u8>) uses { Alloc.Heap } {
+        out.clear()
+        const n = this.drawForcedMax(maxLen.toU64()).toUsize()
+        for _ in 0..n {
+            if this.overrunVal { break }
+            out.push(this.drawForcedMax(255).toU8())
+        }
+    }
+
+    export move func free() uses { Alloc.Heap } {
+        (move this.choices).free()
+        consume(move this)
+    }
+
+    destroy uses { Alloc.Heap } {
+        (move this.choices).free()
+    }
+}
+
+// =============================================================================
+// 2. Universal 4-Phase Deterministic Choice-Tape Shrinker (`E0276`)
+// =============================================================================
+
+export interface ITapeProperty {
+    export inout func testTape(inout tape: ChoiceTape): CheckOutcome
+}
+
+export struct TapeShrinkReport {
+    export originalChoices: usize
+    export shrunkChoices: usize
+    export shrinkSteps: u32
+    export shrinkTrials: u32
+}
+
+func evalCandidate<P: ITapeProperty.{testTape}>(
+    cand: u64[],
+    inout prop: P,
+    inout usedLen: usize
+): bool uses { Alloc.Heap, prop.testTape } {
+    let tape = ChoiceTape.replayFrom(cand)
+    defer { (move tape).free() }
+    const res = prop.testTape(inout tape)
+    if tape.isOverrun() { return false }
+    usedLen = tape.consumed()
+    return res == CheckOutcome.Fail
+}
+
+// Shrinks any failing `ChoiceTape` in place within `maxTrials`:
+//   Phase 1: Delta-debugging chunk deletion (N/2, N/4, ..., 1)
+//   Phase 2: Tail trimming to consumed length on every accepted deletion
+//   Phase 3: Direct zeroing per decision slot
+//   Phase 4: Binary search minimization per decision slot
+export func shrinkChoiceTape<P: ITapeProperty.{testTape}>(
+    inout best: List<u64>,
+    inout prop: P,
+    maxTrials: u32 = 2000
+): TapeShrinkReport uses { Alloc.Heap, prop.testTape } {
+    const origLen = best.len()
+    let steps: u32 = 0
+    let trials: u32 = 0
+    let scratch = List<u64>.withCapacity(origLen)
+    defer { (move scratch).free() }
+
+    // Phase 1 & 2: Delta-debugging chunk deletion + consumed-tail trimming.
+    let chunk = best.len() >> 1.toUsize()
+    if chunk == 0 && best.len() > 0 { chunk = 1 }
+    while chunk > 0 && trials < maxTrials {
+        let pos: usize = 0
+        let improved = false
+        while pos < best.len() && trials < maxTrials {
+            const curLen = best.len()
+            const end = if pos + chunk < curLen { pos + chunk } else { curLen }
+            scratch.clear()
+            for i in 0..pos { scratch.push(best.asSlice()[i]) }
+            for i in end..curLen { scratch.push(best.asSlice()[i]) }
+            trials += 1
+            let used: usize = 0
+            if evalCandidate(scratch.asSlice(), inout prop, inout used) {
+                best.clear()
+                const sc = scratch.asSlice()
+                const keep = if used < sc.len { used } else { sc.len }
+                for k in 0..keep { best.push(sc[k]) }
+                steps += 1
+                improved = true
+                continue
+            }
+            pos += chunk
+        }
+        if !improved { chunk = chunk >> 1.toUsize() }
+    }
+
+    // Phase 3 & 4: Zeroing then binary minimization per decision slot.
+    let idx: usize = 0
+    while idx < best.len() && trials < maxTrials {
+        const cur = best.asSlice()[idx]
+        if cur == 0 {
+            idx += 1
+            continue
+        }
+
+        const _ = best.set(idx, 0)
+        trials += 1
+        let used0: usize = 0
+        if evalCandidate(best.asSlice(), inout prop, inout used0) {
+            steps += 1
+            idx += 1
+            continue
+        }
+        const _ = best.set(idx, cur)
+
+        let lo: u64 = 0
+        let hi: u64 = cur
+        while lo + 1 < hi && trials < maxTrials {
+            const mid = lo + ((hi - lo) >> 1.toU64())
+            const _ = best.set(idx, mid)
+            trials += 1
+            let usedM: usize = 0
+            if evalCandidate(best.asSlice(), inout prop, inout usedM) {
+                hi = mid
+                steps += 1
+            } else {
+                lo = mid
+            }
+        }
+        const _ = best.set(idx, hi)
+        idx += 1
+    }
+
+    return TapeShrinkReport {
+        originalChoices: origLen,
+        shrunkChoices: best.len(),
+        shrinkSteps: steps,
+        shrinkTrials: trials
+    }
+}
