@@ -1,0 +1,180 @@
+module core.intrinsics.mem
+
+// =============================================================================
+// Fail-Closed Intrinsics Realm: 0 Heap, 0 Fs, 0 Net, 0 Clock, 0 FFI.
+// =============================================================================
+export realm IntrinsicPureRealm = allow {}
+
+// -----------------------------------------------------------------------------
+// 1. Bulk Memory Copy, Move, and Fill (`memCopy`, `memMove`, `memSet`)
+//    - KIR lowering: x86-64/AArch64 bulk memcpy/memmove/memset, Wasm memory.copy/fill
+//    - `len == 0` is always a valid no-op.
+//    - Pointer ordering uses `addr()` to avoid cross-object provenance UB.
+// -----------------------------------------------------------------------------
+
+realm IntrinsicPureRealm
+export raw pure func memCopy(dst: u8*, src: u8 ro*, len: usize) {
+    if len == 0 { return }
+    if dst.isNull() || src.isNull() { return }
+    raw {
+        let i: usize = 0
+        if len >= 16 && ((dst.addr() | src.addr()) & 7) == 0 {
+            const wordEnd = len & ~7
+            while i < wordEnd {
+                dst.wrappingAdd(i).cast<u64>().* = src.wrappingAdd(i).cast<u64>().*
+                i += 8
+            }
+        }
+        while i < len {
+            dst.wrappingAdd(i).* = src.wrappingAdd(i).*
+            i += 1
+        }
+    }
+}
+
+realm IntrinsicPureRealm
+export raw pure func memMove(dst: u8*, src: u8 ro*, len: usize) {
+    if len == 0 { return }
+    if dst.isNull() || src.isNull() { return }
+    const dAddr = dst.addr()
+    const sAddr = src.addr()
+    if dAddr == sAddr { return }
+
+    // Non-overlapping or `dst < src`: forward fast path.
+    if dAddr < sAddr || dAddr >= sAddr + len {
+        raw { memCopy(dst, src, len) }
+        return
+    }
+
+    // Overlapping `sAddr < dAddr < sAddr + len`: backward 8-byte words + tail.
+    raw {
+        let rem = len
+        if rem >= 16 && ((dAddr | sAddr) & 7) == 0 {
+            while rem >= 8 {
+                rem -= 8
+                dst.wrappingAdd(rem).cast<u64>().* = src.wrappingAdd(rem).cast<u64>().*
+            }
+        }
+        while rem > 0 {
+            rem -= 1
+            dst.wrappingAdd(rem).* = src.wrappingAdd(rem).*
+        }
+    }
+}
+
+realm IntrinsicPureRealm
+export raw pure func memSet(dst: u8*, val: u8, len: usize) {
+    if len == 0 || dst.isNull() { return }
+    raw {
+        let i: usize = 0
+        if len >= 16 {
+            const mis = dst.addr() & 7
+            if mis != 0 {
+                const head = 8 - mis
+                while i < head {
+                    dst.wrappingAdd(i).* = val
+                    i += 1
+                }
+            }
+            const word: u64 = val.toU64() *% 0x0101010101010101
+            const wordEnd = i + ((len - i) & ~7)
+            while i < wordEnd {
+                dst.wrappingAdd(i).cast<u64>().* = word
+                i += 8
+            }
+        }
+        while i < len {
+            dst.wrappingAdd(i).* = val
+            i += 1
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 2. Bulk Comparison & SWAR 8-Byte Parallel Search (`memCmp`, `memEq`, `memChr`)
+// -----------------------------------------------------------------------------
+
+realm IntrinsicPureRealm
+export raw pure func memCmp(a: u8 ro*, b: u8 ro*, len: usize): i32 {
+    if len == 0 || a.addr() == b.addr() { return 0 }
+    raw {
+        let i: usize = 0
+        if len >= 16 && ((a.addr() | b.addr()) & 7) == 0 {
+            const wordEnd = len & ~7
+            while i < wordEnd {
+                if a.wrappingAdd(i).cast<u64>().* != b.wrappingAdd(i).cast<u64>().* { break }
+                i += 8
+            }
+        }
+        while i < len {
+            const ba = a.wrappingAdd(i).*
+            const bb = b.wrappingAdd(i).*
+            if ba != bb { return if ba < bb { -1 } else { 1 } }
+            i += 1
+        }
+    }
+    return 0
+}
+
+@inline(.always)
+realm IntrinsicPureRealm
+export raw pure func memEq(a: u8 ro*, b: u8 ro*, len: usize): bool =>
+    raw { memCmp(a, b, len) } == 0
+
+// SWAR (SIMD Within A Register) `memChr`: scans 8 bytes per `u64` load.
+realm IntrinsicPureRealm
+export raw pure func memChr(haystack: u8 ro*, needle: u8, len: usize): usize? {
+    if len == 0 || haystack.isNull() { return null }
+    raw {
+        let i: usize = 0
+        const mis = haystack.addr() & 7
+        if mis != 0 {
+            const head = if 8 - mis < len { 8 - mis } else { len }
+            while i < head {
+                if haystack.wrappingAdd(i).* == needle { return i }
+                i += 1
+            }
+        }
+        const mask: u64 = needle.toU64() *% 0x0101010101010101
+        const wordEnd = i + ((len - i) & ~7)
+        while i < wordEnd {
+            const w = haystack.wrappingAdd(i).cast<u64>().*
+            const diff = w ^ mask
+            const hasZero = (diff -% 0x0101010101010101) & ~diff & 0x8080808080808080
+            if hasZero != 0 {
+                for k in 0..8 {
+                    if haystack.wrappingAdd(i + k).* == needle { return i + k }
+                }
+            }
+            i += 8
+        }
+        while i < len {
+            if haystack.wrappingAdd(i).* == needle { return i }
+            i += 1
+        }
+    }
+    return null
+}
+
+// -----------------------------------------------------------------------------
+// 3. Volatile Access, Anti-DSE Zeroing, and Optimization Barrier (`blackBox`)
+// -----------------------------------------------------------------------------
+
+export raw func volatileRead<T>(ptr: T ro*): T => raw { ptr.* }
+
+export raw func volatileWrite<T>(ptr: T*, val: T) {
+    raw { ptr.* = val }
+}
+
+export raw func memZeroVolatile(dst: u8*, len: usize) {
+    if len == 0 || dst.isNull() { return }
+    raw {
+        for i in 0..len {
+            volatileWrite<u8>(dst.wrappingAdd(i), 0)
+        }
+    }
+}
+
+@inline(.never)
+realm IntrinsicPureRealm
+export pure func blackBox<T>(move val: T): T => move val
