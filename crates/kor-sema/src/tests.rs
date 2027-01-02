@@ -1729,3 +1729,44 @@ fn held_binding_escape_through_if_and_method_receiver_is_rejected() {
     );
     assert!(has_code(&diagnostics, DiagCode::RegionEscapeViolation));
 }
+
+#[test]
+fn single_ptr_rejects_wrapping_add_and_as_slice_while_multi_ptr_allows() {
+    let bad_wrap = concat!(
+        "module main\n",
+        "raw func f(in p: u8*): u8[*]? => p.wrappingAdd(1)\n",
+    );
+    let (_, diags) = check(bad_wrap);
+    assert!(
+        has_code(&diags, DiagCode::InvalidPointerOp),
+        "expected InvalidPointerOp for wrappingAdd on T*, got {:?}",
+        diags.items()
+    );
+
+    let bad_slice = concat!(
+        "module main\n",
+        "raw func f(in p: u8*): u8[] => p.asSlice(4)\n",
+    );
+    let (_, diags) = check(bad_slice);
+    assert!(
+        has_code(&diags, DiagCode::InvalidPointerOp),
+        "expected InvalidPointerOp for asSlice on T*, got {:?}",
+        diags.items()
+    );
+
+    let good = concat!(
+        "module main\n",
+        "raw func f(in p: u8[*]): usize {\n",
+        "    const _next = p.wrappingAdd(1)\n",
+        "    const _mut = p.asMutSlice(4)\n",
+        "    const s = p.asSlice(4)\n",
+        "    return s.len\n",
+        "}\n",
+    );
+    let (_, diags) = check(good);
+    assert!(
+        diags.items().is_empty(),
+        "expected no diagnostics for multi-pointer T[*], got {:?}",
+        diags.items()
+    );
+}

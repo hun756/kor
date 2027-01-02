@@ -794,6 +794,14 @@ impl Checker<'_> {
                 })))
             }
             "wrappingAdd" => {
+                if !many {
+                    self.error(
+                        DiagCode::InvalidPointerOp,
+                        span,
+                        "wrappingAdd requires a multi-element pointer `T[*]` or `T ro[*]`; `T*` is a single-element pointer",
+                    );
+                    return Some(Ty::Error);
+                }
                 if !self.check_pointer_len_arg(site, "wrappingAdd", locals) {
                     return Some(Ty::Error);
                 }
@@ -926,6 +934,14 @@ impl Checker<'_> {
             }
             "asSlice" => {
                 self.require_raw_context(span, "asSlice");
+                if !many {
+                    self.error(
+                        DiagCode::InvalidPointerOp,
+                        span,
+                        "asSlice requires a multi-element pointer `T[*]` or `T ro[*]`; `T*` is a single-element pointer",
+                    );
+                    return Some(Ty::Error);
+                }
                 if !self.check_pointer_len_arg(site, "asSlice", locals) {
                     return Some(Ty::Error);
                 }
