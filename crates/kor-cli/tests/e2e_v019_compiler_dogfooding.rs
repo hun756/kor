@@ -373,8 +373,8 @@ fn kor1_actively_dogfoods_wave1_collections_and_rfc0005_features() {
     );
 
     let graph = std::fs::read_to_string(root.join("kor1/sema/effects/graph.kr")).unwrap();
-    assert!(graph.contains("import std.deque { Deque }"));
-    assert!(graph.contains("Deque<u32>.withCapacity(cap)"));
+    assert!(graph.contains("import std.deque { heapDeque, heapDequeWithCapacity }"));
+    assert!(graph.contains("heapDequeWithCapacity<u32>(cap)"));
     assert!(graph.contains("outStart.atMut("));
     assert!(graph.contains("inStart.atMut("));
     assert!(graph.contains("queue.pushBack("));
@@ -704,7 +704,7 @@ fn dogfooded_gen76_preserves_effects_hygiene_and_determinism() {
 
 const DOGFOOD_STRESS_SRC: &str = r#"module main
 
-import std.deque { Deque }
+import std.deque { heapDeque, heapDequeWithCapacity }
 import std.flat_map { FlatMap }
 import std.frozen_map { FrozenMap }
 import std.list { FixedList, SmallList }
@@ -760,14 +760,14 @@ func collectSmall(base: i32): i32 {
 export func main(): i32 uses { Alloc.Heap, Alloc.Frame } {
     const fxSum = collectFixed(10)
     const smSum = collectSmall(20)
-    let d = Deque<i32>.withCapacity(4)
+    let d = heapDequeWithCapacity<i32>(4) catch (_) => heapDeque<i32>()
     d.pushBack(1)
     d.pushBack(2)
     d.pushFront(3)
     d.frontMut() += 4
     d.backMut() -= 1
     d.atMut(1) += 5
-    const dsum = d.get(0).unwrap() + d.get(1).unwrap() + d.get(2).unwrap()
+    const dsum = d.getCopy(0).unwrap() + d.getCopy(1).unwrap() + d.getCopy(2).unwrap()
 
     let m = FlatMap<u64, i32>.withCapacity(cap: 8)
     const k1: u64 = 11
