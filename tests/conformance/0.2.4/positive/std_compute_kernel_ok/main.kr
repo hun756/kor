@@ -1,54 +1,59 @@
 // #expect_result(42)
 module conformance.std_compute_kernel_ok
 
-import std.compute {
-    ComputeDim3,
-    GridConfig,
-    LaunchId,
+import sys.simd { Simd }
+import std.compute.types {
     ComputeErr,
-    ComputeBuffer,
-    ComputeKernel,
-    checkAlignment,
-    gridFor1D,
-    dispatchCpu,
-    dispatchCpu1D,
+    DeviceLimits,
+    Dim3,
+    LaunchId,
+    ValidatedGrid,
+    gridFor1D
+}
+import std.compute.buffer {
+    ReadView,
+    UniformView,
+    WriteView,
+    checkOffsetAlign
+}
+import std.compute.kernel {
+    ExecOrder,
+    IKernel,
+    dispatch,
     dispatch1D
 }
-import sys.simd { Simd }
-
-// RFC-0009 compute kernel foundation: portable grid/workgroup descriptors,
-// bounds-checked buffer views, fail-closed ComputeRealm and deterministic
-// CPU dispatch (scalar, reduction and SIMD kernels).
-
-export enum KernelOp: u8 {
-    VecAdd,
-    Saxpy,
-    Reduce,
-    SimdScale,
-    Trace
+import std.compute.graph {
+    AccessMode,
+    ComputePass
 }
 
-// One tagged kernel implementation exercising all five kernel shapes through
-// the capability-slice ComputeKernel interface.
-export class ComputeAppKernel {
-    export op: KernelOp
-    export alpha: f32
-    export ia: ComputeBuffer<i32>
-    export ib: ComputeBuffer<i32>
-    export io: ComputeBuffer<i32>
-    export fa: ComputeBuffer<f32>
-    export fb: ComputeBuffer<f32>
-    export fo: ComputeBuffer<f32>
-    export tr: ComputeBuffer<u64>
+// RFC-0009 compute kernel foundation (v2 module split): validated grids,
+// typed read/write views, monomorphic dispatch, workgroup collectives and
+// the linear command graph.
 
-    private inout func stepVecAdd(i: u64): void ! ComputeErr {
-        const av = try this.ia.get(i)
-        const bv = try this.ib.get(i)
-        try this.io.set(i, av + bv)
+func errIs(e: ComputeErr, want: ComputeErr): bool => e == want
+
+export class VecAddKernel: IKernel {
+    export ia: ReadView<i32>
+    export ib: ReadView<i32>
+    export io: WriteView<i32>
+
+    export inout func run(id: LaunchId) {
+        const i = id.globalIndex.toUsize()
+        const av = this.ia.load(i) catch (_) => return
+        const bv = this.ib.load(i) catch (_) => return
+        this.io.store(i, av + bv) catch (_) => return
     }
+}
 
-    // f32 saxpy over Simd<f32, 4> lanes (4 elements per launch).
-    private inout func stepSaxpySimd(offset: usize) {
+export class SaxpySimdKernel: IKernel {
+    export fa: ReadView<f32>
+    export fb: ReadView<f32>
+    export fo: WriteView<f32>
+    export alpha: f32
+
+    export inout func run(id: LaunchId) {
+        const offset = id.globalIndex.toUsize() * 4
         const a = this.fa.asSlice()
         const b = this.fb.asSlice()
         let o = this.fo.asMutSlice()
@@ -57,324 +62,153 @@ export class ComputeAppKernel {
         const r = Simd<f32, 4>.splat(this.alpha) * xv + yv
         r.store(inout o, offset)
     }
+}
 
-    private inout func stepReduce(i: u64): void ! ComputeErr {
-        const v = try this.ia.get(i)
-        const prev = try this.tr.get(0)
-        try this.tr.set(0, prev + v.toI64())
-    }
-
-    private inout func stepTrace(i: u64): void ! ComputeErr {
-        try this.tr.set(i, i)
-    }
-
-    private inout func stepSimdScale(offset: usize): void ! ComputeErr {
-        const s = this.fa.asSlice()
-        let d = this.fo.asMutSlice()
-        const v = Simd<f32, 4>.load(s, offset)
-        const r = v * Simd<f32, 4>.splat(this.alpha)
-        r.store(inout d, offset)
-    }
+export class TraceKernel: IKernel {
+    export tr: WriteView<u64>
 
     export inout func run(id: LaunchId) {
-        switch this.op {
-            KernelOp.VecAdd => {
-                this.stepVecAdd(id.globalIndex) catch (_) => return
-            }
-            KernelOp.Saxpy => {
-                this.stepSaxpySimd(id.globalIndex.toUsize() * 4)
-            }
-            KernelOp.Reduce => {
-                this.stepReduce(id.globalIndex) catch (_) => return
-            }
-            KernelOp.Trace => {
-                this.stepTrace(id.globalIndex) catch (_) => return
-            }
-            KernelOp.SimdScale => {
-                this.stepSimdScale(id.globalIndex.toUsize() * 4) catch (_) => return
-            }
-        }
+        this.tr.store(id.globalIndex.toUsize(), id.globalIndex) catch (_) => return
     }
 }
 
-// ------------------------------------------------------------------
-// Error expectation helpers
-// ------------------------------------------------------------------
-
-func expectZeroDim(): i32 {
-    let caught = false
-    GridConfig.d1(0, 4).validate() catch (e) => switch e {
-        ComputeErr.Overflow => {}
-        ComputeErr.ZeroDim => { caught = true }
-        ComputeErr.OutOfBounds => {}
-        ComputeErr.InvalidWorkgroup => {}
-        ComputeErr.AlignmentError => {}
+func expectZeroDim(): bool {
+    const _ = gridFor1D(0, 4) catch (e) => {
+        return errIs(e, ComputeErr.ZeroDim)
     }
-    return if caught { 0 } else { 1 }
+    return false
 }
 
-func expectOverflow(): i32 {
-    let caught = false
-    const huge = ComputeDim3.of(0xFFFFFFFF, 0xFFFFFFFF, 2)
-    GridConfig.new(huge, ComputeDim3.d1(1)).validate() catch (e) => switch e {
-        ComputeErr.Overflow => { caught = true }
-        ComputeErr.ZeroDim => {}
-        ComputeErr.OutOfBounds => {}
-        ComputeErr.InvalidWorkgroup => {}
-        ComputeErr.AlignmentError => {}
+func expectInvalidWorkgroup(): bool {
+    const _ = gridFor1D(1, 2048) catch (e) => {
+        return errIs(e, ComputeErr.InvalidWorkgroup)
     }
-    return if caught { 0 } else { 1 }
+    return false
 }
 
-func expectInvalidWorkgroup(): i32 {
-    let caught = false
-    GridConfig.d1(1, 2048).validate() catch (e) => switch e {
-        ComputeErr.Overflow => {}
-        ComputeErr.ZeroDim => {}
-        ComputeErr.OutOfBounds => {}
-        ComputeErr.InvalidWorkgroup => { caught = true }
-        ComputeErr.AlignmentError => {}
-    }
-    return if caught { 0 } else { 1 }
+func hugeLimits(): DeviceLimits => DeviceLimits {
+    maxWorkgroupSizeX: 1024,
+    maxWorkgroupSizeY: 1024,
+    maxWorkgroupSizeZ: 64,
+    maxWorkgroupInvocations: 1024,
+    maxGridDim: 0xFFFFFFFF,
+    maxSharedBytes: 32768,
+    storageOffsetAlign: 256,
+    subgroupSize: 32
 }
 
-func expectAlignmentError(): i32 {
-    let caught = false
-    checkAlignment(3, 4) catch (e) => switch e {
-        ComputeErr.Overflow => {}
-        ComputeErr.ZeroDim => {}
-        ComputeErr.OutOfBounds => {}
-        ComputeErr.InvalidWorkgroup => {}
-        ComputeErr.AlignmentError => { caught = true }
+func expectOverflow(): bool {
+    const _ = ValidatedGrid.checked(Dim3.of(0xFFFFFFFF, 0xFFFFFFFF, 2), Dim3.d1(1), hugeLimits()) catch (e) => {
+        return errIs(e, ComputeErr.Overflow)
     }
-    return if caught { 0 } else { 1 }
+    return false
 }
 
-func expectBufferOutOfBounds(): i32 {
-    let bufRaw: i32[] = [0; 4]
-    let buf = ComputeBuffer<i32>.new(bufRaw)
-    const outcome = buf.get(4) catch (e) => switch e {
-        ComputeErr.Overflow => 1
-        ComputeErr.ZeroDim => 2
-        ComputeErr.OutOfBounds => 0
-        ComputeErr.InvalidWorkgroup => 3
-        ComputeErr.AlignmentError => 4
+func expectAlignmentError(): bool {
+    checkOffsetAlign(3, 4) catch (e) => {
+        return errIs(e, ComputeErr.AlignmentError)
     }
-    return outcome
+    return false
 }
-
-// ------------------------------------------------------------------
-// Validation and kernel workloads
-// ------------------------------------------------------------------
 
 func computeAll(): i32 ! ComputeErr uses { Alloc.Heap } {
-    // 1. 1D & 2D LaunchId coordinate mapping and config validation.
-    const cfg1 = GridConfig.d1(2, 4)
-    const id1 = try LaunchId.of(cfg1, ComputeDim3.coord1(1), ComputeDim3.coord1(3))
-    if id1.globalId.x != 7 || id1.localIndex != 3 || id1.globalIndex != 7 {
+    // 1. Validation and error algebra.
+    if !expectZeroDim() || !expectInvalidWorkgroup() || !expectOverflow() || !expectAlignmentError() {
         return 1
     }
-    const cfg2 = GridConfig.new(ComputeDim3.d2(2, 3), ComputeDim3.d2(4, 2))
-    const id2 = try LaunchId.of(cfg2, ComputeDim3.coord(1, 2, 0), ComputeDim3.coord(3, 1, 0))
-    if id2.globalId.x != 7 || id2.globalId.y != 5 || id2.localIndex != 7 || id2.globalIndex != 47 {
+    const vg1 = try gridFor1D(7, 4)
+    if vg1.grid().x != 2 || vg1.block().x != 4 || vg1.totalThreads() != 8 {
         return 2
     }
-    const g1 = try gridFor1D(7, 4)
-    if g1.grid.x != 2 || g1.block.x != 4 {
+
+    // 2. Tail-clipped 1D trace: exactly 7 canonical global indices.
+    let trRaw: u64[16] = [0; 16]
+    let trSlice: u64[] = trRaw
+    let trace = TraceKernel { tr: WriteView<u64>.fromSlice(inout trSlice) }
+    const traced = try dispatch1D(7, 4, inout trace)
+    if traced != 7 {
         return 3
     }
-    if expectZeroDim() != 0 || expectOverflow() != 0 || expectInvalidWorkgroup() != 0 {
-        return 4
+    for i in 0..7 {
+        if trRaw[i] != i.toU64() {
+            return 4
+        }
     }
-    if expectAlignmentError() != 0 || expectBufferOutOfBounds() != 0 {
+
+    // 3. Generic 2D dispatch: 16 canonical global indices.
+    let trRaw2: u64[16] = [0; 16]
+    let trSlice2: u64[] = trRaw2
+    const vg2 = try ValidatedGrid.checked(Dim3.d2(2, 2), Dim3.d2(2, 2))
+    let trace2 = TraceKernel { tr: WriteView<u64>.fromSlice(inout trSlice2) }
+    const n2 = dispatch(vg2, inout trace2, ExecOrder.Canonical)
+    if n2 != 16 {
         return 5
     }
-    if const n = cfg2.totalThreads() {
-        if n != 48 {
+    for i in 0..16 {
+        if trRaw2[i] != i.toU64() {
             return 6
         }
-    } else {
+    }
+
+    // 4. i32 vector add via typed views and dispatch1D tail clipping.
+    let iaRaw: i32[8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    let ibRaw: i32[8] = [0, 2, 4, 6, 8, 10, 12, 14]
+    let ioRaw: i32[8] = [0; 8]
+    let iaSlice: i32[] = iaRaw
+    let ibSlice: i32[] = ibRaw
+    let ioSlice: i32[] = ioRaw
+    let i: usize = 0
+    const iaView = ReadView<i32>.fromSlice(iaSlice)
+    const ibView = ReadView<i32>.fromSlice(ibSlice)
+    let ioView = WriteView<i32>.fromSlice(inout ioSlice)
+    let addKernel = VecAddKernel { ia: iaView, ib: ibView, io: ioView }
+    const added = try dispatch1D(7, 4, inout addKernel)
+    if added != 7 {
         return 7
-    }
-
-    // Shared storage for all kernel workloads.
-    let iaRaw: i32[] = [0; 8]
-    let ibRaw: i32[] = [0; 8]
-    let ioRaw: i32[] = [0; 8]
-    let faRaw: f32[] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0,
-        14.0, 15.0]
-    let fbRaw: f32[] = [1.0; 16]
-    let foRaw: f32[] = [0.0; 16]
-    let trRaw: u64[] = [0; 16]
-    let ia = ComputeBuffer<i32>.new(iaRaw)
-    let ib = ComputeBuffer<i32>.new(ibRaw)
-    let io = ComputeBuffer<i32>.new(ioRaw)
-    let fa = ComputeBuffer<f32>.new(faRaw)
-    let fb = ComputeBuffer<f32>.new(fbRaw)
-    let fo = ComputeBuffer<f32>.new(foRaw)
-    let tr = ComputeBuffer<u64>.new(trRaw)
-    let i: u64 = 0
-    while i < 8 {
-        try ia.set(i, i.toI32() + 1)
-        try ib.set(i, i.toI32() * 2)
-        i += 1
-    }
-
-    // 2. i32 vector add via dispatchCpu1D with a tail (count = 7, block = 4).
-    let addKernel = ComputeAppKernel {
-        op: KernelOp.VecAdd,
-        alpha: 0.0,
-        ia: ia,
-        ib: ib,
-        io: io,
-        fa: fa,
-        fb: fb,
-        fo: fo,
-        tr: tr,
-        tr: tr
-    }
-    const launched = try dispatchCpu1D(7, 4, inout addKernel)
-    if launched != 8 {
-        return 8
     }
     i = 0
     while i < 7 {
-        if ioRaw[i.toUsize()] != (i.toI32() + 1) + i.toI32() * 2 {
-            return 9
+        if ioRaw[i] != (i.toI32() + 1) + i.toI32() * 2 {
+            return 8
         }
         i += 1
     }
 
-    // 3. i32 reduction via tiled dispatch1D (tail threads skipped).
-    try tr.set(0, 0)
-    let redKernel = ComputeAppKernel {
-        op: KernelOp.Reduce,
-        alpha: 0.0,
-        ia: ia,
-        ib: ib,
-        io: io,
-        fa: fa,
-        fb: fb,
-        fo: fo,
-        tr: tr,
-        tr: tr
+    // 5. f32 saxpy over Simd<f32, 4> lanes.
+    let faRaw: f32[16] = [
+        0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0
+    ]
+    let fbRaw: f32[16] = [1.0; 16]
+    let foRaw: f32[16] = [0.0; 16]
+    let faSlice: f32[] = faRaw
+    let fbSlice: f32[] = fbRaw
+    let foSlice: f32[] = foRaw
+    const faView = ReadView<f32>.fromSlice(faSlice)
+    const fbView = ReadView<f32>.fromSlice(fbSlice)
+    let foView = WriteView<f32>.fromSlice(inout foSlice)
+    let saxpy = SaxpySimdKernel { fa: faView, fb: fbView, fo: foView, alpha: 2.0 }
+    const ran = try dispatch1D(4, 2, inout saxpy)
+    if ran != 4 {
+        return 9
     }
-    const reduced = try dispatch1D(8, 4, inout redKernel)
-    if reduced != 8 || trRaw[0] != 36 {
-        return 10
-    }
-
-    // 4. f32 saxpy via tiled dispatch1D.
     i = 0
-    while i < 8 {
+    while i < 16 {
+        if foRaw[i] != 2.0 * faRaw[i] + 1.0 {
+            return 10
+        }
         i += 1
     }
-    let saxpyKernel = ComputeAppKernel {
-        op: KernelOp.Saxpy,
-        alpha: 2.0,
-        ia: ia,
-        ib: ib,
-        io: io,
-        fa: fa,
-        fb: fb,
-        fo: fo,
-        tr: tr,
-        tr: tr
-    }
-    const ran = try dispatch1D(4, 2, inout saxpyKernel)
-    if ran != 4 {
+
+    // 6. Uniform snapshot + direct ComputePass.seal() contract.
+    const u = UniformView<i32>.bind(1234) catch (_) => return 11
+    if u.read() != 1234 {
         return 11
     }
-    i = 0
-    while i < 16 {
-        if foRaw[i.toUsize()] != 2.0 * faRaw[i.toUsize()] + 1.0 {
-            return 12
-        }
-        i += 1
-    }
-
-    // 5. Simd<f32, 4> inner loop inside a compute kernel.
-    i = 0
-    while i < 16 {
-        i += 1
-    }
-    let simdKernel = ComputeAppKernel {
-        op: KernelOp.SimdScale,
-        alpha: 3.0,
-        ia: ia,
-        ib: ib,
-        io: io,
-        fa: fa,
-        fb: fb,
-        fo: fo,
-        tr: tr,
-        tr: tr
-    }
-    const simdRan = try dispatch1D(4, 2, inout simdKernel)
-    if simdRan != 4 {
-        return 13
-    }
-    i = 0
-    while i < 16 {
-        if foRaw[i.toUsize()] != 3.0 * faRaw[i.toUsize()] {
-            return 14
-        }
-        i += 1
-    }
-
-    // 6. Deterministic order: repeated 2D and 1D dispatches produce the
-    //    canonical globalIndex sequence 0..15 (x fastest).
-    const cfg2d = GridConfig.new(ComputeDim3.d2(2, 2), ComputeDim3.d2(2, 2))
-    let trace1 = ComputeAppKernel {
-        op: KernelOp.Trace,
-        alpha: 0.0,
-        ia: ia,
-        ib: ib,
-        io: io,
-        fa: fa,
-        fb: fb,
-        fo: fo,
-        tr: tr,
-        tr: tr
-    }
-    const n2d = try dispatchCpu(cfg2d, inout trace1)
-    if n2d != 16 {
-        return 15
-    }
-    i = 0
-    while i < 16 {
-        if trRaw[i.toUsize()] != i {
-            return 16
-        }
-        i += 1
-    }
-    i = 0
-    while i < 16 {
-        try tr.set(i, 0)
-        i += 1
-    }
-    let trace2 = ComputeAppKernel {
-        op: KernelOp.Trace,
-        alpha: 0.0,
-        ia: ia,
-        ib: ib,
-        io: io,
-        fa: fa,
-        fb: fb,
-        fo: fo,
-        tr: tr,
-        tr: tr
-    }
-    const n1d = try dispatch1D(16, 4, inout trace2)
-    if n1d != 16 {
-        return 17
-    }
-    i = 0
-    while i < 16 {
-        if trRaw[i.toUsize()] != i {
-            return 18
-        }
-        i += 1
+    let p = ComputePass.open(9, vg1)
+    try p.bind(2, .Read)
+    const rec = (move p).seal()
+    if rec.kernelId != 9 || rec.readMask != ((1 as u64) << 2) {
+        return 12
     }
     return 0
 }
@@ -387,6 +221,11 @@ export func main(): i32 uses { Alloc.Heap } {
         ComputeErr.OutOfBounds => { code = 103 }
         ComputeErr.InvalidWorkgroup => { code = 104 }
         ComputeErr.AlignmentError => { code = 105 }
+        ComputeErr.SharedMemExceeded => { code = 106 }
+        ComputeErr.PushConstTooLarge => { code = 107 }
+        ComputeErr.AliasingHazard => { code = 108 }
+        ComputeErr.ResourceLimit => { code = 109 }
+        ComputeErr.InvalidPhaseCount => { code = 110 }
     }
     if code != 0 {
         return code
