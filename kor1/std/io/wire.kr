@@ -1,0 +1,206 @@
+module std.io.wire
+
+import core.intrinsics.mem { memChr }
+import std.io.core { IReader, IWriter, IoErr, IoPureRealm, readExact, writeAll }
+import std.io.pipe { PipeReadLease }
+
+export enum ByteOrder: u8 {
+    LittleEndian = 0,
+    BigEndian    = 1
+}
+
+// =============================================================================
+// 1. Zero-Heap Endian Integer Read / Write
+// =============================================================================
+
+export func writeU16<W: IWriter.{write}>(inout w: W, v: u16, order: ByteOrder): void ! IoErr uses w.write {
+    let b: u8[2] = [0; 2]
+    if order == ByteOrder.BigEndian {
+        b[0] = (v >> 8.toU16()).toU8()
+        b[1] = (v & 0xFF).toU8()
+    } else {
+        b[0] = (v & 0xFF).toU8()
+        b[1] = (v >> 8.toU16()).toU8()
+    }
+    try writeAll(inout w, b[0..2])
+}
+
+export func readU16<R: IReader.{read}>(inout r: R, order: ByteOrder): u16 ! IoErr uses r.read {
+    let b: u8[2] = [0; 2]
+    let view = b[0..2]
+    try readExact(inout r, inout view)
+    return if order == ByteOrder.BigEndian {
+        (b[0].toU16() << 8.toU16()) | b[1].toU16()
+    } else {
+        b[0].toU16() | (b[1].toU16() << 8.toU16())
+    }
+}
+
+export func writeU32<W: IWriter.{write}>(inout w: W, v: u32, order: ByteOrder): void ! IoErr uses w.write {
+    let b: u8[4] = [0; 4]
+    if order == ByteOrder.BigEndian {
+        b[0] = (v >> 24.toU32()).toU8()
+        b[1] = (v >> 16.toU32()).toU8()
+        b[2] = (v >> 8.toU32()).toU8()
+        b[3] = v.toU8()
+    } else {
+        b[0] = v.toU8()
+        b[1] = (v >> 8.toU32()).toU8()
+        b[2] = (v >> 16.toU32()).toU8()
+        b[3] = (v >> 24.toU32()).toU8()
+    }
+    try writeAll(inout w, b[0..4])
+}
+
+export func readU32<R: IReader.{read}>(inout r: R, order: ByteOrder): u32 ! IoErr uses r.read {
+    let b: u8[4] = [0; 4]
+    let view = b[0..4]
+    try readExact(inout r, inout view)
+    return if order == ByteOrder.BigEndian {
+        (b[0].toU32() << 24.toU32()) | (b[1].toU32() << 16.toU32()) | (b[2].toU32() << 8.toU32()) | b[3].toU32()
+    } else {
+        b[0].toU32() | (b[1].toU32() << 8.toU32()) | (b[2].toU32() << 16.toU32()) | (b[3].toU32() << 24.toU32())
+    }
+}
+
+export func writeU64<W: IWriter.{write}>(inout w: W, v: u64, order: ByteOrder): void ! IoErr uses w.write {
+    let b: u8[8] = [0; 8]
+    if order == ByteOrder.BigEndian {
+        for i in 0..8 {
+            b[i] = (v >> ((7 - i).toU64() * 8)).toU8()
+        }
+    } else {
+        for i in 0..8 {
+            b[i] = (v >> (i.toU64() * 8)).toU8()
+        }
+    }
+    try writeAll(inout w, b[0..8])
+}
+
+export func readU64<R: IReader.{read}>(inout r: R, order: ByteOrder): u64 ! IoErr uses r.read {
+    let b: u8[8] = [0; 8]
+    let view = b[0..8]
+    try readExact(inout r, inout view)
+    let acc: u64 = 0
+    if order == ByteOrder.BigEndian {
+        for i in 0..8 {
+            acc = (acc << 8.toU64()) | b[i].toU64()
+        }
+    } else {
+        for i in 0..8 {
+            acc = acc | (b[i].toU64() << (i.toU64() * 8))
+        }
+    }
+    return acc
+}
+
+// =============================================================================
+// 2. LEB128 Unsigned + ZigZag Signed Varint (max 10 bytes, overflow checked)
+// =============================================================================
+
+@inline(.always)
+realm IoPureRealm
+export pure func zigzagEncodeI64(v: i64): u64 =>
+    ((v << 1.toI64()) ^ (v >> 63.toI64())).toU64()
+
+@inline(.always)
+realm IoPureRealm
+export pure func zigzagDecodeI64(u: u64): i64 =>
+    ((u >> 1.toU64()) ^ ((0 as u64) -% (u & 1))).toI64()
+
+export func writeVarintU64<W: IWriter.{write}>(inout w: W, v0: u64): usize ! IoErr uses w.write {
+    let buf: u8[10] = [0; 10]
+    let v = v0
+    let n: usize = 0
+    while v >= 0x80 {
+        buf[n] = (v & 0x7F).toU8() | 0x80
+        v = v >> 7.toU64()
+        n += 1
+    }
+    buf[n] = v.toU8()
+    n += 1
+    try writeAll(inout w, buf[0..n])
+    return n
+}
+
+export func readVarintU64<R: IReader.{read}>(inout r: R): u64 ! IoErr uses r.read {
+    let acc: u64 = 0
+    let shift: u64 = 0
+    let one: u8[1] = [0]
+    for step in 0..10 {
+        let view = one[0..1]
+        try readExact(inout r, inout view)
+        const b = one[0]
+        if step == 9 && b > 1 { throw IoErr.InvalidInput }
+        acc = acc | ((b & 0x7F).toU64() << shift)
+        if (b & 0x80) == 0 { return acc }
+        shift += 7
+    }
+    throw IoErr.InvalidInput
+}
+
+// =============================================================================
+// 3. `BytePipe` Zero-Copy Frame Probers (`consumed` / `examined` Aware)
+// =============================================================================
+
+export enum FrameStatus: u8 {
+    Complete = 0,
+    NeedMore = 1,
+    EofClean = 2
+}
+
+export struct FrameProbe {
+    export status: FrameStatus
+    export payloadOffset: usize
+    export payloadLen: usize
+    export totalFrameBytes: usize
+    export examinedBytes: usize
+}
+
+realm IoPureRealm
+export pure func probeLengthPrefixedU32(in lease: PipeReadLease, maxFrameBytes: usize): FrameProbe ! IoErr {
+    const avail = lease.totalReadable()
+    if avail == 0 && lease.isWriterClosed() {
+        return FrameProbe { status: FrameStatus.EofClean, payloadOffset: 0, payloadLen: 0, totalFrameBytes: 0, examinedBytes: 0 }
+    }
+    if avail < 4 {
+        if lease.isWriterClosed() { throw IoErr.UnexpectedEof }
+        return FrameProbe { status: FrameStatus.NeedMore, payloadOffset: 0, payloadLen: 0, totalFrameBytes: 0, examinedBytes: avail }
+    }
+    let hdr: u8[4] = [0; 4]
+    let hv = hdr[0..4]
+    const _ = lease.copyRangeTo(0, inout hv)
+    const bodyLen = ((hdr[0].toU32() << 24.toU32()) | (hdr[1].toU32() << 16.toU32()) | (hdr[2].toU32() << 8.toU32()) | hdr[3].toU32()).toUsize()
+    if maxFrameBytes > 0 && bodyLen > maxFrameBytes { throw IoErr.LimitExceeded }
+
+    const total = 4 + bodyLen
+    if avail < total {
+        if lease.isWriterClosed() { throw IoErr.UnexpectedEof }
+        return FrameProbe { status: FrameStatus.NeedMore, payloadOffset: 4, payloadLen: bodyLen, totalFrameBytes: total, examinedBytes: avail }
+    }
+    return FrameProbe { status: FrameStatus.Complete, payloadOffset: 4, payloadLen: bodyLen, totalFrameBytes: total, examinedBytes: total }
+}
+
+realm IoPureRealm
+export pure func probeDelimited(in lease: PipeReadLease, delim: u8, maxLineBytes: usize): FrameProbe ! IoErr {
+    const avail = lease.totalReadable()
+    if avail == 0 && lease.isWriterClosed() {
+        return FrameProbe { status: FrameStatus.EofClean, payloadOffset: 0, payloadLen: 0, totalFrameBytes: 0, examinedBytes: 0 }
+    }
+    const s0 = lease.first()
+    if const hit0 = raw { memChr(s0.ptr, delim, s0.len) } {
+        if maxLineBytes > 0 && hit0 > maxLineBytes { throw IoErr.LimitExceeded }
+        return FrameProbe { status: FrameStatus.Complete, payloadOffset: 0, payloadLen: hit0, totalFrameBytes: hit0 + 1, examinedBytes: hit0 + 1 }
+    }
+    const s1 = lease.second()
+    if s1.len > 0 {
+        if const hit1 = raw { memChr(s1.ptr, delim, s1.len) } {
+            const payloadLen = s0.len + hit1
+            if maxLineBytes > 0 && payloadLen > maxLineBytes { throw IoErr.LimitExceeded }
+            return FrameProbe { status: FrameStatus.Complete, payloadOffset: 0, payloadLen: payloadLen, totalFrameBytes: payloadLen + 1, examinedBytes: payloadLen + 1 }
+        }
+    }
+    if maxLineBytes > 0 && avail > maxLineBytes { throw IoErr.LimitExceeded }
+    if lease.isWriterClosed() { throw IoErr.UnexpectedEof }
+    return FrameProbe { status: FrameStatus.NeedMore, payloadOffset: 0, payloadLen: 0, totalFrameBytes: 0, examinedBytes: avail }
+}
