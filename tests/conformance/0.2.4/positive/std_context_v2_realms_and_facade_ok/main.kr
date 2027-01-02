@@ -1,0 +1,89 @@
+// #expect_result(42)
+module conformance.std_context_v2_realms_and_facade_ok
+
+import std.alloc.core { HeapAlloc }
+import std.context {
+    CONTEXT_CH_ALLOC,
+    CONTEXT_CH_DIAG,
+    CONTEXT_CH_FS,
+    CONTEXT_CH_SPAWN,
+    Deadline as FacadeDeadline,
+    DiagCapture,
+    TraceSpan as FacadeTraceSpan,
+    ctxDepth,
+    currentAlloc,
+    currentDiag,
+    currentFs,
+    currentHandler,
+    currentSpawn,
+    deadlineAt,
+    traceSpanRoot
+}
+import std.context.core {
+    CancelScope,
+    CancelToken,
+    ContextHotRealm,
+    ContextPureRealm,
+    Deadline
+}
+
+realm ContextPureRealm
+func pureRealmPart(): i32 {
+    const d = Deadline.at(42)
+    if d.atNs != 42 { return 1 }
+    if !d.hasLimit() { return 2 }
+    if d.remainingNs(40) != 2 { return 3 }
+    return 2
+}
+
+realm ContextHotRealm
+func hotRealmPart(tok: CancelToken<HeapAlloc>): i32 uses { Atomic } {
+    if tok.isCancelled() { return -1 }
+    let cancelled = false
+    tok.check() catch (e) => {
+        cancelled = true
+    }
+    if cancelled { return -2 }
+    const clone = tok.cloneToken()
+    if clone.isCancelled() { return -3 }
+    return 2
+}
+
+export func main(): i32 uses { Alloc.Heap, Alloc.Frame, Atomic, Reclaim.Local, Reclaim.Memory } {
+    if CONTEXT_CH_ALLOC != 1 || CONTEXT_CH_FS != 2 || CONTEXT_CH_DIAG != 3 || CONTEXT_CH_SPAWN != 4 {
+        return 1
+    }
+    if ctxDepth() != 0 { return 2 }
+    if currentAlloc() != 0 || currentFs() != 0 || currentDiag() != 0 || currentSpawn() != 0 { return 3 }
+    if currentHandler(CONTEXT_CH_DIAG) != 0 { return 4 }
+
+    const fd: FacadeDeadline = deadlineAt(7)
+    if fd.atNs != 7 { return 5 }
+    const ft: FacadeTraceSpan = traceSpanRoot(9)
+    if ft.traceId.isZero() || ft.spanId.isZero() { return 6 }
+
+    const p = pureRealmPart()
+    if p != 2 { return 7 }
+
+    let scope = CancelScope<HeapAlloc>.tryCreate() catch (e) => { return 10 }
+    const tok = scope.token()
+    const h = hotRealmPart(tok)
+    if h != 2 { return 11 }
+    (move scope).complete()
+    if tok.isCancelled() { return 12 }
+
+    // rt.context.diagEmit and the v2 header/record layout stay in sync.
+    let cap = DiagCapture.new()
+    with diag = cap {
+        diag.warn("gain", 1.5)
+        diag.warnOnce("gain", 2.5)
+    }
+    if cap.count() != 2 || cap.retained() != 2 || cap.dropped() != 0 { return 13 }
+    const r0 = cap.atChronological(0)
+    const r1 = cap.atChronological(1)
+    if r0.seq != 0 || r1.seq != 1 { return 14 }
+    if r0.tagHash == 0 || r1.tagHash == 0 { return 15 }
+    if r0.level != .Warn { return 16 }
+    if ctxDepth() != 0 { return 17 }
+    return 42
+}

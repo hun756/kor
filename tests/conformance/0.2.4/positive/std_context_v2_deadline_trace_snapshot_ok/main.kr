@@ -1,0 +1,86 @@
+// #expect_result(42)
+module conformance.std_context_v2_deadline_trace_snapshot_ok
+
+import std.alloc.core { HeapAlloc }
+import std.context.bag { EmptyBag }
+import std.context.core {
+    CancelScope,
+    ContextErr,
+    Deadline,
+    TraceSpan
+}
+import std.context.scope { ExecContext, SpanGuard }
+import std.context.tls { ContextSnapshot }
+
+// Monotonic deadline tightening, deterministic W3C trace IDs, exact 64-byte
+// ContextSnapshot layout, ExecContext snapshot roundtrip, and linear span guard.
+export func main(): i32 uses { Alloc.Heap, Alloc.Frame, Atomic, Reclaim.Local, Reclaim.Memory } {
+    if sizeOf<ContextSnapshot>() != 64 { return 1 }
+
+    const t0 = TraceSpan.root(4242)
+    const t1 = TraceSpan.root(4242)
+    if !(t0 == t1) { return 2 }
+    if t0.traceId.isZero() || t0.spanId.isZero() { return 3 }
+    const tc0 = t0.child(77)
+    const tc1 = t1.child(77)
+    if !(tc0 == tc1) { return 4 }
+    if tc0.traceId.hi != t0.traceId.hi || tc0.traceId.lo != t0.traceId.lo { return 5 }
+    if tc0.spanId.bits == t0.spanId.bits { return 6 }
+
+    let seedScope = CancelScope<HeapAlloc>.tryCreate() catch (e) => { return 10 }
+    const seedTok = seedScope.token()
+    (move seedScope).complete()
+
+    let parentCtx = ExecContext<EmptyBag, HeapAlloc>.rootWithToken(
+        EmptyBag {},
+        seedTok.cloneToken(),
+        Deadline.at(500),
+        1234
+    )
+    if parentCtx.deadline().atNs != 500 { return 11 }
+    if parentCtx.remainingNs(499) != 1 { return 12 }
+    if parentCtx.remainingNs(500) != 0 { return 13 }
+
+    let childCtx = parentCtx.deriveChild(Deadline.at(999999), 99) catch (e) => { return 14 }
+    if childCtx.deadline().atNs != 500 { return 15 }
+    if childCtx.traceSpan().traceId.hi != parentCtx.traceSpan().traceId.hi { return 16 }
+    if childCtx.traceSpan().traceId.lo != parentCtx.traceSpan().traceId.lo { return 17 }
+    if childCtx.traceSpan().spanId.bits == parentCtx.traceSpan().spanId.bits { return 18 }
+
+    let expired = false
+    childCtx.check(500) catch (e) => {
+        if e == ContextErr.DeadlineExceeded {
+            expired = true
+        }
+    }
+    if !expired { return 19 }
+    let earlyErr = false
+    childCtx.check(499) catch (e) => {
+        earlyErr = true
+    }
+    if earlyErr { return 20 }
+
+    const sg = parentCtx.enterSpan(111)
+    if sg.startNs() != 111 { return 21 }
+    if sg.span().traceId.hi != parentCtx.traceSpan().traceId.hi { return 22 }
+    (move sg).finishOk()
+
+    const snap = childCtx.snapshot()
+    if snap.traceSpan.traceId.hi != childCtx.traceSpan().traceId.hi { return 23 }
+    if snap.traceSpan.traceId.lo != childCtx.traceSpan().traceId.lo { return 24 }
+    if snap.traceSpan.spanId.bits != childCtx.traceSpan().spanId.bits { return 25 }
+    if snap.deadline.atNs != 500 { return 26 }
+
+    let round = ExecContext<EmptyBag, HeapAlloc>.fromSnapshot(snap, EmptyBag {})
+    if round.traceSpan().traceId.hi != snap.traceSpan.traceId.hi { return 27 }
+    if round.traceSpan().traceId.lo != snap.traceSpan.traceId.lo { return 28 }
+    if round.traceSpan().spanId.bits != snap.traceSpan.spanId.bits { return 29 }
+    if round.deadline().atNs != 500 { return 30 }
+
+    // Sub-span finish guards cover the remaining linear transitions.
+    const sgErr = parentCtx.enterSpan(112)
+    (move sgErr).finishErr()
+    const sgSilent = parentCtx.enterSpan(113)
+    (move sgSilent).closeSilent()
+    return 42
+}

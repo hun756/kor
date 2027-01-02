@@ -1,0 +1,370 @@
+module std.context.tls
+
+import core.intrinsics.mem { memSet }
+import rt.context {
+    ctxCur,
+    ctxDepth as rtCtxDepth
+}
+import std.alloc.core {
+    AllocErr,
+    HeapAlloc,
+    IAllocator,
+    MemLayout,
+    SlabPlanner,
+    memLayoutOf,
+    trapAllocErr
+}
+import std.context.core {
+    ContextErr,
+    Deadline,
+    TraceId,
+    SpanId,
+    TraceSpan
+}
+
+// =============================================================================
+// 1. Handler Stack Surface (rt.context TLS compatibility channels)
+// =============================================================================
+
+export meta const CONTEXT_CH_ALLOC: u32 = 1
+export meta const CONTEXT_CH_FS: u32 = 2
+export meta const CONTEXT_CH_DIAG: u32 = 3
+export meta const CONTEXT_CH_SPAWN: u32 = 4
+
+export enum ContextChannel: u32 {
+    Alloc = 1,
+    Fs    = 2,
+    Diag  = 3,
+    Spawn = 4
+}
+
+export func channelId(ch: ContextChannel): u32 => switch ch {
+    case.Alloc => CONTEXT_CH_ALLOC
+    case.Fs    => CONTEXT_CH_FS
+    case.Diag  => CONTEXT_CH_DIAG
+    case.Spawn => CONTEXT_CH_SPAWN
+}
+
+@layout(.c)
+export struct HandlerToken {
+    export channel: u32
+    export depth: u32
+    export handle: u64
+
+    export static pure func empty(): HandlerToken =>
+        HandlerToken { channel: 0, depth: 0, handle: 0 }
+
+    export pure in func isSet(): bool => this.handle != 0
+}
+
+export func ctxDepth(): u32 => rtCtxDepth()
+
+export func currentHandler(channel: u32): u64 => ctxCur(channel)
+
+export func currentHandlerToken(ch: ContextChannel): HandlerToken =>
+    HandlerToken {
+        channel: channelId(ch),
+        depth: rtCtxDepth(),
+        handle: ctxCur(channelId(ch))
+    }
+
+export func currentAlloc(): u64 => ctxCur(CONTEXT_CH_ALLOC)
+
+export func currentFs(): u64 => ctxCur(CONTEXT_CH_FS)
+
+export func currentDiag(): u64 => ctxCur(CONTEXT_CH_DIAG)
+
+export func currentSpawn(): u64 => ctxCur(CONTEXT_CH_SPAWN)
+
+// =============================================================================
+// 2. 64-Byte Cache-Line ContextSnapshot
+// =============================================================================
+
+@layout(.c)
+export struct ContextSnapshot {
+    export traceSpan: TraceSpan
+    export deadline: Deadline
+    export capture: HandlerToken
+    export reserved0: u64
+    export reserved1: u64
+
+    export pure in func traceId(): TraceId => this.traceSpan.traceId
+
+    export pure in func spanId(): SpanId => this.traceSpan.spanId
+
+    export static pure func of(traceSpan: TraceSpan, deadline: Deadline): ContextSnapshot =>
+        ContextSnapshot {
+            traceSpan: traceSpan,
+            deadline: deadline,
+            capture: HandlerToken.empty(),
+            reserved0: 0,
+            reserved1: 0
+        }
+
+    export static func captured(traceSpan: TraceSpan, deadline: Deadline): ContextSnapshot =>
+        ContextSnapshot {
+            traceSpan: traceSpan,
+            deadline: deadline,
+            capture: HandlerToken {
+                channel: CONTEXT_CH_DIAG,
+                depth: rtCtxDepth(),
+                handle: ctxCur(CONTEXT_CH_DIAG)
+            },
+            reserved0: 0,
+            reserved1: 0
+        }
+}
+
+// =============================================================================
+// 3. DiagCapture Ring (header + chronological records)
+//    Layout is mirrored by rt.context.diagEmit:
+//      header @0 (64 B): magic, capacity, count, retained, dropped,
+//                        writeIdx, reserved0, reserved1
+//      records @64: DiagRecord[capacity], 32 B each
+// =============================================================================
+
+export meta const DIAG_HEADER_BYTES: usize = 64
+export meta const DIAG_RECORD_BYTES: usize = 32
+export meta const DIAG_HEADER_MAGIC: u64 = 0x4B4F525F44494147
+export meta const DIAG_DEFAULT_SLOTS: usize = 256
+export meta const DIAG_MAX_SLOTS: usize = 65536
+
+export enum DiagLevel: u8 {
+    Debug = 0,
+    Info  = 1,
+    Warn  = 2,
+    Error = 3
+}
+
+export pure func diagLevelBits(level: DiagLevel): u8 => switch level {
+    case.Debug => 0
+    case.Info  => 1
+    case.Warn  => 2
+    case.Error => 3
+}
+
+@layout(.c)
+export struct DiagHeader {
+    export magic: u64
+    export capacity: u64
+    export count: u64
+    export retained: u64
+    export dropped: u64
+    export writeIdx: u64
+    export reserved0: u64
+    export reserved1: u64
+}
+
+@layout(.c)
+export struct DiagRecord {
+    export seq: u64
+    export payload: u64
+    export tagHash: u64
+    export level: DiagLevel
+}
+
+export struct LayoutPlan {
+    export headerOffset: usize
+    export recordsOffset: usize
+    export recordStride: usize
+    export total: MemLayout
+
+    export static func diag(capacity: usize): LayoutPlan ! AllocErr {
+        let plan = SlabPlanner.new()
+        const headerOff = try plan.add(memLayoutOf<DiagHeader>())
+        const recordsOff = try plan.addBytes(
+            capacity,
+            sizeOf<DiagRecord>(),
+            alignOf<DiagRecord>()
+        )
+        const total = try plan.finish()
+        return LayoutPlan {
+            headerOffset: headerOff,
+            recordsOffset: recordsOff,
+            recordStride: sizeOf<DiagRecord>(),
+            total: total
+        }
+    }
+}
+
+pure func diagHashBytes(bytes: u8[]): u64 {
+    let h: u64 = 0xcbf29ce484222325
+    let i: usize = 0
+    while i < bytes.len {
+        h = (h ^ bytes[i].toU64()) *% 0x100000001b3
+        i += 1
+    }
+    return h
+}
+
+private func diagDeallocInout<A: IAllocator>(
+    inout a: A,
+    ptr: u8*,
+    layout: MemLayout
+) uses a.deallocate {
+    a.deallocate(ptr, layout)
+}
+
+private static mut HEAP_ZST: HeapAlloc = HeapAlloc {}
+
+@layout(.c)
+export class DiagCapture<A: IAllocator = HeapAlloc> {
+    // MUST stay the first word: rt.context.diagEmit reads it as the state
+    // pointer from the `with diag = cap` handler value.
+    private state: u8*
+    private allocAddr: usize
+    private capacityVal: usize
+    private recordsOffsetVal: usize
+    private layoutVal: MemLayout
+
+    export static func tryCreateWith(
+        inout alloc: A,
+        capacity: usize = DIAG_DEFAULT_SLOTS
+    ): DiagCapture<A> ! AllocErr uses alloc.allocate {
+        if capacity == 0 || capacity > DIAG_MAX_SLOTS {
+            throw AllocErr.InvalidLayout
+        }
+        const allocAddr = raw { ptrAddrOf(inout alloc) }.addr()
+        const lp = try LayoutPlan.diag(capacity)
+        const span = alloc.allocate(lp.total) catch (e) => throw e
+        const base: u8* = span.ptr
+        const recs: u8* = raw { base.wrappingAdd(lp.recordsOffset) }
+        raw {
+            memSet(recs, 0, capacity * DIAG_RECORD_BYTES)
+            const hdr = base.wrappingAdd(lp.headerOffset).cast<DiagHeader>()
+            hdr.writeInit(DiagHeader {
+                magic: DIAG_HEADER_MAGIC,
+                capacity: capacity.toU64(),
+                count: 0,
+                retained: 0,
+                dropped: 0,
+                writeIdx: 0,
+                reserved0: 0,
+                reserved1: 0
+            })
+        }
+        return DiagCapture<A> {
+            state: base,
+            allocAddr: allocAddr,
+            capacityVal: capacity,
+            recordsOffsetVal: lp.recordsOffset,
+            layoutVal: lp.total
+        }
+    }
+
+    export static func new(): DiagCapture<HeapAlloc> uses { Alloc.Heap } {
+        return DiagCapture<HeapAlloc>.tryCreateWith(
+            inout HEAP_ZST,
+            DIAG_DEFAULT_SLOTS
+        ) catch (e) => trapAllocErr(e)
+    }
+
+    export pure in func capacity(): usize => this.capacityVal
+
+    export func count(): u64 => raw {
+        this.state.cast<DiagHeader>().*.count
+    }
+
+    export func retained(): u64 => raw {
+        this.state.cast<DiagHeader>().*.retained
+    }
+
+    export func dropped(): u64 => raw {
+        this.state.cast<DiagHeader>().*.dropped
+    }
+
+    export func record(level: DiagLevel, tag: str, payload: u64) {
+        const tagHash = diagHashBytes(tag.bytes)
+        const hdr: DiagHeader* = raw { this.state.cast<DiagHeader>() }
+        const count = raw { hdr.*.count }
+        const cap = this.capacityVal.toU64()
+        const slot = (count % cap).toUsize()
+        const recs: DiagRecord* = raw { this.state.wrappingAdd(this.recordsOffsetVal).cast<DiagRecord>() }
+        raw {
+            recs.wrappingAdd(slot).* = DiagRecord {
+                seq: count,
+                payload: payload,
+                tagHash: tagHash,
+                level: level
+            }
+            const newCount = count + 1
+            const ret = if newCount < cap { newCount } else { cap }
+            hdr.*.count = newCount
+            hdr.*.retained = ret
+            hdr.*.dropped = newCount - ret
+            hdr.*.writeIdx = newCount % cap
+        }
+    }
+
+    export func slotRecord(idx: usize): DiagRecord ! ContextErr {
+        if idx >= this.capacityVal {
+            throw ContextErr.InvalidSlot
+        }
+        const recs: DiagRecord* = raw { this.state.wrappingAdd(this.recordsOffsetVal).cast<DiagRecord>() }
+        const rec = raw { recs.wrappingAdd(idx).* }
+        return rec
+    }
+
+    export func slot(idx: usize): u64 {
+        if idx >= this.capacityVal {
+            return 0
+        }
+        return raw {
+            const recs: DiagRecord* = this.state.wrappingAdd(this.recordsOffsetVal).cast<DiagRecord>()
+            recs.wrappingAdd(idx).*.payload
+        }
+    }
+
+    export func atChronological(idx: usize): DiagRecord {
+        const hdr: DiagHeader* = raw { this.state.cast<DiagHeader>() }
+        const ret = raw { hdr.*.retained }
+        if idx.toU64() >= ret {
+            return DiagRecord { seq: 0, payload: 0, tagHash: 0, level: .Debug }
+        }
+        const cap = this.capacityVal
+        const newestCount = raw { hdr.*.count }
+        const oldestSeq = newestCount - ret
+        const baseSlot = (oldestSeq % cap.toU64()).toUsize()
+        const slot = (baseSlot + idx) % cap
+        const recs: DiagRecord* = raw { this.state.wrappingAdd(this.recordsOffsetVal).cast<DiagRecord>() }
+        const rec = raw { recs.wrappingAdd(slot).* }
+        return rec
+    }
+
+    export func digest(): u64 {
+        const hdr: DiagHeader* = raw { this.state.cast<DiagHeader>() }
+        let h: u64 = 0xcbf29ce484222325
+        const ret = raw { hdr.*.retained }.toUsize()
+        let i: usize = 0
+        while i < ret {
+            const rec = this.atChronological(i)
+            h = (h ^ rec.payload) *% 0x100000001b3
+            h = (h ^ rec.tagHash) *% 0x100000001b3
+            h = (h ^ rec.seq) *% 0x100000001b3
+            h = (h ^ diagLevelBits(rec.level).toU64()) *% 0x100000001b3
+            i += 1
+        }
+        if h == 0 { return 1 }
+        return h
+    }
+
+    export func clear() {
+        const hdr: DiagHeader* = raw { this.state.cast<DiagHeader>() }
+        raw {
+            hdr.*.magic = DIAG_HEADER_MAGIC
+            hdr.*.capacity = this.capacityVal.toU64()
+            hdr.*.count = 0
+            hdr.*.retained = 0
+            hdr.*.dropped = 0
+            hdr.*.writeIdx = 0
+            memSet(this.state.wrappingAdd(this.recordsOffsetVal), 0, this.capacityVal * DIAG_RECORD_BYTES)
+        }
+    }
+
+    destroy {
+        if !raw { ptrIsNull(this.state) } {
+            const ap: A* = raw { ptrFromAddr<A>(this.allocAddr) }
+            diagDeallocInout<A>(inout raw { ap.* }, this.state, this.layoutVal)
+        }
+    }
+}

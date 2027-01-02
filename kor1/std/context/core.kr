@@ -1,0 +1,496 @@
+module std.context.core
+
+import core.atomic { Atomic, Ordering, atomicFence }
+import std.alloc.core {
+    AllocErr,
+    HeapAlloc,
+    IAllocator,
+    MemLayout,
+    SlabPlanner,
+    memLayoutOf
+}
+
+// =============================================================================
+// 1. Fail-Closed Context Realms
+// =============================================================================
+
+export realm ContextPureRealm = allow {}
+export realm ContextHotRealm  = allow { Atomic, Reclaim.Local }
+
+export meta const DEADLINE_NONE_NS: u64 = 0xFFFFFFFFFFFFFFFF
+export meta const MAX_CANCEL_CHILDREN: usize = 8
+
+// =============================================================================
+// 2. Cancellation Reasons & Context Errors
+// =============================================================================
+
+export enum CancelReason: u8 {
+    None             = 0,
+    UserCancelled    = 1,
+    DeadlineExceeded = 2,
+    ParentCancelled  = 3,
+    Shutdown         = 4,
+    Preempted        = 5,
+    QuotaExceeded    = 6
+}
+
+export enum ContextErr: u8 {
+    Cancelled        = 1,
+    DeadlineExceeded = 2,
+    ChildLimitFull   = 3,
+    InvalidSlot      = 4,
+    TypeMismatch     = 5,
+    BagFull          = 6
+}
+
+pure func cancelReasonBits(r: CancelReason): u8 => switch r {
+    case.None             => 0
+    case.UserCancelled    => 1
+    case.DeadlineExceeded => 2
+    case.ParentCancelled  => 3
+    case.Shutdown         => 4
+    case.Preempted        => 5
+    case.QuotaExceeded    => 6
+}
+
+pure func cancelReasonFromBits(b: u8): CancelReason => switch b {
+    1 => .UserCancelled
+    2 => .DeadlineExceeded
+    3 => .ParentCancelled
+    4 => .Shutdown
+    5 => .Preempted
+    6 => .QuotaExceeded
+    _ => .None
+}
+
+// =============================================================================
+// 3. Monotonic Deadline Value
+// =============================================================================
+
+@layout(.c)
+export struct Deadline {
+    export atNs: u64
+
+    realm ContextPureRealm
+    export static pure func none(): Deadline => Deadline { atNs: DEADLINE_NONE_NS }
+
+    realm ContextPureRealm
+    export static pure func at(ns: u64): Deadline => Deadline { atNs: ns }
+
+    realm ContextPureRealm
+    export static pure func after(nowNs: u64, durationNs: u64): Deadline {
+        if durationNs == 0 {
+            return Deadline { atNs: nowNs }
+        }
+        if nowNs > DEADLINE_NONE_NS - durationNs {
+            return Deadline { atNs: DEADLINE_NONE_NS - 1 }
+        }
+        return Deadline { atNs: nowNs + durationNs }
+    }
+
+    realm ContextPureRealm
+    export pure in func hasLimit(): bool => this.atNs != DEADLINE_NONE_NS
+
+    realm ContextPureRealm
+    export pure in func isExpired(nowNs: u64): bool =>
+        this.hasLimit() && nowNs >= this.atNs
+
+    realm ContextPureRealm
+    export pure in func remainingNs(nowNs: u64): u64 {
+        if !this.hasLimit() { return DEADLINE_NONE_NS }
+        if nowNs >= this.atNs { return 0 }
+        return this.atNs - nowNs
+    }
+
+    realm ContextPureRealm
+    export pure in func tighten(other: Deadline): Deadline {
+        if !other.hasLimit() { return this }
+        if !this.hasLimit() { return other }
+        if other.atNs < this.atNs { return other }
+        return this
+    }
+}
+
+export pure func (in a: Deadline) == (in b: Deadline): bool => a.atNs == b.atNs
+
+// =============================================================================
+// 4. Deterministic W3C Trace / Span IDs (SplitMix64, never zero)
+// =============================================================================
+
+export pure func mix64(x: u64): u64 {
+    let z = x +% 0x9E3779B97F4A7C15
+    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB
+    z = z ^ (z >> 31)
+    if z == 0 { return 1 }
+    return z
+}
+
+@layout(.c)
+export struct TraceId {
+    export hi: u64
+    export lo: u64
+
+    realm ContextPureRealm
+    export static pure func zero(): TraceId => TraceId { hi: 0, lo: 0 }
+
+    realm ContextPureRealm
+    export pure in func isZero(): bool => this.hi == 0 && this.lo == 0
+}
+
+export pure func (in a: TraceId) == (in b: TraceId): bool =>
+    a.hi == b.hi && a.lo == b.lo
+
+@layout(.c)
+export struct SpanId {
+    export bits: u64
+
+    realm ContextPureRealm
+    export static pure func zero(): SpanId => SpanId { bits: 0 }
+
+    realm ContextPureRealm
+    export pure in func isZero(): bool => this.bits == 0
+}
+
+export pure func (in a: SpanId) == (in b: SpanId): bool => a.bits == b.bits
+
+@layout(.c)
+export struct TraceSpan {
+    export traceId: TraceId
+    export spanId: SpanId
+
+    realm ContextPureRealm
+    export static pure func root(seed: u64): TraceSpan {
+        const hi = mix64(seed ^ 0x9E3779B97F4A7C15)
+        const lo = mix64(hi ^ 0xD1B54A32D192ED03)
+        const sb = mix64(lo ^ 0x94D049BB133111EB)
+        return TraceSpan {
+            traceId: TraceId { hi: hi, lo: lo },
+            spanId: SpanId { bits: sb }
+        }
+    }
+
+    realm ContextPureRealm
+    export pure in func child(seed: u64): TraceSpan {
+        return TraceSpan {
+            traceId: this.traceId,
+            spanId: SpanId { bits: mix64(this.spanId.bits ^ seed ^ 0xA0761D6478BD642F) }
+        }
+    }
+
+    realm ContextPureRealm
+    export pure in func isZero(): bool =>
+        this.traceId.isZero() && this.spanId.isZero()
+}
+
+export pure func (in a: TraceSpan) == (in b: TraceSpan): bool =>
+    a.traceId.hi == b.traceId.hi
+    && a.traceId.lo == b.traceId.lo
+    && a.spanId.bits == b.spanId.bits
+
+@reject("TraceSpan cannot be added; derive a child span with child(seed)")
+export pure func (in a: TraceSpan) + (in b: TraceSpan): TraceSpan
+
+// =============================================================================
+// 5. Wait-Free Hierarchical Cancellation Core
+//    state layout: [63..8: gen] [7..1: reason] [0: cancelled]
+//    One slab holds the root core plus MAX_CANCEL_CHILDREN fixed child slots;
+//    every child scope/token shares the root slab's reference count.
+// =============================================================================
+
+private meta const CANCEL_CANCELLED_BIT: u64 = 1
+private meta const CANCEL_REASON_SHIFT: u64 = 1
+private meta const CANCEL_REASON_MASK: u64 = 0x7F
+private meta const CANCEL_GEN_SHIFT: u64 = 8
+private meta const CANCEL_NODE_COUNT: usize = 8
+
+pure func packCancelState(gen: u64, reason: u8, cancelled: bool): u64 {
+    const bit: u64 = if cancelled { 1 } else { 0 }
+    return ((gen & 0x00FFFFFFFFFFFFFF) << CANCEL_GEN_SHIFT)
+        | ((reason.toU64() & CANCEL_REASON_MASK) << CANCEL_REASON_SHIFT)
+        | bit
+}
+
+// Core node shared by CancelScope and every CancelToken clone. The allocator
+// is held by address so MeteredAlloc/FixedBufAlloc see every allocation and
+// release on the same shared state; callers keep the allocator alive for the
+// lifetime of its scopes/tokens.
+@layout(.c)
+export class CancelCore<A: IAllocator = HeapAlloc> {
+    state: Atomic<u64>
+    refCount: Atomic<u64>
+    childCount: Atomic<u64>
+    children: usize[8]
+    nodeCount: Atomic<u64>
+    rootAddr: usize
+    nodeBase: usize
+    nodeStride: usize
+    slabLayout: MemLayout
+    allocAddr: usize
+
+    realm ContextHotRealm
+    export in func isCancelled(): bool uses { Atomic } {
+        const s = raw { this.state.load(Ordering.Acquire) }
+        return (s & CANCEL_CANCELLED_BIT) != 0
+    }
+
+    realm ContextHotRealm
+    export in func reason(): CancelReason uses { Atomic } {
+        const s = raw { this.state.load(Ordering.Acquire) }
+        if (s & CANCEL_CANCELLED_BIT) == 0 { return .None }
+        const rbits: u8 = ((s >> CANCEL_REASON_SHIFT) & CANCEL_REASON_MASK).toU8()
+        return cancelReasonFromBits(rbits)
+    }
+}
+
+private static mut HEAP_ZST: HeapAlloc = HeapAlloc {}
+
+private func deallocInout<A: IAllocator>(
+    inout a: A,
+    ptr: u8*,
+    layout: MemLayout
+) uses a.deallocate {
+    a.deallocate(ptr, layout)
+}
+
+private func deallocSpanAt<A: IAllocator>(
+    allocAddr: usize,
+    ptr: u8*,
+    layout: MemLayout
+) uses { Alloc.Heap, Alloc.Frame, Reclaim.Local, Reclaim.Memory } {
+    const ap: A* = raw { ptrFromAddr<A>(allocAddr) }
+    deallocInout<A>(inout raw { ap.* }, ptr, layout)
+}
+
+private func allocCoreWith<A: IAllocator>(
+    inout alloc: A
+): CancelCore<A>* ! AllocErr uses { Atomic, Alloc.Heap, Alloc.Frame, Reclaim.Local, Reclaim.Memory } {
+    const allocAddr = raw { ptrAddrOf(inout alloc) }.addr()
+    let plan = SlabPlanner.new()
+    const rootOff = try plan.add(memLayoutOf<CancelCore<A>>())
+    const childOff = try plan.addBytes(
+        CANCEL_NODE_COUNT,
+        sizeOf<CancelCore<A>>(),
+        alignOf<CancelCore<A>>()
+    )
+    const total = try plan.finish()
+    const span = alloc.allocate(total) catch (e) => throw e
+    const base: u8* = span.ptr
+    const cp: CancelCore<A>* = raw { base.cast<CancelCore<A>>() }
+    const rootAddr = base.addr()
+    const childBase = rootAddr + childOff
+    const stride = sizeOf<CancelCore<A>>()
+    raw {
+        cp.writeInit(CancelCore<A> {
+            state: Atomic<u64>.new(packCancelState(1, 0, false)),
+            refCount: Atomic<u64>.new(1),
+            childCount: Atomic<u64>.new(0),
+            children: [0; 8],
+            nodeCount: Atomic<u64>.new(0),
+            rootAddr: rootAddr,
+            nodeBase: childBase,
+            nodeStride: stride,
+            slabLayout: total,
+            allocAddr: allocAddr
+        })
+        let j: usize = 0
+        while j < CANCEL_NODE_COUNT {
+            const cptr: CancelCore<A>* = ptrFromAddr<CancelCore<A>>(childBase + j * stride)
+            cptr.writeInit(CancelCore<A> {
+                state: Atomic<u64>.new(packCancelState(1, 0, false)),
+                refCount: Atomic<u64>.new(0),
+                childCount: Atomic<u64>.new(0),
+                children: [0; 8],
+                nodeCount: Atomic<u64>.new(0),
+                rootAddr: rootAddr,
+                nodeBase: childBase,
+                nodeStride: stride,
+                slabLayout: MemLayout.empty(),
+                allocAddr: allocAddr
+            })
+            j += 1
+        }
+    }
+    return cp
+}
+
+private func releaseRootRef<A: IAllocator>(
+    root: CancelCore<A>*
+) uses { Atomic, Alloc.Heap, Alloc.Frame, Reclaim.Local, Reclaim.Memory } {
+    if raw { ptrIsNull(root) } { return }
+    const prev = raw { root.*.refCount.fetchSub(1, Ordering.AcqRel) }
+    if prev != 1 { return }
+    const lay = raw { root.*.slabLayout }
+    const allocAddr = raw { root.*.allocAddr }
+    const rawPtr: u8* = raw { root.cast<u8>() }
+    deallocSpanAt<A>(allocAddr, rawPtr, lay)
+}
+
+private func cancelCoreAt<A: IAllocator>(
+    core: CancelCore<A>*,
+    reason: CancelReason
+) uses { Atomic, Reclaim.Local } {
+    if raw { ptrIsNull(core) } { return }
+    const rbits = cancelReasonBits(reason)
+    let cur = raw { core.*.state.load(Ordering.Acquire) }
+    loop {
+        if (cur & CANCEL_CANCELLED_BIT) != 0 { return }
+        const gen = cur >> CANCEL_GEN_SHIFT
+        const desired = packCancelState(gen + 1, rbits, true)
+        const obs = raw {
+            core.*.state.compareExchangeWeak(cur, desired, Ordering.AcqRel)
+        }
+        if obs == cur { break }
+        cur = obs
+    }
+    atomicFence(Ordering.SeqCst)
+    let i: usize = 0
+    while i < 8 {
+        const addr = raw { core.*.children[i] }
+        if addr != 0 {
+            const child: CancelCore<A>* = raw { ptrFromAddr<CancelCore<A>>(addr) }
+            cancelCoreAt<A>(child, .ParentCancelled)
+        }
+        i += 1
+    }
+}
+
+private func attachChild<A: IAllocator>(
+    parent: CancelCore<A>*,
+    child: CancelCore<A>*
+) uses { Atomic, Reclaim.Local } {
+    const slot = raw { parent.*.childCount.fetchAdd(1, Ordering.AcqRel) }
+    if slot >= 8 {
+        const _ = raw { parent.*.childCount.fetchSub(1, Ordering.AcqRel) }
+        return
+    }
+    const slotIdx: usize = slot as usize
+    const childAddr: usize = raw { child.cast<u8>() }.addr()
+    raw {
+        parent.*.children[slotIdx] = childAddr
+    }
+    atomicFence(Ordering.SeqCst)
+    const ps = raw { parent.*.state.load(Ordering.Acquire) }
+    if (ps & CANCEL_CANCELLED_BIT) != 0 {
+        cancelCoreAt<A>(child, .ParentCancelled)
+    }
+}
+
+private func childSlotAvailable<A: IAllocator>(
+    parent: CancelCore<A>*
+): bool uses { Atomic } {
+    const reserved = raw { parent.*.childCount.load(Ordering.Acquire) }
+    return reserved < 8
+}
+
+// =============================================================================
+// 6. CancelToken (RAII ref-counted handle) & CancelScope (linear owner)
+// =============================================================================
+
+export class CancelToken<A: IAllocator = HeapAlloc> {
+    private node: CancelCore<A>*
+    private root: CancelCore<A>*
+
+    realm ContextPureRealm
+    export static pure func never(): CancelToken<A> =>
+        CancelToken<A> {
+            node: raw { ptrNull<CancelCore<A>>() },
+            root: raw { ptrNull<CancelCore<A>>() }
+        }
+
+    realm ContextHotRealm
+    export in func cloneToken(): CancelToken<A> uses { Atomic } {
+        if !raw { ptrIsNull(this.root) } {
+            const _ = raw { this.root.*.refCount.fetchAdd(1, Ordering.AcqRel) }
+        }
+        return CancelToken<A> { node: this.node, root: this.root }
+    }
+
+    realm ContextHotRealm
+    export in func isCancelled(): bool uses { Atomic } {
+        if raw { ptrIsNull(this.node) } { return false }
+        return raw { this.node.*.isCancelled() }
+    }
+
+    realm ContextHotRealm
+    export in func reason(): CancelReason uses { Atomic } {
+        if raw { ptrIsNull(this.node) } { return .None }
+        return raw { this.node.*.reason() }
+    }
+
+    realm ContextHotRealm
+    export in func check(): void ! ContextErr uses { Atomic } {
+        if this.isCancelled() {
+            throw ContextErr.Cancelled
+        }
+    }
+
+    export in func deriveChildScope(): CancelScope<A> ! ContextErr | AllocErr
+        uses { Atomic, Alloc.Heap, Alloc.Frame, Reclaim.Local, Reclaim.Memory } {
+        if raw { ptrIsNull(this.node) } {
+            throw ContextErr.InvalidSlot
+        }
+        if !childSlotAvailable<A>(this.node) {
+            throw ContextErr.ChildLimitFull
+        }
+        const idx = raw { this.root.*.nodeCount.fetchAdd(1, Ordering.AcqRel) }
+        if idx >= 8 {
+            const _ = raw { this.root.*.nodeCount.fetchSub(1, Ordering.AcqRel) }
+            throw ContextErr.ChildLimitFull
+        }
+        const childBase = raw { this.root.*.nodeBase }
+        const stride = raw { this.root.*.nodeStride }
+        const idxUsize: usize = idx as usize
+        const child: CancelCore<A>* = raw {
+            ptrFromAddr<CancelCore<A>>(childBase + idxUsize * stride)
+        }
+        const _ = raw { this.root.*.refCount.fetchAdd(1, Ordering.AcqRel) }
+        attachChild<A>(this.node, child)
+        return CancelScope<A> { node: child, root: this.root }
+    }
+
+    destroy {
+        if !raw { ptrIsNull(this.root) } {
+            releaseRootRef<A>(this.root)
+        }
+    }
+}
+
+export linear class CancelScope<A: IAllocator = HeapAlloc> {
+    private node: CancelCore<A>*
+    private root: CancelCore<A>*
+
+    export static func tryCreateWith(
+        inout alloc: A
+    ): CancelScope<A> ! AllocErr
+        uses { Atomic, Alloc.Heap, Alloc.Frame, Reclaim.Local, Reclaim.Memory } {
+        const core = allocCoreWith<A>(inout alloc) catch (e) => throw e
+        return CancelScope<A> { node: core, root: core }
+    }
+
+    export static func tryCreate(): CancelScope<HeapAlloc> ! AllocErr
+        uses { Atomic, Alloc.Heap, Alloc.Frame, Reclaim.Local, Reclaim.Memory } {
+        return try CancelScope<HeapAlloc>.tryCreateWith(inout HEAP_ZST)
+    }
+
+    export in func token(): CancelToken<A> uses { Atomic } {
+        const _ = raw { this.root.*.refCount.fetchAdd(1, Ordering.AcqRel) }
+        return CancelToken<A> { node: this.node, root: this.root }
+    }
+
+    export move func cancel(reason: CancelReason)
+        uses { Atomic, Alloc.Heap, Alloc.Frame, Reclaim.Local, Reclaim.Memory } {
+        const node = this.node
+        const root = this.root
+        cancelCoreAt<A>(node, reason)
+        releaseRootRef<A>(root)
+        consume(move this)
+    }
+
+    export move func complete()
+        uses { Atomic, Alloc.Heap, Alloc.Frame, Reclaim.Local, Reclaim.Memory } {
+        const root = this.root
+        releaseRootRef<A>(root)
+        consume(move this)
+    }
+}

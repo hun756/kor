@@ -1,0 +1,66 @@
+// #expect_result(42)
+module conformance.std_context_v2_cancel_hierarchy_ok
+
+import std.alloc.core { HeapAlloc }
+import std.alloc.hardening { MeteredAlloc }
+import std.context.core {
+    CancelReason,
+    CancelScope,
+    CancelToken,
+    ContextErr,
+    Deadline
+}
+
+// Hierarchical cancellation propagation, ref-counted token clones, Deadline
+// equality, and zero leaks with MeteredAlloc on a single shared slab.
+export func main(): i32 uses { Alloc.Heap, Alloc.Frame, Atomic, Reclaim.Local, Reclaim.Memory } {
+    if !(Deadline.at(500) == Deadline.at(500)) {
+        return 1
+    }
+    if Deadline.at(500) == Deadline.at(499) {
+        return 2
+    }
+
+    let met = MeteredAlloc<HeapAlloc>.wrap(HeapAlloc {}, .General, 4096)
+    {
+        let parent = CancelScope<MeteredAlloc<HeapAlloc>>.tryCreateWith(inout met) catch (e) => { return 10 }
+        const pTok = parent.token()
+        const pClone = pTok.cloneToken()
+        if pTok.isCancelled() || pClone.isCancelled() { return 11 }
+
+        let childA = pTok.deriveChildScope() catch (e) => { return 12 }
+        const cATok = childA.token()
+        let childB = pTok.deriveChildScope() catch (e) => { return 13 }
+        const cBTok = childB.token()
+        if cATok.isCancelled() || cBTok.isCancelled() { return 14 }
+
+        (move parent).cancel(.Shutdown)
+        if !pTok.isCancelled() || !pClone.isCancelled() { return 15 }
+        if !cATok.isCancelled() || !cBTok.isCancelled() { return 16 }
+        if pTok.reason() != .Shutdown { return 17 }
+        const ra = cATok.reason()
+        if ra != .ParentCancelled && ra != .Shutdown { return 18 }
+        const rb = cBTok.reason()
+        if rb != .ParentCancelled && rb != .Shutdown { return 19 }
+
+        let checkFailed = false
+        cATok.check() catch (e) => {
+            if e == ContextErr.Cancelled {
+                checkFailed = true
+            }
+        }
+        if !checkFailed { return 20 }
+
+        (move childA).complete()
+        (move childB).complete()
+    }
+    if met.metrics().hasLeaks() { return 21 }
+    if met.metrics().allocCount == 0 || met.metrics().freeCount != met.metrics().allocCount { return 22 }
+
+    // A default HeapAlloc scope also cancels cleanly without leftover refs.
+    let s = CancelScope<HeapAlloc>.tryCreate() catch (e) => { return 23 }
+    const t = s.token()
+    (move s).cancel(.UserCancelled)
+    if !t.isCancelled() || t.reason() != .UserCancelled { return 24 }
+    return 42
+}
