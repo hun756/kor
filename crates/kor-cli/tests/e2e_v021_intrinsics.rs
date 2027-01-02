@@ -113,7 +113,7 @@ fn node_available() -> bool {
 
 const WASM_MEMORY_SRC: &str = r#"module main
 
-import core.intrinsics { wasmMemoryGrow, wasmMemorySize }
+import core.intrinsics.wasm { memoryGrow as wasmMemoryGrow, memorySize as wasmMemorySize }
 
 export func main(): i32 {
     const before = wasmMemorySize()
@@ -133,7 +133,7 @@ export func main(): i32 {
 
 const TRAP_SRC: &str = r#"module main
 
-import core.intrinsics { trap }
+import core.intrinsics.cpu { trap }
 
 export func main(): i32 {
     raw {
