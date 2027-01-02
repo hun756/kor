@@ -1508,7 +1508,9 @@ fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
     // 194 after PR #105 added core.text, core.time, core.time.rate, core.time.civil (+4);
     // 200 after std.raw_table joined the std layer (+1).
     // 212 after std.compute (RFC-0009 compute kernel foundation) joined (+1).
-    assert_eq!(ws_tokens.get(2), Some(&"213"), "{ws_stdout}");
+    // 237 after subsequent std modules joined and std.compute split into
+    // std.compute.{types,buffer,kernel,graph} (+3 manifest entries).
+    assert_eq!(ws_tokens.get(2), Some(&"237"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(3), Some(&"17"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
 
