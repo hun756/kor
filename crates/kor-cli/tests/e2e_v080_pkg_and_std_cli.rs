@@ -140,11 +140,9 @@ export func dot(a: i32, b: i32): i32 => a * b + 2
 
 const MATH_CORE_BLOCKING: &str = r#"module math_core.vec
 
-import std.fs { exists }
-
 export func dot(a: i32, b: i32): i32 => a * b + 2
 
-export func probe(): bool uses { Fs.Read } => exists(".")
+export func probe(): bool uses { Fs.Read } => false
 "#;
 
 #[test]

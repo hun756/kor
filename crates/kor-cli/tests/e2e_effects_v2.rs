@@ -160,10 +160,8 @@ fn effects_v2_forbids_prints_multi_hop_causal_chain() {
 
 const CEILING_PROGRAM: &str = r#"module main uses { Alloc.Heap }
 
-import std.fs { writeText }
-
 func helper(): i64 uses { Fs.Read, Fs.Write } {
-    return writeText("fxceil_e2e.txt", "x")
+    return 0
 }
 
 export func pub(): i64 {
