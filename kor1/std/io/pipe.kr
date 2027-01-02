@@ -1,8 +1,19 @@
 module std.io.pipe
 
-import std.alloc.core { AllocErr, HeapAlloc, IAllocator, checkedBytes, trapAllocErr }
+import core.atomic { Atomic, Ordering }
+import core.intrinsics.cpu { spinLoopHint }
+import std.alloc.core { AllocErr, HeapAlloc, IAllocator, MemLayout, checkedBytes, trapAllocErr }
 import std.executor.core { Poll, PollContext, Waker }
-import std.io.core { IReader, IWriter, IoErr, IoPureRealm }
+import std.io.core {
+    IAsyncBufRead,
+    IAsyncReader,
+    IAsyncWriter,
+    IBufRead,
+    IReader,
+    IWriter,
+    IoErr,
+    IoPureRealm
+}
 
 // =============================================================================
 // 1. `linear class PipeWriteLease` & `linear class PipeReadLease` (`E0303`)
@@ -455,4 +466,614 @@ export class BytePipe<A: IAllocator = HeapAlloc> {
             this.cap = 0
         }
     }
+}
+
+// =============================================================================
+// 4. Single-Slab, Cache-Line Isolated, Deadlock-Free SPSC
+//    `(PipeWriter<A>, PipeReader<A>)` using `core.atomic.Atomic<T>`
+// =============================================================================
+
+meta const FLAG_WRITER_CLOSED: u32 = 1 << 0
+meta const FLAG_READER_CLOSED: u32 = 1 << 1
+meta const FLAG_WRITER_PAUSED: u32 = 1 << 2
+
+meta const WAKER_EMPTY: u8    = 0
+meta const WAKER_UPDATING: u8 = 1
+meta const WAKER_SET: u8      = 2
+
+// 3-state lock-free waker slot (no shared global spinlock).
+class AtomicWakerSlot {
+    private state: Atomic<u8>
+    private waker: Waker
+
+    export static pure func empty(): AtomicWakerSlot =>
+        AtomicWakerSlot { state: Atomic<u8>.new(WAKER_EMPTY), waker: Waker.noop() }
+
+    export inout func register(w: Waker) uses { Atomic } {
+        while true {
+            const cur = this.state.load(Ordering.Acquire)
+            if cur == WAKER_UPDATING {
+                spinLoopHint()
+                continue
+            }
+            const prev = this.state.compareExchangeWeak(cur, WAKER_UPDATING, Ordering.AcqRel)
+            if prev == cur {
+                this.waker = w
+                this.state.store(WAKER_SET, Ordering.Release)
+                return
+            }
+        }
+    }
+
+    export inout func clear() uses { Atomic } {
+        while true {
+            const cur = this.state.load(Ordering.Acquire)
+            if cur == WAKER_EMPTY { return }
+            if cur == WAKER_UPDATING {
+                spinLoopHint()
+                continue
+            }
+            const prev = this.state.compareExchangeWeak(WAKER_SET, WAKER_UPDATING, Ordering.AcqRel)
+            if prev == WAKER_SET {
+                this.waker = Waker.noop()
+                this.state.store(WAKER_EMPTY, Ordering.Release)
+                return
+            }
+        }
+    }
+
+    export inout func takeAndWake() uses { Atomic } {
+        while true {
+            const cur = this.state.load(Ordering.Acquire)
+            if cur == WAKER_EMPTY { return }
+            if cur == WAKER_UPDATING {
+                spinLoopHint()
+                continue
+            }
+            const prev = this.state.compareExchangeWeak(WAKER_SET, WAKER_UPDATING, Ordering.AcqRel)
+            if prev == WAKER_SET {
+                const w = this.waker
+                this.waker = Waker.noop()
+                this.state.store(WAKER_EMPTY, Ordering.Release)
+                const _ = w.wake()
+                return
+            }
+        }
+    }
+}
+
+export class PipeCore<A: IAllocator = HeapAlloc> {
+    // Cache-line 0: writer-hot cursor + anti-deadlock `writerWaitMin`.
+    export writePos: Atomic<usize>
+    export writerWaitMin: Atomic<usize>
+    private padWrite: u8[48]
+
+    // Cache-line 1: reader-hot cursor.
+    export readPos: Atomic<usize>
+    private padRead: u8[56]
+
+    // Cache-line 2: shared control flags, refcount, and waker slots.
+    export flags: Atomic<u32>
+    export refCount: Atomic<u8>
+    export readerSlot: AtomicWakerSlot
+    export writerSlot: AtomicWakerSlot
+
+    // Fixed geometry & single-slab ownership metadata.
+    export bufPtr: u8*
+    export cap: usize
+    export mask: usize
+    export pauseAt: usize
+    export resumeAt: usize
+    export slabLayout: MemLayout
+    export alloc: A
+}
+
+@inline(.always)
+raw pure func coreOwnerTok<A: IAllocator>(c: PipeCore<A>*): usize =>
+    raw { c.*.bufPtr.addr() ^ c.*.cap }
+
+raw func releasePipeCore<A: IAllocator>(ptr: PipeCore<A>*) uses { Atomic, A.deallocate } {
+    raw {
+        if ptr.*.refCount.fetchSub(1, Ordering.AcqRel) == 1 {
+            const lay = ptr.*.slabLayout
+            let alloc = ptrAddrOf(inout ptr.*.alloc).readMove()
+            alloc.deallocate(ptr.cast<u8>(), lay)
+        }
+    }
+}
+
+export class PipeWriter<A: IAllocator = HeapAlloc> : IWriter, IAsyncWriter {
+    private core: PipeCore<A>*
+    private localWritePos: usize
+    private leaseOut: bool
+    private closedLocally: bool
+
+    export static raw pure func fromCore(core: PipeCore<A>*): PipeWriter<A> =>
+        PipeWriter<A> { core, localWritePos: 0, leaseOut: false, closedLocally: false }
+
+    @inline(.always)
+    export in func writableBytes(): usize uses { Atomic } {
+        const rd = raw { this.core.*.readPos.load(Ordering.Acquire) }
+        return raw { this.core.*.cap } - (this.localWritePos -% rd)
+    }
+
+    @inline(.always)
+    export in func isPaused(): bool uses { Atomic } =>
+        (raw { this.core.*.flags.load(Ordering.Acquire) } & FLAG_WRITER_PAUSED) != 0
+
+    export inout func tryAcquireWrite(minBytes: usize = 1): PipeWriteLease ! IoErr uses { Atomic } {
+        const c = this.core
+        const f = raw { c.*.flags.load(Ordering.Acquire) }
+        if (f & FLAG_READER_CLOSED) != 0 { throw IoErr.BrokenPipe }
+        if this.closedLocally || (f & FLAG_WRITER_CLOSED) != 0 { throw IoErr.PipeClosed }
+        if this.leaseOut { throw IoErr.LeaseActive }
+        const cap = raw { c.*.cap }
+        if minBytes == 0 || minBytes > cap { throw IoErr.InvalidInput }
+
+        const rd = raw { c.*.readPos.load(Ordering.Acquire) }
+        const used = this.localWritePos -% rd
+        const avail = cap - used
+
+        if (f & FLAG_WRITER_PAUSED) != 0 {
+            if used <= raw { c.*.resumeAt } {
+                const _ = raw { c.*.flags.fetchAnd(~FLAG_WRITER_PAUSED, Ordering.AcqRel) }
+            } else {
+                throw IoErr.WouldBlock
+            }
+        }
+        if avail < minBytes { throw IoErr.WouldBlock }
+
+        const tail = this.localWritePos & raw { c.*.mask }
+        const toEnd = cap - tail
+        const l0 = if avail <= toEnd { avail } else { toEnd }
+        this.leaseOut = true
+        return PipeWriteLease.open(
+            raw { c.*.bufPtr.wrappingAdd(tail) }, l0,
+            raw { c.*.bufPtr }, avail - l0,
+            raw { coreOwnerTok<A>(c) }
+        )
+    }
+
+    // Dekker double-check with `writerWaitMin` prevents minBytes deadlocks.
+    export inout func pollAcquireWrite(
+        in cx: PollContext,
+        minBytes: usize = 1
+    ): Poll<PipeWriteLease, IoErr> uses { Atomic } {
+        const c = this.core
+        const f = raw { c.*.flags.load(Ordering.Acquire) }
+        if (f & FLAG_READER_CLOSED) != 0 { return Poll<PipeWriteLease, IoErr>.Failed(IoErr.BrokenPipe) }
+        if this.closedLocally || (f & FLAG_WRITER_CLOSED) != 0 { return Poll<PipeWriteLease, IoErr>.Failed(IoErr.PipeClosed) }
+        if this.leaseOut { return Poll<PipeWriteLease, IoErr>.Failed(IoErr.LeaseActive) }
+        const cap = raw { c.*.cap }
+        if minBytes == 0 || minBytes > cap { return Poll<PipeWriteLease, IoErr>.Failed(IoErr.InvalidInput) }
+
+        const rd = raw { c.*.readPos.load(Ordering.Acquire) }
+        const used = this.localWritePos -% rd
+        const avail = cap - used
+        const paused = (f & FLAG_WRITER_PAUSED) != 0
+        if paused && used <= raw { c.*.resumeAt } {
+            const _ = raw { c.*.flags.fetchAnd(~FLAG_WRITER_PAUSED, Ordering.AcqRel) }
+        }
+        const stillPaused = (raw { c.*.flags.load(Ordering.Acquire) } & FLAG_WRITER_PAUSED) != 0
+        if stillPaused || avail < minBytes {
+            raw {
+                c.*.writerSlot.register(cx.waker)
+                c.*.writerWaitMin.store(minBytes, Ordering.SeqCst)
+            }
+            const rd2 = raw { c.*.readPos.load(Ordering.Acquire) }
+            const used2 = this.localWritePos -% rd2
+            const avail2 = cap - used2
+            const paused2 = (raw { c.*.flags.load(Ordering.Acquire) } & FLAG_WRITER_PAUSED) != 0
+            if paused2 || avail2 < minBytes {
+                return Poll<PipeWriteLease, IoErr>.Pending
+            }
+            raw {
+                c.*.writerWaitMin.store(0, Ordering.Release)
+                c.*.writerSlot.clear()
+            }
+            const tail2 = this.localWritePos & raw { c.*.mask }
+            const toEnd2 = cap - tail2
+            const l0_2 = if avail2 <= toEnd2 { avail2 } else { toEnd2 }
+            this.leaseOut = true
+            return Poll<PipeWriteLease, IoErr>.Ready(PipeWriteLease.open(
+                raw { c.*.bufPtr.wrappingAdd(tail2) }, l0_2,
+                raw { c.*.bufPtr }, avail2 - l0_2,
+                raw { coreOwnerTok<A>(c) }
+            ))
+        }
+        const tail = this.localWritePos & raw { c.*.mask }
+        const toEnd = cap - tail
+        const l0 = if avail <= toEnd { avail } else { toEnd }
+        this.leaseOut = true
+        return Poll<PipeWriteLease, IoErr>.Ready(PipeWriteLease.open(
+            raw { c.*.bufPtr.wrappingAdd(tail) }, l0,
+            raw { c.*.bufPtr }, avail - l0,
+            raw { coreOwnerTok<A>(c) }
+        ))
+    }
+
+    export inout func commitWrite(
+        move lease: PipeWriteLease,
+        written: usize
+    ): void ! IoErr uses { Atomic } {
+        const c = this.core
+        const tok = lease.token()
+        const maxN = (move lease).unpackMax()
+        if tok != raw { coreOwnerTok<A>(c) } { throw IoErr.InvalidInput }
+        this.leaseOut = false
+        if written > maxN { throw IoErr.InvalidInput }
+        if written == 0 { return }
+
+        this.localWritePos = this.localWritePos +% written
+        raw { c.*.writePos.store(this.localWritePos, Ordering.Release) }
+
+        const rd = raw { c.*.readPos.load(Ordering.Acquire) }
+        if (this.localWritePos -% rd) >= raw { c.*.pauseAt } {
+            const _ = raw { c.*.flags.fetchOr(FLAG_WRITER_PAUSED, Ordering.AcqRel) }
+            const rd2 = raw { c.*.readPos.load(Ordering.Acquire) }
+            if (this.localWritePos -% rd2) <= raw { c.*.resumeAt } {
+                const _ = raw { c.*.flags.fetchAnd(~FLAG_WRITER_PAUSED, Ordering.AcqRel) }
+            }
+        }
+        raw { c.*.readerSlot.takeAndWake() }
+    }
+
+    export inout func abortWrite(move lease: PipeWriteLease): void ! IoErr {
+        const tok = lease.token()
+        const _ = (move lease).unpackMax()
+        if tok != raw { coreOwnerTok<A>(this.core) } { throw IoErr.InvalidInput }
+        this.leaseOut = false
+    }
+
+    export inout func close() uses { Atomic } {
+        if this.closedLocally { return }
+        this.closedLocally = true
+        const _ = raw { this.core.*.flags.fetchOr(FLAG_WRITER_CLOSED, Ordering.Release) }
+        raw { this.core.*.readerSlot.takeAndWake() }
+    }
+
+    export inout func write(data: u8[]): usize ! IoErr uses { Atomic } {
+        if data.len == 0 { return 0 }
+        let lease = try this.tryAcquireWrite(1)
+        const n = lease.copyFrom(data)
+        try this.commitWrite(move lease, n)
+        return n
+    }
+
+    export inout func flush(): void ! IoErr {}
+
+    export inout func pollWrite(in cx: PollContext, data: u8[]): Poll<usize, IoErr> uses { Atomic } {
+        if data.len == 0 { return Poll<usize, IoErr>.Ready(0) }
+        return move switch this.pollAcquireWrite(in cx, 1) {
+            Poll.Pending   => Poll<usize, IoErr>.Pending
+            Poll.Failed(e) => Poll<usize, IoErr>.Failed(e)
+            Poll.Ready(l)  => {
+                let lease = move l
+                const n = lease.copyFrom(data)
+                this.commitWrite(move lease, n) catch (e) => return Poll<usize, IoErr>.Failed(e)
+                Poll<usize, IoErr>.Ready(n)
+            }
+            _              => Poll<usize, IoErr>.Pending
+        }
+    }
+
+    export inout func pollFlush(in _cx: PollContext): Poll<void, IoErr> =>
+        Poll<void, IoErr>.Ready(void)
+
+    export inout func pollShutdown(in _cx: PollContext): Poll<void, IoErr> uses { Atomic } {
+        this.close()
+        return Poll<void, IoErr>.Ready(void)
+    }
+
+    destroy uses { Atomic, A.deallocate } {
+        this.close()
+        raw { releasePipeCore<A>(this.core) }
+    }
+}
+
+export class PipeReader<A: IAllocator = HeapAlloc> : IReader, IBufRead, IAsyncReader, IAsyncBufRead {
+    private core: PipeCore<A>*
+    private localReadPos: usize
+    private localExaminedPos: usize
+    private leaseOut: bool
+    private closedLocally: bool
+    private activeContigLen: usize
+
+    export static raw pure func fromCore(core: PipeCore<A>*): PipeReader<A> =>
+        PipeReader<A> {
+            core, localReadPos: 0, localExaminedPos: 0,
+            leaseOut: false, closedLocally: false, activeContigLen: 0
+        }
+
+    private inout func maybeWakeWriter() uses { Atomic } {
+        const c = this.core
+        const wr = raw { c.*.writePos.load(Ordering.Acquire) }
+        const used = wr -% this.localReadPos
+        const avail = raw { c.*.cap } - used
+        const f = raw { c.*.flags.load(Ordering.Acquire) }
+
+        if (f & FLAG_WRITER_PAUSED) != 0 {
+            if used <= raw { c.*.resumeAt } {
+                const _ = raw { c.*.flags.fetchAnd(~FLAG_WRITER_PAUSED, Ordering.AcqRel) }
+                raw {
+                    c.*.writerWaitMin.store(0, Ordering.Release)
+                    c.*.writerSlot.takeAndWake()
+                }
+            }
+            return
+        }
+        const waitMin = raw { c.*.writerWaitMin.load(Ordering.Acquire) }
+        if waitMin > 0 && avail >= waitMin {
+            raw {
+                c.*.writerWaitMin.store(0, Ordering.Release)
+                c.*.writerSlot.takeAndWake()
+            }
+        }
+    }
+
+    @inline(.always)
+    export in func readableBytes(): usize uses { Atomic } =>
+        raw { this.core.*.writePos.load(Ordering.Acquire) } -% this.localReadPos
+
+    export in func hasFreshData(): bool uses { Atomic } {
+        const wr = raw { this.core.*.writePos.load(Ordering.Acquire) }
+        const closed = (raw { this.core.*.flags.load(Ordering.Acquire) } & FLAG_WRITER_CLOSED) != 0
+        return (wr -% this.localExaminedPos) > 0 || closed
+    }
+
+    export inout func tryAcquireRead(): PipeReadLease ! IoErr uses { Atomic } {
+        const c = this.core
+        if this.closedLocally { throw IoErr.PipeClosed }
+        if this.leaseOut { throw IoErr.LeaseActive }
+
+        const wr = raw { c.*.writePos.load(Ordering.Acquire) }
+        const writerClosed = (raw { c.*.flags.load(Ordering.Acquire) } & FLAG_WRITER_CLOSED) != 0
+        if (wr -% this.localExaminedPos) == 0 && !writerClosed { throw IoErr.WouldBlock }
+
+        const avail = wr -% this.localReadPos
+        const head = this.localReadPos & raw { c.*.mask }
+        const toEnd = raw { c.*.cap } - head
+        const l0 = if avail <= toEnd { avail } else { toEnd }
+        this.leaseOut = true
+        return PipeReadLease.open(
+            raw { c.*.bufPtr.wrappingAdd(head) }, l0,
+            raw { c.*.bufPtr }, avail - l0,
+            writerClosed,
+            raw { coreOwnerTok<A>(c) }
+        )
+    }
+
+    export inout func pollAcquireRead(in cx: PollContext): Poll<PipeReadLease, IoErr> uses { Atomic } {
+        const c = this.core
+        if this.closedLocally { return Poll<PipeReadLease, IoErr>.Failed(IoErr.PipeClosed) }
+        if this.leaseOut { return Poll<PipeReadLease, IoErr>.Failed(IoErr.LeaseActive) }
+
+        const wr = raw { c.*.writePos.load(Ordering.Acquire) }
+        const writerClosed = (raw { c.*.flags.load(Ordering.Acquire) } & FLAG_WRITER_CLOSED) != 0
+        if (wr -% this.localExaminedPos) == 0 && !writerClosed {
+            raw { c.*.readerSlot.register(cx.waker) }
+            const wr2 = raw { c.*.writePos.load(Ordering.Acquire) }
+            const closed2 = (raw { c.*.flags.load(Ordering.Acquire) } & FLAG_WRITER_CLOSED) != 0
+            if (wr2 -% this.localExaminedPos) == 0 && !closed2 {
+                return Poll<PipeReadLease, IoErr>.Pending
+            }
+            raw { c.*.readerSlot.clear() }
+            const avail2 = wr2 -% this.localReadPos
+            const head2 = this.localReadPos & raw { c.*.mask }
+            const toEnd2 = raw { c.*.cap } - head2
+            const l0_2 = if avail2 <= toEnd2 { avail2 } else { toEnd2 }
+            this.leaseOut = true
+            return Poll<PipeReadLease, IoErr>.Ready(PipeReadLease.open(
+                raw { c.*.bufPtr.wrappingAdd(head2) }, l0_2,
+                raw { c.*.bufPtr }, avail2 - l0_2,
+                closed2,
+                raw { coreOwnerTok<A>(c) }
+            ))
+        }
+        const avail = wr -% this.localReadPos
+        const head = this.localReadPos & raw { c.*.mask }
+        const toEnd = raw { c.*.cap } - head
+        const l0 = if avail <= toEnd { avail } else { toEnd }
+        this.leaseOut = true
+        return Poll<PipeReadLease, IoErr>.Ready(PipeReadLease.open(
+            raw { c.*.bufPtr.wrappingAdd(head) }, l0,
+            raw { c.*.bufPtr }, avail - l0,
+            writerClosed,
+            raw { coreOwnerTok<A>(c) }
+        ))
+    }
+
+    export inout func advanceTo(
+        move lease: PipeReadLease,
+        consumed: usize,
+        examined: usize
+    ): void ! IoErr uses { Atomic } {
+        const c = this.core
+        const tok = lease.token()
+        const maxN = (move lease).unpackMax()
+        if tok != raw { coreOwnerTok<A>(c) } { throw IoErr.InvalidInput }
+        this.leaseOut = false
+        if consumed > examined || examined > maxN { throw IoErr.InvalidInput }
+
+        const oldRead = this.localReadPos
+        this.localReadPos = oldRead +% consumed
+        this.localExaminedPos = oldRead +% examined
+
+        if consumed > 0 {
+            raw { c.*.readPos.store(this.localReadPos, Ordering.Release) }
+            this.maybeWakeWriter()
+        }
+    }
+
+    export inout func abortRead(move lease: PipeReadLease): void ! IoErr {
+        const tok = lease.token()
+        const _ = (move lease).unpackMax()
+        if tok != raw { coreOwnerTok<A>(this.core) } { throw IoErr.InvalidInput }
+        this.leaseOut = false
+    }
+
+    export inout func close() uses { Atomic } {
+        if this.closedLocally { return }
+        this.closedLocally = true
+        const _ = raw { this.core.*.flags.fetchOr(FLAG_READER_CLOSED, Ordering.Release) }
+        raw { this.core.*.writerSlot.takeAndWake() }
+    }
+
+    export inout func fillBuf(): u8[] ! IoErr uses { Atomic } {
+        if this.closedLocally { throw IoErr.PipeClosed }
+        if this.leaseOut { throw IoErr.LeaseActive }
+        const c = this.core
+        const wr = raw { c.*.writePos.load(Ordering.Acquire) }
+        const writerClosed = (raw { c.*.flags.load(Ordering.Acquire) } & FLAG_WRITER_CLOSED) != 0
+        const avail = wr -% this.localReadPos
+        if avail == 0 {
+            if writerClosed {
+                this.activeContigLen = 0
+                return raw { c.*.bufPtr.asSlice(0) }
+            }
+            throw IoErr.WouldBlock
+        }
+        const head = this.localReadPos & raw { c.*.mask }
+        const toEnd = raw { c.*.cap } - head
+        const contig = if avail <= toEnd { avail } else { toEnd }
+        this.activeContigLen = contig
+        return raw { c.*.bufPtr.wrappingAdd(head).asSlice(contig) }
+    }
+
+    export inout func consume(amt: usize) uses { Atomic } {
+        const step = if amt < this.activeContigLen { amt } else { this.activeContigLen }
+        if step == 0 { return }
+        this.activeContigLen -= step
+        this.localReadPos = this.localReadPos +% step
+        if (this.localExaminedPos -% this.localReadPos) > raw { this.core.*.cap } {
+            this.localExaminedPos = this.localReadPos
+        }
+        raw { this.core.*.readPos.store(this.localReadPos, Ordering.Release) }
+        this.maybeWakeWriter()
+    }
+
+    export inout func read(inout dst: u8[]): usize ! IoErr uses { Atomic } {
+        if dst.len == 0 { return 0 }
+        const lease = try this.tryAcquireRead()
+        const avail = lease.totalReadable()
+        if avail == 0 {
+            try this.advanceTo(move lease, 0, 0)
+            return 0
+        }
+        const n = if dst.len < avail { dst.len } else { avail }
+        let outSlice = dst[0..n]
+        const _ = lease.copyRangeTo(0, inout outSlice)
+        try this.advanceTo(move lease, n, n)
+        return n
+    }
+
+    export inout func pollRead(in cx: PollContext, inout dst: u8[]): Poll<usize, IoErr> uses { Atomic } {
+        if dst.len == 0 { return Poll<usize, IoErr>.Ready(0) }
+        return move switch this.pollAcquireRead(in cx) {
+            Poll.Pending   => Poll<usize, IoErr>.Pending
+            Poll.Failed(e) => Poll<usize, IoErr>.Failed(e)
+            Poll.Ready(l)  => {
+                let lease = move l
+                const avail = lease.totalReadable()
+                const n = if dst.len < avail { dst.len } else { avail }
+                if n > 0 {
+                    let outSlice = dst[0..n]
+                    const _ = lease.copyRangeTo(0, inout outSlice)
+                }
+                this.advanceTo(move lease, n, n) catch (e) => return Poll<usize, IoErr>.Failed(e)
+                Poll<usize, IoErr>.Ready(n)
+            }
+            _              => Poll<usize, IoErr>.Pending
+        }
+    }
+
+    export inout func pollFillBuf(in cx: PollContext): Poll<u8[], IoErr> uses { Atomic } {
+        let firstErr: IoErr? = null
+        const s = this.fillBuf() catch (e) => {
+            firstErr = e
+            return Poll<u8[], IoErr>.Pending
+        }
+        if firstErr == null {
+            return Poll<u8[], IoErr>.Ready(s)
+        }
+        const e1 = firstErr.unwrap()
+        if e1 != IoErr.WouldBlock {
+            return Poll<u8[], IoErr>.Failed(e1)
+        }
+        raw { this.core.*.readerSlot.register(cx.waker) }
+        let secondErr: IoErr? = null
+        const s2 = this.fillBuf() catch (e2) => {
+            secondErr = e2
+            return Poll<u8[], IoErr>.Pending
+        }
+        if secondErr == null {
+            raw { this.core.*.readerSlot.clear() }
+            return Poll<u8[], IoErr>.Ready(s2)
+        }
+        const e2 = secondErr.unwrap()
+        if e2 == IoErr.WouldBlock {
+            return Poll<u8[], IoErr>.Pending
+        }
+        raw { this.core.*.readerSlot.clear() }
+        return Poll<u8[], IoErr>.Failed(e2)
+    }
+
+    destroy uses { Atomic, A.deallocate } {
+        this.close()
+        raw { releasePipeCore<A>(this.core) }
+    }
+}
+
+// Single-slab allocation: `PipeCore<A>` and the ring buffer live contiguously.
+export func createPipeWith<A: IAllocator>(
+    opts: PipeOptions,
+    move alloc: A
+): (PipeWriter<A>, PipeReader<A>) ! AllocErr uses alloc.allocate {
+    if opts.capacity < 16 || (opts.capacity & (opts.capacity - 1)) != 0 {
+        throw AllocErr.InvalidLayout
+    }
+    const coreSize = sizeOf<PipeCore<A>>()
+    const coreAlign = alignOf<PipeCore<A>>()
+    const ringOff = (coreSize + 63) & ~63.toUsize()
+    const totalBytes = ringOff + opts.capacity
+    const slabAlign = if coreAlign > 64 { coreAlign } else { 64 }
+    const totalLay = try checkedBytes(totalBytes, 1, slabAlign)
+    const slab = alloc.allocate(totalLay)
+
+    const bufPtr = raw { slab.ptr.wrappingAdd(ringOff) }
+    const pause = if opts.pauseWriterAt == 0 || opts.pauseWriterAt > opts.capacity {
+        opts.capacity
+    } else {
+        opts.pauseWriterAt
+    }
+    const resume = if opts.resumeWriterAt > pause { pause / 2 } else { opts.resumeWriterAt }
+
+    const corePtr = raw { slab.ptr.cast<PipeCore<A>>() }
+    raw {
+        corePtr.writeInit(PipeCore<A> {
+            writePos: Atomic<usize>.new(0),
+            writerWaitMin: Atomic<usize>.new(0),
+            padWrite: [0; 48],
+            readPos: Atomic<usize>.new(0),
+            padRead: [0; 56],
+            flags: Atomic<u32>.new(0),
+            refCount: Atomic<u8>.new(2),
+            readerSlot: AtomicWakerSlot.empty(),
+            writerSlot: AtomicWakerSlot.empty(),
+            bufPtr,
+            cap: opts.capacity,
+            mask: opts.capacity - 1,
+            pauseAt: pause,
+            resumeAt: resume,
+            slabLayout: totalLay,
+            alloc: move alloc
+        })
+    }
+    return (raw { PipeWriter<A>.fromCore(corePtr) }, raw { PipeReader<A>.fromCore(corePtr) })
+}
+
+export func createPipe(
+    opts: PipeOptions = PipeOptions.standard()
+): (PipeWriter<HeapAlloc>, PipeReader<HeapAlloc>) ! AllocErr uses { Alloc.Heap } {
+    return try createPipeWith(opts, HeapAlloc {})
 }
