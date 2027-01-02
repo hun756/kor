@@ -1,0 +1,156 @@
+module std.context.scope
+
+import std.alloc.core {
+    AllocErr,
+    HeapAlloc,
+    IAllocator
+}
+import std.context.bag { EmptyBag }
+import std.context.core {
+    CancelReason,
+    CancelToken,
+    ContextErr,
+    ContextPureRealm,
+    Deadline,
+    TraceSpan
+}
+import std.context.tls { ContextSnapshot }
+
+// =============================================================================
+// 1. Linear SpanGuard: forgotten finish is a compile-time error (E0303)
+// =============================================================================
+
+export linear class SpanGuard {
+    private spanVal: TraceSpan
+    private startVal: u64
+
+    export static pure func open(span: TraceSpan, startNs: u64): SpanGuard =>
+        SpanGuard { spanVal: span, startVal: startNs }
+
+    realm ContextPureRealm
+    export pure in func span(): TraceSpan => this.spanVal
+
+    realm ContextPureRealm
+    export pure in func startNs(): u64 => this.startVal
+
+    export move func finishOk() {
+        consume(move this)
+    }
+
+    export move func finishErr() {
+        consume(move this)
+    }
+
+    export move func closeSilent() {
+        consume(move this)
+    }
+}
+
+// =============================================================================
+// 2. ExecContext: cancellation + deadline + trace + static baggage
+// =============================================================================
+
+export class ExecContext<Bag = EmptyBag, A: IAllocator = HeapAlloc> {
+    private tokenVal: CancelToken<A>
+    private deadlineVal: Deadline
+    private traceSpanVal: TraceSpan
+    export bag: Bag
+
+    export static func root(
+        move bag: Bag,
+        deadline: Deadline,
+        traceSeed: u64
+    ): ExecContext<Bag, A> =>
+        ExecContext<Bag, A> {
+            tokenVal: CancelToken<A>.never(),
+            deadlineVal: deadline,
+            traceSpanVal: TraceSpan.root(traceSeed),
+            bag: move bag
+        }
+
+    export static func rootWithToken(
+        move bag: Bag,
+        token: CancelToken<A>,
+        deadline: Deadline,
+        traceSeed: u64
+    ): ExecContext<Bag, A> =>
+        ExecContext<Bag, A> {
+            tokenVal: token,
+            deadlineVal: deadline,
+            traceSpanVal: TraceSpan.root(traceSeed),
+            bag: move bag
+        }
+
+    export static func fromSnapshot(
+        snap: ContextSnapshot,
+        move bag: Bag
+    ): ExecContext<Bag, A> =>
+        ExecContext<Bag, A> {
+            tokenVal: CancelToken<A>.never(),
+            deadlineVal: snap.deadline,
+            traceSpanVal: snap.traceSpan,
+            bag: move bag
+        }
+
+    export static func fromSnapshotWithToken(
+        snap: ContextSnapshot,
+        move bag: Bag,
+        token: CancelToken<A>
+    ): ExecContext<Bag, A> =>
+        ExecContext<Bag, A> {
+            tokenVal: token,
+            deadlineVal: snap.deadline,
+            traceSpanVal: snap.traceSpan,
+            bag: move bag
+        }
+
+    realm ContextPureRealm
+    export pure in func deadline(): Deadline => this.deadlineVal
+
+    realm ContextPureRealm
+    export pure in func traceSpan(): TraceSpan => this.traceSpanVal
+
+    realm ContextPureRealm
+    export pure in func remainingNs(nowNs: u64): u64 =>
+        this.deadlineVal.remainingNs(nowNs)
+
+    export in func isCancelled(): bool uses { Atomic } =>
+        this.tokenVal.isCancelled()
+
+    export in func cancelReason(): CancelReason uses { Atomic } =>
+        this.tokenVal.reason()
+
+    export in func check(nowNs: u64): void ! ContextErr uses { Atomic } {
+        if this.tokenVal.isCancelled() {
+            if this.tokenVal.reason() == .DeadlineExceeded {
+                throw ContextErr.DeadlineExceeded
+            }
+            throw ContextErr.Cancelled
+        }
+        if this.deadlineVal.isExpired(nowNs) {
+            throw ContextErr.DeadlineExceeded
+        }
+    }
+
+    export func enterSpan(nowNs: u64): SpanGuard =>
+        SpanGuard.open(this.traceSpanVal.child(nowNs), nowNs)
+
+    export func deriveChild(
+        deadline: Deadline,
+        traceSeed: u64
+    ): ExecContext<Bag, A> ! ContextErr | AllocErr
+        uses { Atomic, Alloc.Heap, Alloc.Frame, Reclaim.Local, Reclaim.Memory } {
+        let scope = this.tokenVal.deriveChildScope() catch (e) => throw e
+        const childTok = scope.token()
+        (move scope).complete()
+        return ExecContext<Bag, A> {
+            tokenVal: childTok,
+            deadlineVal: this.deadlineVal.tighten(deadline),
+            traceSpanVal: this.traceSpanVal.child(traceSeed),
+            bag: this.bag
+        }
+    }
+
+    export func snapshot(): ContextSnapshot =>
+        ContextSnapshot.captured(this.traceSpanVal, this.deadlineVal)
+}

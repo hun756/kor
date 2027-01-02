@@ -1,0 +1,203 @@
+module std.context.bag
+
+import std.context.core { ContextErr, ContextPureRealm }
+
+export meta const BAG_SLOTS: usize = 16
+export meta const BAG_TAG_U64: u32 = 1
+export meta const BAG_TAG_I64: u32 = 2
+export meta const BAG_TAG_BOOL: u32 = 3
+export meta const BAG_TAG_PTR: u32 = 4
+
+// =============================================================================
+// 1. Static Bag Value (default type parameter for ExecContext)
+// =============================================================================
+
+export struct EmptyBag {
+}
+
+// =============================================================================
+// 2. FNV-1a Bag Key
+// =============================================================================
+
+@layout(.c)
+export struct BagKey {
+    export hash: u64
+    export typeTag: u32
+    export reserved: u32
+
+    realm ContextPureRealm
+    export static pure func of(name: str, typeTag: u32): BagKey =>
+        BagKey { hash: bagHash(name), typeTag: typeTag, reserved: 0 }
+}
+
+realm ContextPureRealm
+export pure func bagHash(name: str): u64 {
+    let h: u64 = 0xcbf29ce484222325
+    const bytes = name.bytes
+    let i: usize = 0
+    while i < bytes.len {
+        h = (h ^ bytes[i].toU64()) *% 0x100000001b3
+        i += 1
+    }
+    if h == 0 { return 1 }
+    return h
+}
+
+realm ContextPureRealm
+export pure func bagKeyOf(name: str, typeTag: u32): BagKey =>
+    BagKey { hash: bagHash(name), typeTag: typeTag, reserved: 0 }
+
+// =============================================================================
+// 3. InlineBag: 16-slot open-addressed stack table (0 heap, 0 boxing)
+// =============================================================================
+
+export struct InlineBag {
+    private hashes: u64[16]
+    private tags: u32[16]
+    private vals: u64[16]
+    private countVal: usize
+
+    realm ContextPureRealm
+    export static pure func empty(): InlineBag =>
+        InlineBag {
+            hashes: [0; 16],
+            tags: [0; 16],
+            vals: [0; 16],
+            countVal: 0
+        }
+
+    realm ContextPureRealm
+    export pure in func len(): usize => this.countVal
+
+    realm ContextPureRealm
+    export pure inout func clear() {
+        this.hashes = [0; 16]
+        this.tags = [0; 16]
+        this.vals = [0; 16]
+        this.countVal = 0
+    }
+
+    realm ContextPureRealm
+    export pure inout func putRaw(key: BagKey, rawValue: u64): void ! ContextErr {
+        let hash = key.hash
+        if hash == 0 { hash = 1 }
+        let probe: usize = 0
+        let slot: usize = (hash & 15).toUsize()
+        while probe < 16 {
+            const existing = this.hashes[slot]
+            if existing == 0 {
+                this.hashes[slot] = hash
+                this.tags[slot] = key.typeTag
+                this.vals[slot] = rawValue
+                this.countVal += 1
+                return
+            }
+            if existing == hash {
+                if this.tags[slot] != key.typeTag {
+                    throw ContextErr.TypeMismatch
+                }
+                this.vals[slot] = rawValue
+                return
+            }
+            probe += 1
+            slot = (slot + 1) & 15
+        }
+        throw ContextErr.BagFull
+    }
+
+    pure in func findSlotKey(key: BagKey): usize ! ContextErr {
+        let hash = key.hash
+        if hash == 0 { hash = 1 }
+        let probe: usize = 0
+        let slot: usize = (hash & 15).toUsize()
+        while probe < 16 {
+            const existing = this.hashes[slot]
+            if existing == 0 { return 16 }
+            if existing == hash {
+                if this.tags[slot] != key.typeTag {
+                    throw ContextErr.TypeMismatch
+                }
+                return slot
+            }
+            probe += 1
+            slot = (slot + 1) & 15
+        }
+        return 16
+    }
+
+    realm ContextPureRealm
+    export pure in func getRaw(key: BagKey): u64? ! ContextErr {
+        let hash = key.hash
+        if hash == 0 { hash = 1 }
+        let probe: usize = 0
+        let slot: usize = (hash & 15).toUsize()
+        while probe < 16 {
+            const existing = this.hashes[slot]
+            if existing == 0 { return null }
+            if existing == hash {
+                if this.tags[slot] != key.typeTag {
+                    throw ContextErr.TypeMismatch
+                }
+                return this.vals[slot]
+            }
+            probe += 1
+            slot = (slot + 1) & 15
+        }
+        return null
+    }
+
+    realm ContextPureRealm
+    export pure inout func putU64(name: str, value: u64): void ! ContextErr =>
+        try this.putRaw(bagKeyOf(name, BAG_TAG_U64), value)
+
+    realm ContextPureRealm
+    export pure in func getU64(name: str): u64? ! ContextErr {
+        const slot = try this.findSlotKey(bagKeyOf(name, BAG_TAG_U64))
+        if slot >= 16 { return null }
+        return this.vals[slot]
+    }
+
+    realm ContextPureRealm
+    export pure inout func putI64(name: str, value: i64): void ! ContextErr {
+        const bits = raw {
+            let cell: i64 = value
+            ptrAddrOf(inout cell).cast<u64>().*
+        }
+        try this.putRaw(bagKeyOf(name, BAG_TAG_I64), bits)
+    }
+
+    realm ContextPureRealm
+    export pure in func getI64(name: str): i64? ! ContextErr {
+        const slot = try this.findSlotKey(bagKeyOf(name, BAG_TAG_I64))
+        if slot >= 16 { return null }
+        const bits = this.vals[slot]
+        return raw {
+            let cell: u64 = bits
+            ptrAddrOf(inout cell).cast<i64>().*
+        }
+    }
+
+    realm ContextPureRealm
+    export pure inout func putBool(name: str, value: bool): void ! ContextErr {
+        const rawVal: u64 = if value { 1 } else { 0 }
+        try this.putRaw(bagKeyOf(name, BAG_TAG_BOOL), rawVal)
+    }
+
+    realm ContextPureRealm
+    export pure in func getBool(name: str): bool? ! ContextErr {
+        const slot = try this.findSlotKey(bagKeyOf(name, BAG_TAG_BOOL))
+        if slot >= 16 { return null }
+        return this.vals[slot] != 0
+    }
+
+    realm ContextPureRealm
+    export pure inout func putPtr(name: str, value: u8*): void ! ContextErr =>
+        try this.putRaw(bagKeyOf(name, BAG_TAG_PTR), value.addr().toU64())
+
+    realm ContextPureRealm
+    export pure in func getPtr(name: str): u8*? ! ContextErr {
+        const slot = try this.findSlotKey(bagKeyOf(name, BAG_TAG_PTR))
+        if slot >= 16 { return null }
+        return raw { ptrFromAddr<u8>(this.vals[slot].toUsize()) }
+    }
+}
