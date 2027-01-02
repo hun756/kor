@@ -1,0 +1,296 @@
+module std.env.core
+
+// =============================================================================
+// 1. Fail-Closed Environment Realms & Error Algebra (RFC-0017)
+//    - `EnvPureRealm`: parsing, validation, PATH iteration, MemoryEnv (0 OS)
+//    - `EnvReadRealm`: read-only observation of process environment (`Env`)
+// =============================================================================
+
+export realm EnvPureRealm = allow {}
+export realm EnvReadRealm = allow { Env }
+
+export enum EnvErr: u8 {
+    NotFound        = 1,
+    BufferTooSmall  = 2, // Never conflated with `NotFound`
+    InvalidKey      = 3, // Empty, contains '=' or '\0'
+    InvalidValue    = 4, // Parse failure or contains '\0'
+    InvalidUtf8     = 5,
+    AccessDenied    = 6,
+    PolicyDenied    = 7, // `EnvAccessPolicy` allowlist/denylist violation
+    DotEnvSyntax    = 8, // Unclosed quote, malformed key, or invalid expansion
+    ExpansionDepth  = 9, // Circular `${A}` -> `${B}` -> `${A}` guard
+    AllocFailed     = 10,
+    IoFailure       = 11
+}
+
+export struct ReadIntoResult {
+    export written: usize
+    export needed: usize
+}
+
+// =============================================================================
+// 2. Platform & Target Constants
+// =============================================================================
+
+export enum OsKind: u8 {
+    Linux   = 1,
+    Windows = 2,
+    MacOs   = 3,
+    FreeBsd = 4,
+    Wasi    = 5,
+    Unknown = 255
+}
+
+export enum ArchKind: u8 {
+    X86_64  = 1,
+    AArch64 = 2,
+    RiscV64 = 3,
+    Wasm32  = 4,
+    Unknown = 255
+}
+
+export struct PlatformConventions {
+    export os: OsKind
+    export pathListSep: u8      // POSIX ':' (58), Windows ';' (59)
+    export pathSep: u8          // POSIX '/' (47), Windows '\\' (92)
+    export exeSuffix: str       // "" or ".exe"
+    export dllPrefix: str       // "lib" or ""
+    export dllSuffix: str       // ".so" | ".dylib" | ".dll"
+    export lineEnding: str      // "\n" or "\r\n"
+    export caseInsensitiveKeys: bool
+
+    realm EnvPureRealm
+    export static pure func posix(os: OsKind = .Linux): PlatformConventions =>
+        PlatformConventions {
+            os: os,
+            pathListSep: 58,
+            pathSep: 47,
+            exeSuffix: "",
+            dllPrefix: "lib",
+            dllSuffix: if os == .MacOs { ".dylib" } else { ".so" },
+            lineEnding: "\n",
+            caseInsensitiveKeys: false
+        }
+
+    realm EnvPureRealm
+    export static pure func windows(): PlatformConventions =>
+        PlatformConventions {
+            os: .Windows,
+            pathListSep: 59,
+            pathSep: 92,
+            exeSuffix: ".exe",
+            dllPrefix: "",
+            dllSuffix: ".dll",
+            lineEnding: "\r\n",
+            caseInsensitiveKeys: true
+        }
+}
+
+// =============================================================================
+// 3. Safe Key & Value Validation (0-Heap, `EnvPureRealm`)
+//    Prevents POSIX `setenv`/`putenv` and Win32 '=' or '\0' injection.
+// =============================================================================
+
+realm EnvPureRealm
+export pure func validateEnvKey(key: str): void ! EnvErr {
+    if key.len == 0 { throw EnvErr.InvalidKey }
+    for i in 0..key.len {
+        const b = key.bytes[i]
+        if b == 0 || b == 61 { throw EnvErr.InvalidKey }
+    }
+}
+
+realm EnvPureRealm
+export pure func validateEnvValue(val: str): void ! EnvErr {
+    for i in 0..val.len {
+        if val.bytes[i] == 0 { throw EnvErr.InvalidValue }
+    }
+}
+
+realm EnvPureRealm
+export pure func envKeyEquals(a: str, b: str, caseInsensitive: bool): bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        let ca = a.bytes[i]
+        let cb = b.bytes[i]
+        if caseInsensitive {
+            if ca >= 65 && ca <= 90 { ca = ca + 32 }
+            if cb >= 65 && cb <= 90 { cb = cb + 32 }
+        }
+        if ca != cb { return false }
+    }
+    return true
+}
+
+// =============================================================================
+// 4. 0-Heap `PATH` List Iterator (`PathListIter`)
+//    - Supports POSIX ':' and Windows ';'
+//    - Respects quoted segments on Windows ("C:\Program Files;v2\bin")
+//    - Skips empty segments
+// =============================================================================
+
+export struct PathListIter {
+    private rawPath: str
+    private pos: usize
+    private sep: u8
+    private respectQuotes: bool
+
+    realm EnvPureRealm
+    export static pure func over(rawPath: str, conv: PlatformConventions): PathListIter =>
+        PathListIter {
+            rawPath: rawPath,
+            pos: 0,
+            sep: conv.pathListSep,
+            respectQuotes: conv.os == .Windows
+        }
+
+    realm EnvPureRealm
+    export pure inout func next(): str? {
+        const n = this.rawPath.len
+        while this.pos < n {
+            const start = this.pos
+            let inQuotes = false
+            while this.pos < n {
+                const b = this.rawPath.bytes[this.pos]
+                if this.respectQuotes && b == 34 {
+                    inQuotes = !inQuotes
+                } else if !inQuotes && b == this.sep {
+                    break
+                }
+                this.pos = this.pos + 1
+            }
+            let segStart = start
+            let segEnd = this.pos
+            if this.pos < n && this.rawPath.bytes[this.pos] == this.sep {
+                this.pos = this.pos + 1
+            }
+            if this.respectQuotes && segEnd - segStart >= 2
+                && this.rawPath.bytes[segStart] == 34
+                && this.rawPath.bytes[segEnd - 1] == 34 {
+                segStart = segStart + 1
+                segEnd = segEnd - 1
+            }
+            if segEnd > segStart {
+                return this.rawPath[segStart..segEnd]
+            }
+        }
+        return null
+    }
+}
+
+// =============================================================================
+// 5. Universal `E0276` Environment Provider Contract (`IEnvProvider`)
+//    Implemented by `OsEnv`, `MemoryEnv`, `FilteredEnv`, and `LayeredEnv`.
+// =============================================================================
+
+export interface IEnvProvider {
+    export in func readInto(key: str, inout dst: u8[]): usize ! EnvErr
+    export in func valueLen(key: str): usize? ! EnvErr
+    export pure in func conventions(): PlatformConventions
+}
+
+export func hasVar<P: IEnvProvider.{valueLen}>(in prov: P, key: str): bool ! EnvErr uses prov.valueLen {
+    try validateEnvKey(key)
+    const sz = try prov.valueLen(key)
+    return sz != null
+}
+
+// 0-Heap boolean parser (`1/true/yes/on` vs `0/false/no/off`, ASCII case-insensitive).
+export func getVarBool<P: IEnvProvider.{readInto}>(
+    in prov: P,
+    key: str
+): bool? ! EnvErr uses prov.readInto {
+    try validateEnvKey(key)
+    let buf: u8[16] = [0; 16]
+    let view = buf[0..16]
+    const n = prov.readInto(key, inout view) catch (e) => {
+        if e == EnvErr.NotFound { return null }
+        throw e
+    }
+    const s = buf[0..n]
+    if envKeyEquals(s, "1", true) || envKeyEquals(s, "true", true)
+        || envKeyEquals(s, "yes", true) || envKeyEquals(s, "on", true) {
+        return true
+    }
+    if envKeyEquals(s, "0", true) || envKeyEquals(s, "false", true)
+        || envKeyEquals(s, "no", true) || envKeyEquals(s, "off", true) {
+        return false
+    }
+    throw EnvErr.InvalidValue
+}
+
+// 0-Heap unsigned 64-bit integer parser (`_` separators, `0x` hex, overflow checked).
+export func getVarU64<P: IEnvProvider.{readInto}>(
+    in prov: P,
+    key: str
+): u64? ! EnvErr uses prov.readInto {
+    try validateEnvKey(key)
+    let buf: u8[32] = [0; 32]
+    let view = buf[0..32]
+    const n = prov.readInto(key, inout view) catch (e) => {
+        if e == EnvErr.NotFound { return null }
+        throw e
+    }
+    if n == 0 { throw EnvErr.InvalidValue }
+    let i: usize = 0
+    let radix: u64 = 10
+    if n >= 2 && buf[0] == 48 && (buf[1] == 120 || buf[1] == 88) {
+        radix = 16
+        i = 2
+        if i == n { throw EnvErr.InvalidValue }
+    }
+    let acc: u64 = 0
+    while i < n {
+        const b = buf[i]
+        i = i + 1
+        if b == 95 { continue }
+        let d: u64 = 255
+        if b >= 48 && b <= 57 {
+            d = (b - 48).toU64()
+        } else if radix == 16 && b >= 97 && b <= 102 {
+            d = (b - 87).toU64()
+        } else if radix == 16 && b >= 65 && b <= 70 {
+            d = (b - 55).toU64()
+        }
+        if d >= radix { throw EnvErr.InvalidValue }
+        if acc > (0xFFFFFFFFFFFFFFFF - d) / radix { throw EnvErr.InvalidValue }
+        acc = acc * radix + d
+    }
+    return acc
+}
+
+// 0-Heap signed 64-bit integer parser (`_` separators, overflow and `I64_MIN` safe).
+export func getVarI64<P: IEnvProvider.{readInto}>(
+    in prov: P,
+    key: str
+): i64? ! EnvErr uses prov.readInto {
+    try validateEnvKey(key)
+    let buf: u8[32] = [0; 32]
+    let view = buf[0..32]
+    const n = prov.readInto(key, inout view) catch (e) => {
+        if e == EnvErr.NotFound { return null }
+        throw e
+    }
+    if n == 0 { throw EnvErr.InvalidValue }
+    let i: usize = 0
+    let neg = false
+    if buf[0] == 45 {
+        neg = true
+        i = 1
+    } else if buf[0] == 43 {
+        i = 1
+    }
+    if i == n { throw EnvErr.InvalidValue }
+    let acc: u64 = 0
+    const limit: u64 = if neg { 9223372036854775808 } else { 9223372036854775807 }
+    while i < n {
+        const b = buf[i]
+        i = i + 1
+        if b == 95 { continue }
+        if b < 48 || b > 57 { throw EnvErr.InvalidValue }
+        const d = (b - 48).toU64()
+        if acc > (limit - d) / 10 { throw EnvErr.InvalidValue }
+        acc = acc * 10 + d
+    }
+    return if neg { (0 -% acc).toI64() } else { acc.toI64() }
+}
