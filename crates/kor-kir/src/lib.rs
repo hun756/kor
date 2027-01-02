@@ -10,6 +10,7 @@
 //! `docs/contracts/kir.md` and `docs/contracts/kbc.md`.
 
 pub mod builder;
+pub mod high;
 pub mod ir;
 pub mod kbc;
 pub mod layout;
