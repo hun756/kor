@@ -1,13 +1,13 @@
 // #expect_result(42)
 module main
 
-import std.alloc.core { HeapAlloc }
+import std.alloc.core { HeapAlloc, MemTag }
 import std.alloc.hardening { MeteredAlloc }
 import std.fmt.float { writeF64 }
 import std.fmt.num { emitPartsAligned, writeEscapedStr, writeHexDump, writeI64, writeU128, writeU64 }
 import std.fmt.sink { BudgetedWriter, CountingWriter, IndentWriter, SliceWriter, StackWriter, StrBuf }
 import std.fmt.spec { FmtErr, FmtPureRealm, parseFmtSpec, verifyFmtSpecMeta }
-import std.fmt.struct_fmt { Secret, formatStructDebug }
+import std.fmt.struct_fmt { DebugStruct, Secret }
 
 meta const GOOD_SPEC_OK: i64 = verifyFmtSpecMeta("*>+#018_.4x")
 
@@ -89,15 +89,16 @@ func checkSinksAndDebug(): i32 uses { Alloc.Heap } {
     writeEscapedStr(inout cw, "a\nb\"c", true) catch (_) => return -40
     const exact = cw.byteCount()
 
-    let metered = MeteredAlloc<HeapAlloc>.wrap(HeapAlloc {})
+    let metered = MeteredAlloc<HeapAlloc>.wrap(HeapAlloc {}, MemTag.General, 0)
     let sb = StrBuf<MeteredAlloc<HeapAlloc>>.tryWithCapacity(exact, inout metered) catch (_) => return -41
     writeEscapedStr(inout sb, "a\nb\"c", true) catch (_) => return -42
     if sb.len() != exact { return -43 }
 
     // 2) Strict vs truncating StackWriter<8>
     let strict = StackWriter<8>.strict()
-    const ov = strict.writeBytes("123456789") catch (e) => {
-        if e == FmtErr.Overflow { 1 } else { 0 }
+    let ov: i32 = 0
+    strict.writeBytes("123456789") catch (e) => {
+        if e == FmtErr.Overflow { ov = 1 }
     }
     if ov != 1 { return -44 }
 
@@ -112,17 +113,24 @@ func checkSinksAndDebug(): i32 uses { Alloc.Heap } {
     iw.writeBytes("a\nb") catch (_) => return -49
     if iw.inner.asStr() != "    a\n    b" { return -50 }
 
-    // 4) formatStructDebug<Vec3>
+    // 4) DebugStruct<Vec3> + Secret redaction
     let dw = StackWriter<128>.strict()
     const v = Vec3 { x: 1, y: 2, z: 3 }
-    const q = parseFmtSpec("?") catch (_) => return -51
-    formatStructDebug(inout dw, v, q) catch (_) => return -52
+    let ds = DebugStruct.begin(inout dw, "Vec3", false) catch (_) => return -51
+    let ok = true
+    ds.fieldU64(inout dw, "x", v.x) catch (_) => { ok = false }
+    ds.fieldU64(inout dw, "y", v.y) catch (_) => { ok = false }
+    ds.fieldU64(inout dw, "z", v.z) catch (_) => { ok = false }
+    ds.fieldRedacted(inout dw, "token") catch (_) => { ok = false }
+    (move ds).finish(inout dw) catch (_) => { ok = false }
+    if !ok { return -52 }
+    if dw.asStr() != "Vec3 { x: 1, y: 2, z: 3, token: [REDACTED] }" { return -57 }
 
     // 5) writeHexDump 20 bytes -> 2 lines
     let hw = StackWriter<256>.strict()
     const sample: u8[20] = [0; 20]
-    writeHexDump(inout hw, sample[0..20], 0) catch (_) => return -53
-    if hw.len() < 120 { return -54 }
+    writeHexDump(inout hw, sample[0..20], 0) catch (_) => return -58
+    if hw.len() < 120 { return -59 }
 
     return 0
 }
