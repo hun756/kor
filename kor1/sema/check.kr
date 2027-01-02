@@ -24,6 +24,7 @@ import sema.assoc {
 import sema.diag { SemaDiag }
 import sema.effects.mask { FXM_FXF_FORBIDS_PROJ }
 import sema.model {
+    ATTR_ITEM_CC_TAIL,
     ATTR_ITEM_OPEN_ERR,
     ATTR_ITEM_OPEN_USES,
     NONE_ITEM,
@@ -59,6 +60,71 @@ import sema.ty {
 import std.list { List }
 import std.map { SymMap }
 import std.str { Str }
+import std.interner { Interner }
+
+// RFC-0018: `@cc(.tail)` functions must fit the portable zero-spill floor:
+// Win64's 4 GP argument registers (also enough for SysV/AArch64) and 4 SIMD/FP
+// argument registers. Exceeding either budget is E0535.
+func tailAbiIsFpArg(prog: SemaProgram, interner: Interner, ty: TyId): bool {
+    if ty == TY_NONE || ty == TY_UNKNOWN {
+        return false
+    }
+    const n = prog.pool.get(ty)
+    if n.kind == .F32 || n.kind == .F64 || n.kind == .FloatLit {
+        return true
+    }
+    if n.kind == .GenericApp || n.kind == .Aggregate || n.kind == .Enum || n.kind == .Poly {
+        const owner = n.data.toUsize()
+        if owner < prog.items.len() {
+            const it = prog.items.asSlice()[owner]
+            if it.modIdx.toUsize() < prog.modules.len() {
+                if interner.resolve(it.nameSym) == "Simd" && interner.resolve(prog.modules.asSlice()[it.modIdx.toUsize()].modSym) == "sys.simd" {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+export func checkTailAbiBudgets(inout prog: SemaProgram, inout interner: Interner, inout diags: List<SemaDiag>) uses { Alloc.Heap } {
+    const items = prog.items.asSlice()
+    const params = prog.params.asSlice()
+    for i in 0..items.len {
+        const it = items[i]
+        if it.kind != HirItemKind.Func {
+            continue
+        }
+        if (it.attrFlags & ATTR_ITEM_CC_TAIL) == 0 {
+            continue
+        }
+        let gp: u32 = 0
+        let fp: u32 = 0
+        const pend = if it.paramStart + it.paramCount > params.len {
+                params.len
+            } else {
+                it.paramStart + it.paramCount
+            }
+        for pi in it.paramStart..pend {
+            const pty = params[pi].tyId
+            if tailAbiIsFpArg(prog, interner, pty) {
+                fp += 1
+            } else {
+                gp += 1
+            }
+        }
+        if gp > 4 || fp > 4 {
+            diags.push(SemaDiag {
+                    msgSym: 0,
+                    kind: .TailAbiRegisterBudgetExceeded,
+                    modSym: modSymOfItem(prog, it),
+                    subjectSym: it.nameSym,
+                    tokStart: it.tokStart,
+                    tokLen: 0
+                })
+        }
+    }
+}
 
 // Extern "C" signatures may only carry C-ABI scalars and pointers. Unknown
 // types are skipped so a miss elsewhere does not cascade here.

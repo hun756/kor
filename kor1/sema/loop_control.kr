@@ -1,0 +1,106 @@
+module sema.loop_control
+
+// Break/continue sema: labeled target lookup, defer-escape checks, switch
+// continue-value checking, and switch break-type merging.
+
+import sema.bctx {
+    BCtx,
+    DEF_NORMAL,
+    SRes
+}
+import sema.bctx_types {
+    compat,
+    emitTok,
+    isVague,
+    kindOf
+}
+import sema.body_hook { ExprWalkHook }
+import sema.body_ops { labelSymOf }
+import sema.model { SemaProgram }
+import sema.ty {
+    TY_NONE,
+    TyId,
+    TyKind,
+    unifyBranchTypes
+}
+import std.interner { Interner }
+import syntax.kind { NodeKind, NO_NODE }
+import syntax.tree { firstChildOf }
+import syntax.parser_core { tokIs }
+
+export func walkBreakContinueStmt(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    stmtId: u32,
+    kind: NodeKind,
+    inout hook: dyn ExprWalkHook.{walk}): SRes uses { Alloc.Heap } {
+    const node = c.nodes[stmtId.toUsize()]
+    let lblSym: u32 = labelSymOf(c, stmtId)
+    let depthFromTop: u32 = 0
+    let found = c.loopLbl.len() > 0
+    if lblSym != 0 {
+        found = false
+        let li = c.loopLbl.len()
+        while li > 0 {
+            li -= 1
+            if c.loopLbl.asSlice()[li] == lblSym {
+                found = true
+                depthFromTop = (c.loopLbl.len() - 1 - li).toU32()
+            }
+        }
+    }
+    if c.loopDepth == 0 || !found {
+        emitTok(inout c, .BreakOutsideLoop, lblSym, node.firstTok)
+    } else if c.deferMode != DEF_NORMAL {
+        // Target nesting level (1-based from the outermost loop): escaping
+        // a defer that was entered at or outside that level is E0430.
+        const targetLevel = c.loopDepth - depthFromTop
+        if targetLevel <= c.deferLoopDepth {
+            emitTok(inout c, .ControlFlowEscapesDefer, lblSym, node.firstTok)
+        }
+    }
+    if found && c.loopDepth > 0 && c.loopBrkTy.len() > 0 && depthFromTop.toUsize() < c.loopBrkTy.len() {
+        const idx = c.loopBrkTy.len() - 1 - depthFromTop.toUsize()
+        const scrutTy: u32 = if idx < c.loopScrutTy.len() {
+                c.loopScrutTy.asSlice()[idx]
+            } else {
+                TY_NONE
+            }
+        const isSwitchFrame = scrutTy != TY_NONE
+        const valId = firstChildOf(c.nodes, stmtId)
+        if kind == NodeKind.BreakStmt && valId != NO_NODE {
+            const v = hook.walk(inout prog, inout interner, inout c, valId, inout hook)
+            if v.fallible {
+                emitTok(inout c, .UnhandledErrorCall, v.sym, node.firstTok)
+            }
+            const rec = c.loopBrkTy.asSlice()[idx]
+            if rec == TY_NONE {
+                const _ = c.loopBrkTy.set(idx, v.ty)
+            } else if isSwitchFrame && kindOf(c, rec) == .NullLit && kindOf(c, v.ty) != .NullLit {
+                const _ = c.loopBrkTy.set(idx, v.ty)
+            } else if isSwitchFrame && kindOf(c, v.ty) == .NullLit {
+                // Keep the non-null alternative as the switch result type.
+            } else if !isVague(c, rec) && !isVague(c, v.ty) && !compat(inout prog, c, rec, v.ty) && !compat(inout prog, c, v.ty, rec) {
+                emitTok(inout c, .LoopBreakTypeMismatch, lblSym, node.firstTok)
+            }
+        } else if kind == NodeKind.ContinueStmt && valId != NO_NODE {
+            if isSwitchFrame {
+                const v = hook.walk(inout prog, inout interner, inout c, valId, inout hook)
+                if v.fallible {
+                    emitTok(inout c, .UnhandledErrorCall, v.sym, node.firstTok)
+                }
+                if !isVague(c, scrutTy) && !isVague(c, v.ty) && !compat(inout prog, c, scrutTy, v.ty) && !compat(inout prog, c, v.ty, scrutTy) {
+                    emitTok(inout c, .TypeMismatch, lblSym, node.firstTok)
+                }
+            } else {
+                const v = hook.walk(inout prog, inout interner, inout c, valId, inout hook)
+                if v.fallible {
+                    emitTok(inout c, .UnhandledErrorCall, v.sym, node.firstTok)
+                }
+                emitTok(inout c, .TypeMismatch, lblSym, node.firstTok)
+            }
+        }
+    }
+    return SRes { ty: TY_NONE, diverges: true }
+}

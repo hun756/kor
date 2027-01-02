@@ -5461,6 +5461,14 @@ impl BreakStmt {
         self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::Break))
     }
 
+    pub fn label(&self) -> Option<SyntaxToken<KorLanguage>> {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::Colon | SyntaxKind::Ident))
+    }
+
+    pub fn value(&self) -> Option<Expr> {
+        self.syntax.children().find_map(Expr::cast)
+    }
+
     pub fn semicolon(&self) -> Option<SyntaxToken<KorLanguage>> {
         self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::Semicolon))
     }
@@ -5502,6 +5510,14 @@ impl rowan::ast::AstNode for ContinueStmt {
 impl ContinueStmt {
     pub fn continue_(&self) -> Option<SyntaxToken<KorLanguage>> {
         self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::Continue))
+    }
+
+    pub fn label(&self) -> Option<SyntaxToken<KorLanguage>> {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::Colon | SyntaxKind::Ident))
+    }
+
+    pub fn value(&self) -> Option<Expr> {
+        self.syntax.children().find_map(Expr::cast)
     }
 
     pub fn semicolon(&self) -> Option<SyntaxToken<KorLanguage>> {
@@ -6585,6 +6601,10 @@ impl rowan::ast::AstNode for SwitchExpr {
 
 #[rustfmt::skip]
 impl SwitchExpr {
+    pub fn label(&self) -> Option<SyntaxToken<KorLanguage>> {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::Colon | SyntaxKind::Ident))
+    }
+
     pub fn switch(&self) -> Option<SyntaxToken<KorLanguage>> {
         self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::Switch))
     }

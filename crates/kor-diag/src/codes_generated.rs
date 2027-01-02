@@ -199,6 +199,18 @@ pub enum DiagCode {
     HoldAsymmetricRelease,
     /// E0317 (RFC-0017): The right-hand side of 'hold' must be a single direct yield call, optionally wrapped in 'try'.
     HoldConditionalOrigin,
+    /// E0530 (RFC-0018): become must appear in tail position of its enclosing function.
+    BecomeNotInTailPosition,
+    /// E0531 (RFC-0018): become target signature does not match the enclosing function.
+    BecomeSignatureMismatch,
+    /// E0532 (RFC-0018): become escapes the current stack frame (for example through a local inout borrow).
+    BecomeEscapesStackFrame,
+    /// E0533 (RFC-0018): become is not allowed inside defer, errdefer, init, iterator, or destroy cleanup context.
+    BecomeCleanupViolation,
+    /// E0534 (RFC-0018): become target must be a call expression.
+    BecomeTargetNotCall,
+    /// E0535 (RFC-0018): A @cc(.tail) function exceeds the portable zero-spill argument register budget (max 4 GP and 4 SIMD/FP registers).
+    TailAbiRegisterBudgetExceeded,
 }
 
 #[rustfmt::skip]
@@ -301,6 +313,12 @@ impl DiagCode {
             Self::HoldEscapeViolation => "E0315",
             Self::HoldAsymmetricRelease => "E0316",
             Self::HoldConditionalOrigin => "E0317",
+            Self::BecomeNotInTailPosition => "E0530",
+            Self::BecomeSignatureMismatch => "E0531",
+            Self::BecomeEscapesStackFrame => "E0532",
+            Self::BecomeCleanupViolation => "E0533",
+            Self::BecomeTargetNotCall => "E0534",
+            Self::TailAbiRegisterBudgetExceeded => "E0535",
         }
     }
 
@@ -402,6 +420,12 @@ impl DiagCode {
             Self::HoldEscapeViolation => "RFC-0017",
             Self::HoldAsymmetricRelease => "RFC-0017",
             Self::HoldConditionalOrigin => "RFC-0017",
+            Self::BecomeNotInTailPosition => "RFC-0018",
+            Self::BecomeSignatureMismatch => "RFC-0018",
+            Self::BecomeEscapesStackFrame => "RFC-0018",
+            Self::BecomeCleanupViolation => "RFC-0018",
+            Self::BecomeTargetNotCall => "RFC-0018",
+            Self::TailAbiRegisterBudgetExceeded => "RFC-0018",
         }
     }
 
@@ -503,6 +527,12 @@ impl DiagCode {
             Self::HoldEscapeViolation => "A value bound by 'hold' escapes its lease scope, is stored into an aggregate, or is used after 'release'.",
             Self::HoldAsymmetricRelease => "Branches that reach the same join release or acquire different sets of 'hold' bindings.",
             Self::HoldConditionalOrigin => "The right-hand side of 'hold' must be a single direct yield call, optionally wrapped in 'try'.",
+            Self::BecomeNotInTailPosition => "become must appear in tail position of its enclosing function.",
+            Self::BecomeSignatureMismatch => "become target signature does not match the enclosing function.",
+            Self::BecomeEscapesStackFrame => "become escapes the current stack frame (for example through a local inout borrow).",
+            Self::BecomeCleanupViolation => "become is not allowed inside defer, errdefer, init, iterator, or destroy cleanup context.",
+            Self::BecomeTargetNotCall => "become target must be a call expression.",
+            Self::TailAbiRegisterBudgetExceeded => "A @cc(.tail) function exceeds the portable zero-spill argument register budget (max 4 GP and 4 SIMD/FP registers).",
         }
     }
 
@@ -604,11 +634,17 @@ impl DiagCode {
             Self::HoldEscapeViolation => Severity::Error,
             Self::HoldAsymmetricRelease => Severity::Error,
             Self::HoldConditionalOrigin => Severity::Error,
+            Self::BecomeNotInTailPosition => Severity::Error,
+            Self::BecomeSignatureMismatch => Severity::Error,
+            Self::BecomeEscapesStackFrame => Severity::Error,
+            Self::BecomeCleanupViolation => Severity::Error,
+            Self::BecomeTargetNotCall => Severity::Error,
+            Self::TailAbiRegisterBudgetExceeded => Severity::Error,
         }
     }
 
     pub const fn all() -> &'static [Self] {
-        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::CapabilityMismatch, Self::ArrayIndexOutOfBounds, Self::ArrayLengthMismatch, Self::NotIndexable, Self::IncompatibleUnitDimensions, Self::InvalidAffineUnitOp, Self::UnsatisfiedGenericBound, Self::InterfaceMethodMissing, Self::GenericArityMismatch, Self::NonConstantMetaExpr, Self::MetaConstEvalError, Self::ModuleNotFound, Self::SymbolNotExported, Self::CyclicModuleImport, Self::UseAfterMove, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::FieldProjectionViolation, Self::NonExhaustiveSwitch, Self::UnreachableSwitchArm, Self::PatternArityMismatch, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::IsolatedStateEscape, Self::CancelErrWildcardForbidden, Self::MainThreadAffinityBreach, Self::NonSendAcrossFiber, Self::NonShareAcrossThread, Self::MissingAtomicOrdering, Self::UnsupportedAtomicType, Self::InvalidAtomicOrdering, Self::InvalidThreadLocal, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::EscapingLocalSlice, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, Self::AsymmetricLinearBranch, Self::GuardElseMustDiverge, Self::BreakOrContinueOutsideLoop, Self::ExpectedOptionalType, Self::RedundantTry, Self::ControlFlowEscapesDefer, Self::RawOperationRequiresRawContext, Self::InvalidExternSignature, Self::InvalidPointerOp, Self::EffectPropertyForbidden, Self::EmptyUsesForbidden, Self::InvalidEffectOrProperty, Self::WithFamilyCapabilityDenied, Self::DestroyOnValueStruct, Self::RegionEscapeViolation, Self::PublicEffectExpansion, Self::InterfaceNotObjectSafe, Self::CapabilitySliceViolation, Self::PolyInlineCapacityExceeded, Self::ForwardPartialOverride, Self::ForwardWithoutInterface, Self::ForwardSelfMethod, Self::ForwardMoveThis, Self::ClassFieldInValueStruct, Self::RefinementRangeViolation, Self::SealedInterfaceViolation, Self::InvalidIntrinsic, Self::UnsatisfiedWhereConstraint, Self::OrphanExtendViolation, Self::HoldEscapeViolation, Self::HoldAsymmetricRelease, Self::HoldConditionalOrigin, ]
+        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::CapabilityMismatch, Self::ArrayIndexOutOfBounds, Self::ArrayLengthMismatch, Self::NotIndexable, Self::IncompatibleUnitDimensions, Self::InvalidAffineUnitOp, Self::UnsatisfiedGenericBound, Self::InterfaceMethodMissing, Self::GenericArityMismatch, Self::NonConstantMetaExpr, Self::MetaConstEvalError, Self::ModuleNotFound, Self::SymbolNotExported, Self::CyclicModuleImport, Self::UseAfterMove, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::FieldProjectionViolation, Self::NonExhaustiveSwitch, Self::UnreachableSwitchArm, Self::PatternArityMismatch, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::IsolatedStateEscape, Self::CancelErrWildcardForbidden, Self::MainThreadAffinityBreach, Self::NonSendAcrossFiber, Self::NonShareAcrossThread, Self::MissingAtomicOrdering, Self::UnsupportedAtomicType, Self::InvalidAtomicOrdering, Self::InvalidThreadLocal, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::EscapingLocalSlice, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, Self::AsymmetricLinearBranch, Self::GuardElseMustDiverge, Self::BreakOrContinueOutsideLoop, Self::ExpectedOptionalType, Self::RedundantTry, Self::ControlFlowEscapesDefer, Self::RawOperationRequiresRawContext, Self::InvalidExternSignature, Self::InvalidPointerOp, Self::EffectPropertyForbidden, Self::EmptyUsesForbidden, Self::InvalidEffectOrProperty, Self::WithFamilyCapabilityDenied, Self::DestroyOnValueStruct, Self::RegionEscapeViolation, Self::PublicEffectExpansion, Self::InterfaceNotObjectSafe, Self::CapabilitySliceViolation, Self::PolyInlineCapacityExceeded, Self::ForwardPartialOverride, Self::ForwardWithoutInterface, Self::ForwardSelfMethod, Self::ForwardMoveThis, Self::ClassFieldInValueStruct, Self::RefinementRangeViolation, Self::SealedInterfaceViolation, Self::InvalidIntrinsic, Self::UnsatisfiedWhereConstraint, Self::OrphanExtendViolation, Self::HoldEscapeViolation, Self::HoldAsymmetricRelease, Self::HoldConditionalOrigin, Self::BecomeNotInTailPosition, Self::BecomeSignatureMismatch, Self::BecomeEscapesStackFrame, Self::BecomeCleanupViolation, Self::BecomeTargetNotCall, Self::TailAbiRegisterBudgetExceeded, ]
     }
 
     pub fn try_from_code(code: &str) -> Option<Self> {
@@ -709,6 +745,12 @@ impl DiagCode {
             "E0315" => Some(Self::HoldEscapeViolation),
             "E0316" => Some(Self::HoldAsymmetricRelease),
             "E0317" => Some(Self::HoldConditionalOrigin),
+            "E0530" => Some(Self::BecomeNotInTailPosition),
+            "E0531" => Some(Self::BecomeSignatureMismatch),
+            "E0532" => Some(Self::BecomeEscapesStackFrame),
+            "E0533" => Some(Self::BecomeCleanupViolation),
+            "E0534" => Some(Self::BecomeTargetNotCall),
+            "E0535" => Some(Self::TailAbiRegisterBudgetExceeded),
             _ => None,
         }
     }
