@@ -1,0 +1,379 @@
+module std.executor.scheduler
+
+import std.context.core { Deadline }
+import std.executor.core {
+    ExecErr,
+    ExecutorTunables,
+    PRIORITY_LANES,
+    ST_CANCELLED,
+    ST_COMPLETED,
+    ST_FREE,
+    ST_IDLE,
+    ST_NOTIFIED,
+    ST_QUEUED,
+    ST_RUNNING,
+    ScheduleMode,
+    TaskId,
+    TaskPriority
+}
+import std.list { List }
+import std.policy.exec { ITunableSource }
+import std.time { TimerId, TimerWheel }
+
+// =============================================================================
+// Deterministic Cooperative Scheduler with:
+//   - Real O(1) free-list slot recycling & ABA-safe generation bumps
+//   - 4 priority ring lanes with anti-starvation aging
+//   - Causal event-by-event `runUntil(targetNs)` (zero jump-past-timer bug!)
+//   - Seeded Adversarial Schedule Fuzzer & canonical `execDigest`
+//   - Wait-free `ITunableSource<ExecutorTunables>` live tuning
+//   - Reusable `firedScratch` buffer (zero per-tick timer allocation)
+// =============================================================================
+
+export struct ExecStats {
+    export activeTasks: u32
+    export completedTasks: u64
+    export cancelledTasks: u64
+    export totalPolls: u64
+    export recycledSlots: u64
+    export execDigest: u64
+}
+
+export class TaskExecutor {
+    private slotGen: List<u32>
+    private slotState: List<u32>
+    private slotTag: List<u64>
+    private slotPrio: List<u8>
+    private slotTimer: List<TimerId>
+    private freeList: List<u32>
+    private lane0: List<TaskId>
+    private lane1: List<TaskId>
+    private lane2: List<TaskId>
+    private lane3: List<TaskId>
+    private lane0Head: usize
+    private lane1Head: usize
+    private lane2Head: usize
+    private lane3Head: usize
+    private timers: TimerWheel
+    private firedScratch: List<u64>
+    private nowNsVal: u64
+    private tunables: ExecutorTunables
+    private highPriorityStreak: u32
+    private fuzzRng: u64
+    private statsVal: ExecStats
+
+    export static func new(
+        tunables: ExecutorTunables = ExecutorTunables.defaults(),
+        fuzzSeed: u64 = 0x9E3779B97F4A7C15
+    ): TaskExecutor =>
+        TaskExecutor {
+            slotGen: List<u32>.new(),
+            slotState: List<u32>.new(),
+            slotTag: List<u64>.new(),
+            slotPrio: List<u8>.new(),
+            slotTimer: List<TimerId>.new(),
+            freeList: List<u32>.new(),
+            lane0: List<TaskId>.new(),
+            lane1: List<TaskId>.new(),
+            lane2: List<TaskId>.new(),
+            lane3: List<TaskId>.new(),
+            lane0Head: 0,
+            lane1Head: 0,
+            lane2Head: 0,
+            lane3Head: 0,
+            timers: TimerWheel.new(),
+            firedScratch: List<u64>.new(),
+            nowNsVal: 0,
+            tunables: tunables,
+            highPriorityStreak: 0,
+            fuzzRng: if fuzzSeed == 0 { 1 } else { fuzzSeed },
+            statsVal: ExecStats {
+                activeTasks: 0,
+                completedTasks: 0,
+                cancelledTasks: 0,
+                totalPolls: 0,
+                recycledSlots: 0,
+                execDigest: 14695981039346656037
+            }
+        }
+
+    export pure in func nowNs(): u64 => this.nowNsVal
+    export pure in func stats(): ExecStats => this.statsVal
+    export pure in func slotCount(): usize => this.slotGen.len()
+    export pure in func timerCount(): usize => this.timers.activeCount()
+    export pure in func nextDeadlineNs(): u64? => this.timers.nextDeadlineNs()
+
+    export inout func syncTunables<Src: ITunableSource<ExecutorTunables>.{pollLatest}>(
+        inout live: Src
+    ) uses live.pollLatest {
+        this.tunables = live.pollLatest()
+    }
+
+    private in func validSlot(id: TaskId): bool {
+        if !id.isValid() { return false }
+        const idx = id.slot().toUsize()
+        if idx >= this.slotGen.len() { return false }
+        return this.slotGen.asSlice()[idx] == id.generation()
+    }
+
+    export in func tagOf(id: TaskId): u64? {
+        if !this.validSlot(id) { return null }
+        return this.slotTag.asSlice()[id.slot().toUsize()]
+    }
+
+    private inout func enqueueLane(prio: u8, id: TaskId) uses { Alloc.Heap } {
+        if prio == 0 {
+            this.lane0.push(id)
+        } else if prio == 1 {
+            this.lane1.push(id)
+        } else if prio == 2 {
+            this.lane2.push(id)
+        } else {
+            this.lane3.push(id)
+        }
+    }
+
+    private inout func compactIfEmpty(prio: u8) {
+        if prio == 0 && this.lane0Head >= this.lane0.len() {
+            this.lane0.clear()
+            this.lane0Head = 0
+        } else if prio == 1 && this.lane1Head >= this.lane1.len() {
+            this.lane1.clear()
+            this.lane1Head = 0
+        } else if prio == 2 && this.lane2Head >= this.lane2.len() {
+            this.lane2.clear()
+            this.lane2Head = 0
+        } else if prio == 3 && this.lane3Head >= this.lane3.len() {
+            this.lane3.clear()
+            this.lane3Head = 0
+        }
+    }
+
+    private inout func popLaneFront(prio: u8): TaskId? {
+        if prio == 0 && this.lane0Head < this.lane0.len() {
+            const id = this.lane0.asSlice()[this.lane0Head]
+            this.lane0Head += 1
+            this.compactIfEmpty(0)
+            return id
+        } else if prio == 1 && this.lane1Head < this.lane1.len() {
+            const id = this.lane1.asSlice()[this.lane1Head]
+            this.lane1Head += 1
+            this.compactIfEmpty(1)
+            return id
+        } else if prio == 2 && this.lane2Head < this.lane2.len() {
+            const id = this.lane2.asSlice()[this.lane2Head]
+            this.lane2Head += 1
+            this.compactIfEmpty(2)
+            return id
+        } else if prio == 3 && this.lane3Head < this.lane3.len() {
+            const id = this.lane3.asSlice()[this.lane3Head]
+            this.lane3Head += 1
+            this.compactIfEmpty(3)
+            return id
+        }
+        return null
+    }
+
+    private in func laneHasReady(prio: u8): bool {
+        if prio == 0 { return this.lane0Head < this.lane0.len() }
+        if prio == 1 { return this.lane1Head < this.lane1.len() }
+        if prio == 2 { return this.lane2Head < this.lane2.len() }
+        return this.lane3Head < this.lane3.len()
+    }
+
+    private inout func pickNextReady(): TaskId? {
+        // Adversarial fuzzer mode for `std.sim` interleaving discovery.
+        if this.tunables.scheduleMode == 2 {
+            this.fuzzRng = (this.fuzzRng ^ (this.fuzzRng >> (12 as u64))) *% 2685821657736338717
+            const start = (this.fuzzRng % 4).toU8()
+            for off in 0..4 {
+                const l = (start + off.toU8()) & 3
+                if this.laneHasReady(l) {
+                    return this.popLaneFront(l)
+                }
+            }
+            return null
+        }
+
+        // Anti-starvation aging: after `agingThreshold` high-priority tasks, run lower lane.
+        if this.highPriorityStreak >= this.tunables.agingThreshold {
+            this.highPriorityStreak = 0
+            if this.laneHasReady(2) { return this.popLaneFront(2) }
+            if this.laneHasReady(3) { return this.popLaneFront(3) }
+        }
+
+        for l in 0..4 {
+            const lu = l.toU8()
+            if this.laneHasReady(lu) {
+                if l < 2 { this.highPriorityStreak += 1 }
+                return this.popLaneFront(lu)
+            }
+        }
+        return null
+    }
+
+    private inout func recycleSlot(idx: usize) uses { Alloc.Heap } {
+        this.slotState.asMutSlice()[idx] = ST_FREE
+        this.slotTimer.asMutSlice()[idx] = TimerId.invalid()
+        this.freeList.push(idx.toU32())
+    }
+
+    private inout func allocSlot(tag: u64, prio: u8, state: u32): TaskId ! ExecErr uses { Alloc.Heap } {
+        if this.tunables.maxInFlightTasks > 0 && this.statsVal.activeTasks >= this.tunables.maxInFlightTasks {
+            throw ExecErr.QueueFull
+        }
+        let idx: usize = 0
+        let gen: u32 = 1
+        if this.freeList.len() > 0 {
+            const last = this.freeList.len() - 1
+            const reused = this.freeList.asSlice()[last]
+            const _p = this.freeList.pop()
+            idx = reused.toUsize()
+            let nextGen = this.slotGen.asSlice()[idx] +% 1
+            if nextGen == 0 { nextGen = 1 }
+            gen = nextGen
+            this.slotGen.asMutSlice()[idx] = gen
+            this.slotState.asMutSlice()[idx] = state
+            this.slotTag.asMutSlice()[idx] = tag
+            this.slotPrio.asMutSlice()[idx] = prio
+            this.slotTimer.asMutSlice()[idx] = TimerId.invalid()
+            this.statsVal.recycledSlots += 1
+        } else {
+            idx = this.slotGen.len()
+            this.slotGen.push(1)
+            this.slotState.push(state)
+            this.slotTag.push(tag)
+            this.slotPrio.push(prio)
+            this.slotTimer.push(TimerId.invalid())
+        }
+        this.statsVal.activeTasks += 1
+        return TaskId.pack(idx.toU32(), gen)
+    }
+
+    export inout func spawn(tag: u64, prio: u8 = 2): TaskId ! ExecErr uses { Alloc.Heap } {
+        const id = try this.allocSlot(tag, prio, ST_QUEUED)
+        this.enqueueLane(prio, id)
+        return id
+    }
+
+    export inout func spawnAfter(delayNs: u64, tag: u64, prio: u8 = 2): TaskId ! ExecErr uses { Alloc.Heap } {
+        const id = try this.allocSlot(tag, prio, ST_IDLE)
+        const wakeAt = if this.nowNsVal > 0xFFFFFFFFFFFFFFFF - delayNs {
+            0xFFFFFFFFFFFFFFFF
+        } else {
+            this.nowNsVal + delayNs
+        }
+        const tid = this.timers.scheduleAt(wakeAt, id.raw)
+        this.slotTimer.asMutSlice()[id.slot().toUsize()] = tid
+        return id
+    }
+
+    export inout func wakeTask(id: TaskId): bool uses { Alloc.Heap } {
+        if !this.validSlot(id) { return false }
+        const idx = id.slot().toUsize()
+        const st = this.slotState.asSlice()[idx]
+        if st == ST_IDLE {
+            const tid = this.slotTimer.asSlice()[idx]
+            if tid.isValid() {
+                const _c = this.timers.cancel(tid)
+                this.slotTimer.asMutSlice()[idx] = TimerId.invalid()
+            }
+            this.slotState.asMutSlice()[idx] = ST_QUEUED
+            this.enqueueLane(this.slotPrio.asSlice()[idx], id)
+            return true
+        }
+        if st == ST_RUNNING {
+            this.slotState.asMutSlice()[idx] = ST_NOTIFIED
+            return true
+        }
+        return false
+    }
+
+    export inout func cancel(id: TaskId): bool uses { Alloc.Heap } {
+        if !this.validSlot(id) { return false }
+        const idx = id.slot().toUsize()
+        const st = this.slotState.asSlice()[idx]
+        if st != ST_IDLE && st != ST_QUEUED { return false }
+        const tid = this.slotTimer.asSlice()[idx]
+        if tid.isValid() {
+            const _c = this.timers.cancel(tid)
+            this.slotTimer.asMutSlice()[idx] = TimerId.invalid()
+        }
+        this.statsVal.cancelledTasks += 1
+        if this.statsVal.activeTasks > 0 { this.statsVal.activeTasks -= 1 }
+        this.recycleSlot(idx)
+        return true
+    }
+
+    export inout func completeTask(id: TaskId): bool uses { Alloc.Heap } {
+        if !this.validSlot(id) { return false }
+        const idx = id.slot().toUsize()
+        const st = this.slotState.asSlice()[idx]
+        if st == ST_FREE || st == ST_COMPLETED || st == ST_CANCELLED { return false }
+        const tid = this.slotTimer.asSlice()[idx]
+        if tid.isValid() {
+            const _c = this.timers.cancel(tid)
+            this.slotTimer.asMutSlice()[idx] = TimerId.invalid()
+        }
+        this.statsVal.completedTasks += 1
+        if this.statsVal.activeTasks > 0 { this.statsVal.activeTasks -= 1 }
+        this.recycleSlot(idx)
+        return true
+    }
+
+    export inout func popReadyForStep(): TaskId? {
+        while true {
+            const id = this.pickNextReady() ?? return null
+            if !this.validSlot(id) { continue }
+            const idx = id.slot().toUsize()
+            if this.slotState.asSlice()[idx] != ST_QUEUED { continue }
+            this.slotState.asMutSlice()[idx] = ST_RUNNING
+            this.statsVal.totalPolls += 1
+            this.statsVal.execDigest = (this.statsVal.execDigest ^ id.raw ^ this.nowNsVal) *% 1099511628211
+            return id
+        }
+        return null
+    }
+
+    export inout func finishStepYield(id: TaskId) uses { Alloc.Heap } {
+        if !this.validSlot(id) { return }
+        const idx = id.slot().toUsize()
+        this.slotState.asMutSlice()[idx] = ST_QUEUED
+        this.enqueueLane(this.slotPrio.asSlice()[idx], id)
+    }
+
+    export inout func finishStepPark(id: TaskId) uses { Alloc.Heap } {
+        if !this.validSlot(id) { return }
+        const idx = id.slot().toUsize()
+        if this.slotState.asSlice()[idx] == ST_NOTIFIED {
+            this.slotState.asMutSlice()[idx] = ST_QUEUED
+            this.enqueueLane(this.slotPrio.asSlice()[idx], id)
+            return
+        }
+        this.slotState.asMutSlice()[idx] = ST_IDLE
+    }
+
+    export inout func fireTimersAt(atNs: u64): usize uses { Alloc.Heap } {
+        if atNs > this.nowNsVal { this.nowNsVal = atNs }
+        this.firedScratch.clear()
+        const _n = this.timers.advanceTo(this.nowNsVal, inout this.firedScratch)
+        let woken: usize = 0
+        const s = this.firedScratch.asSlice()
+        for i in 0..s.len {
+            if this.wakeTask(TaskId { raw: s[i] }) { woken += 1 }
+        }
+        return woken
+    }
+
+    // Causal event-by-event advance: never jumps past intermediate timers!
+    export inout func advanceCausalTo(targetNs: u64): usize uses { Alloc.Heap } {
+        const nextOpt = this.timers.nextDeadlineNs()
+        if const nextT = nextOpt {
+            if nextT <= targetNs {
+                return this.fireTimersAt(nextT)
+            }
+        }
+        if targetNs > this.nowNsVal { this.nowNsVal = targetNs }
+        return 0
+    }
+}
