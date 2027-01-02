@@ -5,22 +5,11 @@ import std.fmt.sink { IFmtSink }
 import std.fmt.spec { FmtAlign, FmtErr, FmtPureRealm, FmtSign, FmtSpec, FmtType }
 import std.str { Str }
 
-// 200-byte two-digit lookup table (`00..99`): halves decimal divisions.
-const DIGIT_PAIRS: u8[200] = [
-    48,48, 48,49, 48,50, 48,51, 48,52, 48,53, 48,54, 48,55, 48,56, 48,57,
-    49,48, 49,49, 49,50, 49,51, 49,52, 49,53, 49,54, 49,55, 49,56, 49,57,
-    50,48, 50,49, 50,50, 50,51, 50,52, 50,53, 50,54, 50,55, 50,56, 50,57,
-    51,48, 51,49, 51,50, 51,51, 51,52, 51,53, 51,54, 51,55, 51,56, 51,57,
-    52,48, 52,49, 52,50, 52,51, 52,52, 52,53, 52,54, 52,55, 52,56, 52,57,
-    53,48, 53,49, 53,50, 53,51, 53,52, 53,53, 53,54, 53,55, 53,56, 53,57,
-    54,48, 54,49, 54,50, 54,51, 54,52, 54,53, 54,54, 54,55, 54,56, 54,57,
-    55,48, 55,49, 55,50, 55,51, 55,52, 55,53, 55,54, 55,55, 55,56, 55,57,
-    56,48, 56,49, 56,50, 56,51, 56,52, 56,53, 56,54, 56,55, 56,56, 56,57,
-    57,48, 57,49, 57,50, 57,51, 57,52, 57,53, 57,54, 57,55, 57,56, 57,57
-]
+// 200-byte two-digit lookup table (`00..99`) stored as rodata str literal.
+meta const DIGIT_PAIRS: str = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
 
-const HEX_LOW: u8[16] = [48,49,50,51,52,53,54,55,56,57,97,98,99,100,101,102]
-const HEX_UP:  u8[16] = [48,49,50,51,52,53,54,55,56,57,65,66,67,68,69,70]
+meta const HEX_LOW: str = "0123456789abcdef"
+meta const HEX_UP: str  = "0123456789ABCDEF"
 
 // =============================================================================
 // 1. Shared Alignment & Sign-Aware Fill Emitter (`emitPartsAligned`)
@@ -151,7 +140,7 @@ export pure func applyGroupingBack(
 }
 
 realm FmtPureRealm
-export pure func buildIntPrefix(neg: bool, spec: FmtSpec, inout pbuf: u8[4]): usize {
+export pure func buildIntPrefix(neg: bool, spec: FmtSpec, inout pbuf: u8[]): usize {
     let n: usize = 0
     if neg {
         pbuf[n] = 45; n += 1 // '-'
@@ -176,7 +165,7 @@ export pure func buildIntPrefix(neg: bool, spec: FmtSpec, inout pbuf: u8[4]): us
 
 @cold
 realm FmtPureRealm
-export pure func formatU64IntoRaw(v: u64, spec: FmtSpec, inout rawBuf: u8[160]): usize {
+export pure func formatU64IntoRaw(v: u64, spec: FmtSpec, inout rawBuf: u8[]): usize {
     let start: usize = 160
     let groupSz: usize = 3
     if spec.kind == .LowerHex || spec.kind == .Pointer {
@@ -197,8 +186,9 @@ export pure func formatU64IntoRaw(v: u64, spec: FmtSpec, inout rawBuf: u8[160]):
     if spec.grouping != 0 && (160 - start) > groupSz {
         let tmp: u8[80] = [0; 80]
         const dlen = 160 - start
-        raw { memCopy(tmp[0..dlen].mutPtr(), rawBuf[start..160].ptr, dlen) }
-        start = applyGroupingBack(tmp[0..dlen], groupSz, spec.grouping, inout rawBuf, 160)
+        for k in 0..dlen { tmp[k] = rawBuf[start + k] }
+        let tv = tmp[0..dlen]
+        start = applyGroupingBack(tv, groupSz, spec.grouping, inout rawBuf, 160)
     }
     return start
 }
@@ -227,7 +217,7 @@ export pure func u128DecBack(v0: u128, inout buf: u8[], endPos: usize): usize {
     return u64DecBack(v.toU64(), inout buf, pos)
 }
 
-// --- Thin `E0276` Generic Facades ---
+// --- Thin `E0276` Generic Facades (no nested `inout sink` forwarding) ---
 
 export func writeU64<S: IFmtSink.{writeBytes, writeFill}>(
     inout sink: S,
@@ -235,10 +225,40 @@ export func writeU64<S: IFmtSink.{writeBytes, writeFill}>(
     spec: FmtSpec = FmtSpec.defaultSpec()
 ): void ! FmtErr uses { sink.writeBytes, sink.writeFill } {
     let pbuf: u8[4] = [0; 4]
-    const plen = buildIntPrefix(false, spec, inout pbuf)
+    let pv = pbuf[0..4]
+    const plen = buildIntPrefix(false, spec, inout pv)
     let rawBuf: u8[160] = [0; 160]
-    const start = formatU64IntoRaw(v, spec, inout rawBuf)
-    emitPartsAligned(inout sink, pbuf[0..plen], rawBuf[start..160], spec, true)
+    let rv = rawBuf[0..160]
+    const start = formatU64IntoRaw(v, spec, inout rv)
+    const blen = 160 - start
+    const total = plen + blen
+    const minW = spec.width.toUsize()
+    if minW <= total {
+        if plen > 0 { sink.writeBytes(pbuf[0..plen]) }
+        if blen > 0 { sink.writeBytes(rawBuf[start..160]) }
+        return
+    }
+    const pad = minW - total
+    const effAlign = if spec.align == .Default { FmtAlign.Right } else { spec.align }
+    if effAlign == .Left {
+        if plen > 0 { sink.writeBytes(pbuf[0..plen]) }
+        if blen > 0 { sink.writeBytes(rawBuf[start..160]) }
+        sink.writeFill(spec.fill, pad)
+    } else if effAlign == .Center {
+        const leftPad = pad >> 1
+        sink.writeFill(spec.fill, leftPad)
+        if plen > 0 { sink.writeBytes(pbuf[0..plen]) }
+        if blen > 0 { sink.writeBytes(rawBuf[start..160]) }
+        sink.writeFill(spec.fill, pad - leftPad)
+    } else if effAlign == .SignAware {
+        if plen > 0 { sink.writeBytes(pbuf[0..plen]) }
+        sink.writeFill(spec.fill, pad)
+        if blen > 0 { sink.writeBytes(rawBuf[start..160]) }
+    } else {
+        sink.writeFill(spec.fill, pad)
+        if plen > 0 { sink.writeBytes(pbuf[0..plen]) }
+        if blen > 0 { sink.writeBytes(rawBuf[start..160]) }
+    }
 }
 
 export func writeI64<S: IFmtSink.{writeBytes, writeFill}>(
@@ -249,10 +269,40 @@ export func writeI64<S: IFmtSink.{writeBytes, writeFill}>(
     const neg = v < 0
     const mag: u64 = if neg { (0 as u64) -% v.toU64() } else { v.toU64() }
     let pbuf: u8[4] = [0; 4]
-    const plen = buildIntPrefix(neg, spec, inout pbuf)
+    let pv = pbuf[0..4]
+    const plen = buildIntPrefix(neg, spec, inout pv)
     let rawBuf: u8[160] = [0; 160]
-    const start = formatU64IntoRaw(mag, spec, inout rawBuf)
-    emitPartsAligned(inout sink, pbuf[0..plen], rawBuf[start..160], spec, true)
+    let rv = rawBuf[0..160]
+    const start = formatU64IntoRaw(mag, spec, inout rv)
+    const blen = 160 - start
+    const total = plen + blen
+    const minW = spec.width.toUsize()
+    if minW <= total {
+        if plen > 0 { sink.writeBytes(pbuf[0..plen]) }
+        if blen > 0 { sink.writeBytes(rawBuf[start..160]) }
+        return
+    }
+    const pad = minW - total
+    const effAlign = if spec.align == .Default { FmtAlign.Right } else { spec.align }
+    if effAlign == .Left {
+        if plen > 0 { sink.writeBytes(pbuf[0..plen]) }
+        if blen > 0 { sink.writeBytes(rawBuf[start..160]) }
+        sink.writeFill(spec.fill, pad)
+    } else if effAlign == .Center {
+        const leftPad = pad >> 1
+        sink.writeFill(spec.fill, leftPad)
+        if plen > 0 { sink.writeBytes(pbuf[0..plen]) }
+        if blen > 0 { sink.writeBytes(rawBuf[start..160]) }
+        sink.writeFill(spec.fill, pad - leftPad)
+    } else if effAlign == .SignAware {
+        if plen > 0 { sink.writeBytes(pbuf[0..plen]) }
+        sink.writeFill(spec.fill, pad)
+        if blen > 0 { sink.writeBytes(rawBuf[start..160]) }
+    } else {
+        sink.writeFill(spec.fill, pad)
+        if plen > 0 { sink.writeBytes(pbuf[0..plen]) }
+        if blen > 0 { sink.writeBytes(rawBuf[start..160]) }
+    }
 }
 
 export func writeU128<S: IFmtSink.{writeBytes, writeFill}>(
@@ -261,10 +311,40 @@ export func writeU128<S: IFmtSink.{writeBytes, writeFill}>(
     spec: FmtSpec = FmtSpec.defaultSpec()
 ): void ! FmtErr uses { sink.writeBytes, sink.writeFill } {
     let pbuf: u8[4] = [0; 4]
-    const plen = buildIntPrefix(false, spec, inout pbuf)
+    let pv = pbuf[0..4]
+    const plen = buildIntPrefix(false, spec, inout pv)
     let rawBuf: u8[160] = [0; 160]
-    const start = u128DecBack(v, inout rawBuf, 160)
-    emitPartsAligned(inout sink, pbuf[0..plen], rawBuf[start..160], spec, true)
+    let rv = rawBuf[0..160]
+    const start = u128DecBack(v, inout rv, 160)
+    const blen = 160 - start
+    const total = plen + blen
+    const minW = spec.width.toUsize()
+    if minW <= total {
+        if plen > 0 { sink.writeBytes(pbuf[0..plen]) }
+        if blen > 0 { sink.writeBytes(rawBuf[start..160]) }
+        return
+    }
+    const pad = minW - total
+    const effAlign = if spec.align == .Default { FmtAlign.Right } else { spec.align }
+    if effAlign == .Left {
+        if plen > 0 { sink.writeBytes(pbuf[0..plen]) }
+        if blen > 0 { sink.writeBytes(rawBuf[start..160]) }
+        sink.writeFill(spec.fill, pad)
+    } else if effAlign == .Center {
+        const leftPad = pad >> 1
+        sink.writeFill(spec.fill, leftPad)
+        if plen > 0 { sink.writeBytes(pbuf[0..plen]) }
+        if blen > 0 { sink.writeBytes(rawBuf[start..160]) }
+        sink.writeFill(spec.fill, pad - leftPad)
+    } else if effAlign == .SignAware {
+        if plen > 0 { sink.writeBytes(pbuf[0..plen]) }
+        sink.writeFill(spec.fill, pad)
+        if blen > 0 { sink.writeBytes(rawBuf[start..160]) }
+    } else {
+        sink.writeFill(spec.fill, pad)
+        if plen > 0 { sink.writeBytes(pbuf[0..plen]) }
+        if blen > 0 { sink.writeBytes(rawBuf[start..160]) }
+    }
 }
 
 // =============================================================================
