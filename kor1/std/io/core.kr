@@ -1,8 +1,10 @@
 module std.io.core
 
+import std.alloc.core { HeapAlloc, IAllocator }
 import std.executor.core { Poll, PollContext }
 import std.fmt.sink { IFmtSink }
 import std.fmt.spec { FmtErr }
+import std.list { List }
 import std.str { Str }
 
 // =============================================================================
@@ -10,12 +12,15 @@ import std.str { Str }
 // =============================================================================
 
 export realm IoPureRealm    = allow {}
-export realm IoHotRealm     = allow { Atomic, Reclaim.Local }
-export realm IoConsoleRealm = allow { Io.Console }
+export realm IoHotRealm     = allow { Atomic, Reclaim }
+export realm IoAllocRealm   = allow { Alloc.Heap, Alloc.Frame, Reclaim }
+export realm IoConsoleRealm = allow { Io.Console, Reclaim }
 
 export meta const IO_DEFAULT_BUF_CAP: usize = 8192
 export meta const IO_MAX_IOVECS: usize      = 16
-export meta const IO_MAX_ZERO_READS: u32    = 16
+export meta const IO_MAX_INTERRUPTS: u32    = 64
+export meta const IO_USIZE_MAX: usize       = ~0
+export meta const IO_I64_MAX_U64: u64       = 0x7FFFFFFFFFFFFFFF
 
 export enum IoErr: u8 {
     UnexpectedEof     = 1,
@@ -49,6 +54,7 @@ export enum SeekFrom: u8 {
 
 // =============================================================================
 // 2. Scatter-Gather (`iovec`) Slices & Mid-Slice Advancement
+//    `IoSlice` is read-only; `IoMutSlice` is a non-copyable `class`.
 // =============================================================================
 
 @layout(.c)
@@ -63,6 +69,11 @@ export struct IoSlice {
 
     @inline(.always)
     realm IoPureRealm
+    export static raw pure func fromRaw(ptr: u8 ro*, len: usize): IoSlice =>
+        IoSlice { ptr, len }
+
+    @inline(.always)
+    realm IoPureRealm
     export pure in func asSlice(): u8[] =>
         raw { this.ptr.asSlice(this.len) }
 
@@ -74,30 +85,51 @@ export struct IoSlice {
     }
 }
 
-@layout(.c)
-export struct IoMutSlice {
-    export ptr: u8*
-    export len: usize
+export class IoMutSlice {
+    private ptr: u8*
+    private lenVal: usize
 
     @inline(.always)
     realm IoPureRealm
     export static pure func of(inout s: u8[]): IoMutSlice =>
-        IoMutSlice { ptr: raw { s.ptr }, len: s.len }
+        IoMutSlice { ptr: raw { ptrAddrOf(inout s[0]) }, lenVal: s.len }
+
+    @inline(.always)
+    realm IoPureRealm
+    export static raw pure func fromRaw(ptr: u8*, len: usize): IoMutSlice =>
+        IoMutSlice { ptr, lenVal: len }
+
+    @inline(.always)
+    realm IoPureRealm
+    export pure in func len(): usize => this.lenVal
+    @inline(.always)
+    realm IoPureRealm
+    export pure in func rawPtr(): u8* => this.ptr
 
     @inline(.always)
     realm IoPureRealm
     export inout func asMutSlice(): u8[] =>
-        raw { this.ptr.asMutSlice(this.len) }
+        raw { this.ptr.asMutSlice(this.lenVal) }
 
     @inline(.always)
     realm IoPureRealm
-    export pure in func advance(n: usize): IoMutSlice {
-        const step = if n < this.len { n } else { this.len }
-        return IoMutSlice { ptr: raw { this.ptr.wrappingAdd(step) }, len: this.len - step }
+    export inout func advanceInPlace(n: usize) {
+        const step = if n < this.lenVal { n } else { this.lenVal }
+        this.ptr = raw { this.ptr.wrappingAdd(step) }
+        this.lenVal = this.lenVal - step
     }
 }
 
-// Advances an `iovec` array in place after a partial write/read (0 heap).
+realm IoPureRealm
+export pure func totalIoSliceBytes(bufs: IoSlice[]): usize ! IoErr {
+    let acc: usize = 0
+    for i in 0..bufs.len {
+        if bufs[i].len > IO_USIZE_MAX - acc { throw IoErr.LimitExceeded }
+        acc += bufs[i].len
+    }
+    return acc
+}
+
 realm IoPureRealm
 export pure func advanceIoSlices(inout bufs: IoSlice[], inout headIdx: usize, n0: usize) {
     let rem = n0
@@ -118,41 +150,128 @@ realm IoPureRealm
 export pure func advanceIoMutSlices(inout bufs: IoMutSlice[], inout headIdx: usize, n0: usize) {
     let rem = n0
     while headIdx < bufs.len && rem > 0 {
-        const curLen = bufs[headIdx].len
+        const curLen = bufs[headIdx].len()
         if rem >= curLen {
             rem -= curLen
-            bufs[headIdx] = IoMutSlice { ptr: bufs[headIdx].ptr, len: 0 }
+            bufs[headIdx].advanceInPlace(curLen)
             headIdx += 1
         } else {
-            bufs[headIdx] = bufs[headIdx].advance(rem)
+            bufs[headIdx].advanceInPlace(rem)
             rem = 0
         }
     }
 }
 
 // =============================================================================
-// 3. RFC-2930 Dual-Watermark `BorrowedBuf` (`0 <= filled <= init <= cap`)
+// 3. RFC-2930 Dual-Watermark `BorrowedBuf` + `linear class BorrowedCursor`
+//    Invariant: `0 <= filled <= init <= cap`
 // =============================================================================
 
-export struct BorrowedBuf {
+export linear class BorrowedCursor {
+    private ptr: u8*
+    private capVal: usize
+    private startFilled: usize
+    private filledVal: usize
+    private initVal: usize
+    private ownerTok: usize
+
+    realm IoPureRealm
+    export static raw pure func open(
+        ptr: u8*, cap: usize, filled: usize, init: usize, tok: usize
+    ): BorrowedCursor =>
+        BorrowedCursor {
+            ptr, capVal: cap, startFilled: filled,
+            filledVal: filled, initVal: init, ownerTok: tok
+        }
+
+    @inline(.always) export pure in func capacity(): usize       => this.capVal
+    @inline(.always) export pure in func written(): usize        => this.filledVal - this.startFilled
+    @inline(.always) export pure in func initLen(): usize        => this.initVal
+    @inline(.always) export pure in func spaceRemaining(): usize => this.capVal - this.filledVal
+    @inline(.always) export pure in func filledLen(): usize      => this.filledVal
+    @inline(.always) export pure in func token(): usize          => this.ownerTok
+
+    realm IoPureRealm
+    export inout func initUnfilledMut(): u8[] =>
+        raw { this.ptr.wrappingAdd(this.filledVal).asMutSlice(this.initVal - this.filledVal) }
+
+    realm IoPureRealm
+    export inout func ensureInit(additional: usize): u8[] {
+        const rem = this.capVal - this.filledVal
+        const want = if additional > rem { rem } else { additional }
+        const target = this.filledVal + want
+        if target > this.initVal {
+            let i = this.initVal
+            while i < target {
+                raw { this.ptr.wrappingAdd(i).* = 0 }
+                i += 1
+            }
+            this.initVal = target
+        }
+        return raw { this.ptr.wrappingAdd(this.filledVal).asMutSlice(this.initVal - this.filledVal) }
+    }
+
+    realm IoPureRealm
+    export raw inout func uninitMut(): IoMutSlice =>
+        IoMutSlice.fromRaw(this.ptr.wrappingAdd(this.filledVal), this.capVal - this.filledVal)
+
+    realm IoPureRealm
+    export raw inout func setInit(n: usize): void ! IoErr {
+        if n > this.capVal { throw IoErr.InvalidInput }
+        if n > this.initVal { this.initVal = n }
+    }
+
+    realm IoPureRealm
+    export raw inout func advanceRaw(n: usize): void ! IoErr {
+        if n > this.capVal - this.filledVal { throw IoErr.BufferFull }
+        this.filledVal += n
+        if this.filledVal > this.initVal { this.initVal = this.filledVal }
+    }
+
+    realm IoPureRealm
+    export inout func advance(n: usize): void ! IoErr {
+        if n > this.initVal - this.filledVal { throw IoErr.InvalidInput }
+        this.filledVal += n
+    }
+
+    realm IoPureRealm
+    export inout func append(src: u8[]): void ! IoErr {
+        if src.len > this.capVal - this.filledVal { throw IoErr.BufferFull }
+        for i in 0..src.len {
+            raw { this.ptr.wrappingAdd(this.filledVal + i).* = src[i] }
+        }
+        this.filledVal += src.len
+        if this.filledVal > this.initVal { this.initVal = this.filledVal }
+    }
+
+    realm IoPureRealm
+    export move func finish() {
+        consume(move this)
+    }
+}
+
+export class BorrowedBuf {
     private ptr: u8*
     private capVal: usize
     private filledVal: usize
     private initVal: usize
+    private cursorOut: bool
+
+    realm IoPureRealm
+    export static raw pure func fromUninit(ptr: u8*, cap: usize): BorrowedBuf =>
+        BorrowedBuf { ptr, capVal: cap, filledVal: 0, initVal: 0, cursorOut: false }
 
     realm IoPureRealm
     export static pure func fromInit(inout backing: u8[]): BorrowedBuf =>
         BorrowedBuf {
-            ptr: raw { backing.ptr },
+            ptr: raw { ptrAddrOf(inout backing[0]) },
             capVal: backing.len,
             filledVal: 0,
-            initVal: backing.len
+            initVal: backing.len,
+            cursorOut: false
         }
 
-    realm IoPureRealm
-    export static raw pure func fromUninit(ptr: u8*, cap: usize): BorrowedBuf =>
-        BorrowedBuf { ptr, capVal: cap, filledVal: 0, initVal: 0 }
-
+    @inline(.always) pure in func ownerTok(): usize        => this.ptr.addr() ^ this.capVal
     @inline(.always) export pure in func capacity(): usize  => this.capVal
     @inline(.always) export pure in func filledLen(): usize => this.filledVal
     @inline(.always) export pure in func initLen(): usize   => this.initVal
@@ -160,52 +279,48 @@ export struct BorrowedBuf {
     @inline(.always) export pure in func filled(): u8[]     => raw { this.ptr.asSlice(this.filledVal) }
 
     realm IoPureRealm
-    export inout func initUnfilledMut(): u8[] =>
-        raw { this.ptr.wrappingAdd(this.filledVal).asMutSlice(this.initVal - this.filledVal) }
-
-    // Ensures at least `additional` bytes past `filled` are initialized.
-    realm IoPureRealm
-    export inout func ensureInit(additional: usize): u8[] {
-        const rem = this.capVal - this.filledVal
-        const want = if additional > rem { rem } else { additional }
-        const targetInit = this.filledVal + want
-        if targetInit > this.initVal {
-            let i = this.initVal
-            while i < targetInit {
-                raw { this.ptr.wrappingAdd(i).* = 0 }
-                i += 1
-            }
-            this.initVal = targetInit
+    export inout func beginCursor(): BorrowedCursor ! IoErr {
+        if this.cursorOut { throw IoErr.LeaseActive }
+        this.cursorOut = true
+        return raw {
+            BorrowedCursor.open(this.ptr, this.capVal, this.filledVal, this.initVal, this.ownerTok())
         }
-        return raw { this.ptr.wrappingAdd(this.filledVal).asMutSlice(this.initVal - this.filledVal) }
     }
 
     realm IoPureRealm
-    export raw inout func advanceRawFilled(n: usize): void ! IoErr {
-        if n > this.remaining() { throw IoErr.BufferFull }
-        this.filledVal += n
-        if this.filledVal > this.initVal { this.initVal = this.filledVal }
+    export inout func commitCursor(move cursor: BorrowedCursor): void ! IoErr {
+        const tok = cursor.token()
+        const newFilled = cursor.filledLen()
+        const newInit = cursor.initLen()
+        (move cursor).finish()
+        if tok != this.ownerTok() || newFilled > newInit || newInit > this.capVal {
+            throw IoErr.InvalidInput
+        }
+        this.cursorOut = false
+        this.filledVal = newFilled
+        this.initVal = newInit
     }
 
     realm IoPureRealm
     export inout func appendSlice(src: u8[]): void ! IoErr {
+        if this.cursorOut { throw IoErr.LeaseActive }
         if src.len > this.remaining() { throw IoErr.BufferFull }
-        if src.len > 0 {
-            for i in 0..src.len {
-                raw { this.ptr.wrappingAdd(this.filledVal + i).* = src[i] }
-            }
-            this.filledVal += src.len
-            if this.filledVal > this.initVal { this.initVal = this.filledVal }
+        for i in 0..src.len {
+            raw { this.ptr.wrappingAdd(this.filledVal + i).* = src[i] }
         }
+        this.filledVal += src.len
+        if this.filledVal > this.initVal { this.initVal = this.filledVal }
     }
 
-    // Preserves `initVal` so subsequent read cycles do not re-zero.
     realm IoPureRealm
-    export inout func clear() { this.filledVal = 0 }
+    export inout func clear(): void ! IoErr {
+        if this.cursorOut { throw IoErr.LeaseActive }
+        this.filledVal = 0
+    }
 }
 
 // =============================================================================
-// 4. Synchronous, Vectored, and Async (`std.executor`) E0276 Contracts
+// 4. Synchronous, Vectored, and Async (`std.executor`) Contracts
 // =============================================================================
 
 export interface IReader {
@@ -248,8 +363,13 @@ export interface IAsyncWriter {
     export inout func pollShutdown(in cx: PollContext): Poll<void, IoErr>
 }
 
+export interface IAsyncBufRead : IAsyncReader {
+    export inout func pollFillBuf(in cx: PollContext): Poll<u8[], IoErr>
+    export inout func consume(amt: usize)
+}
+
 // =============================================================================
-// 5. EINTR-Resilient Loops & Zero-Extra-Copy Stream Pumps
+// 5. Core Stream Loops & Zero-Extra-Copy Pumps
 // =============================================================================
 
 export func writeAll<W: IWriter.{write}>(inout w: W, data: u8[]): void ! IoErr uses w.write {
@@ -270,7 +390,6 @@ export func readExact<R: IReader.{read}>(inout r: R, inout dst: u8[]): void ! Io
     }
 }
 
-// Mid-slice-resuming scatter-gather writer (zero heap, zero dropped bytes).
 export func writeAllVectored<W: IVectoredWriter.{writeVectored}>(
     inout w: W,
     inout bufs: IoSlice[]
@@ -293,14 +412,14 @@ export func readExactVectored<R: IVectoredReader.{readVectored}>(
     inout bufs: IoMutSlice[]
 ): u64 ! IoErr uses r.readVectored {
     let head: usize = 0
-    while head < bufs.len && bufs[head].len == 0 { head += 1 }
+    while head < bufs.len && bufs[head].len() == 0 { head += 1 }
     let total: u64 = 0
     while head < bufs.len {
         const n = r.readVectored(inout bufs[head..bufs.len])
         if n == 0 { throw IoErr.UnexpectedEof }
         total += n.toU64()
         advanceIoMutSlices(inout bufs, inout head, n)
-        while head < bufs.len && bufs[head].len == 0 { head += 1 }
+        while head < bufs.len && bufs[head].len() == 0 { head += 1 }
     }
     return total
 }
@@ -314,10 +433,7 @@ export func copyFromBufRead<
 ): u64 ! IoErr uses { r.fillBuf, r.consume, w.write } {
     let total: u64 = 0
     while true {
-        const chunk = r.fillBuf() catch (e) => {
-            if e == IoErr.Interrupted { continue }
-            throw e
-        }
+        const chunk = r.fillBuf()
         if chunk.len == 0 { return total }
         try writeAll(inout w, chunk)
         const n = chunk.len
@@ -358,12 +474,34 @@ export func copy<
     return try copyWithBuf(inout r, inout w, inout view)
 }
 
-// `std.io.core.IWriter` -> `std.fmt.sink.IFmtSink` bridge.
-export struct FmtOverWriter<W: IWriter> : IFmtSink {
-    export writer: W
+export func readToEnd<R: IReader.{read}, A: IAllocator = HeapAlloc>(
+    inout r: R,
+    inout out: List<u8, A>,
+    maxBytes: usize = 0
+): usize ! IoErr uses { r.read, Alloc.Heap } {
+    let buf: u8[4096] = [0; 4096]
+    let total: usize = 0
+    while true {
+        let view = buf[0..4096]
+        const n = r.read(inout view)
+        if n == 0 { return total }
+        if n > IO_USIZE_MAX - total { throw IoErr.LimitExceeded }
+        const nextTotal = total + n
+        if maxBytes > 0 && nextTotal > maxBytes { throw IoErr.LimitExceeded }
+        for i in 0..n { out.push(buf[i]) }
+        total = nextTotal
+    }
+    return total
+}
+
+// `class` wrapper (`E0305` clean: wraps `Cursor` / `BufWriter` / etc.)
+export class FmtOverWriter<W: IWriter> : IFmtSink {
+    private writer: W
 
     export static pure func wrap(move w: W): FmtOverWriter<W> =>
         FmtOverWriter<W> { writer: move w }
+
+    export move func intoInner(): W => move this.writer
 
     export inout func writeBytes(bytes: u8[]): void ! FmtErr uses this.writer.write {
         writeAll(inout this.writer, bytes) catch (e) => {
