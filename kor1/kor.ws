@@ -9,7 +9,7 @@ workspace "kor1" {
         canonical = "sys.pal"
     }
     layer core {
-        modules = ["core.atomic", "core.intrinsics.mem", "core.intrinsics.bits", "core.intrinsics.arith", "core.intrinsics.cpu", "core.intrinsics.wasm", "core.intrinsics.float", "core.text", "core.time", "core.time.rate", "core.time.civil"]
+        modules = ["core.atomic", "core.intrinsics.mem", "core.intrinsics.bits", "core.intrinsics.arith", "core.intrinsics.cpu", "core.intrinsics.wasm", "core.intrinsics.float", "core.text", "core.time", "core.time.rate", "core.time.civil", "core.hash.crc32c", "core.fmt.sink"]
         allow = []
         ceilings = ["-Io", "-Fs"]
     }
